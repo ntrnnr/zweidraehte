@@ -39,6 +39,10 @@ pub trait ProgrammingObserver {
     /// `device`'s load or unload reached `stage`.
     fn progress(&mut self, _device: &ProjectDeviceId, _stage: LoadStage) {}
 
+    /// `device` was restarted at the end of its task, and the batch waits until
+    /// it answers again.
+    fn awaiting_restart(&mut self, _device: &ProjectDeviceId) {}
+
     /// Whether the batch stops before its next device. A device already
     /// being programmed finishes.
     fn cancelled(&self) -> bool {
@@ -181,27 +185,22 @@ impl ProjectProgramming {
     /// Open the project session and the bus, program the queue, and finalize.
     ///
     /// The connector factory keeps transport and executor choices with the
-    /// caller. The observer hears every device's progress, makes the load
+    /// caller. It is asked again if a device takes the connection with it when
+    /// it restarts. The observer hears every device's progress, makes the load
     /// task's decisions and is polled for cancellation between devices.
     /// Every physical effect and cleanup failure is retained in the result.
     pub async fn execute<Connect, Connecting>(
         self,
-        connect: Connect,
+        mut connect: Connect,
         observer: &mut impl ProgrammingObserver,
     ) -> Result<ProjectBatchReport>
     where
-        Connect: FnOnce(SecurityStore) -> Connecting,
+        Connect: FnMut(SecurityStore) -> Connecting,
         Connecting: Future<Output = BusResult<KnxBus>>,
     {
         let devices = self.plan.devices().iter().map(|device| device.id().clone()).collect();
-        let mut connect = Some(connect);
 
-        self.execute_over(
-            vec![((), devices)],
-            |(), security| connect.take().expect("there is one leg")(security),
-            observer,
-        )
-        .await
+        self.execute_over(vec![((), devices)], |(), security| connect(security), observer).await
     }
 
     /// Program the queue over several connections, one after the other: each
@@ -217,6 +216,7 @@ impl ProjectProgramming {
         observer: &mut impl ProgrammingObserver,
     ) -> Result<ProjectBatchReport>
     where
+        Way: Clone,
         Connect: FnMut(Way, SecurityStore) -> Connecting,
         Connecting: Future<Output = BusResult<KnxBus>>,
     {

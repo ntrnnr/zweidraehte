@@ -111,15 +111,9 @@ impl PeerBus {
     }
 
     fn indicate(&self, internal: &[u8], code: CemiMessageCode) {
-        let mut cemi = vec![0; internal.len() + 3];
-        cemi[..internal.len()].copy_from_slice(internal);
-
-        let length = knx_to_cemi_message(&mut cemi, 0, internal.len(), code);
-        cemi.truncate(length);
-
         // The bus task may already be gone when a test ends early; the
         // frame then has nobody to reach.
-        let _ = self.indications.send(cemi);
+        let _ = self.indications.send(indication(internal, code));
     }
 
     /// Everything that follows one frame the bus task sent.
@@ -337,6 +331,17 @@ impl KnxConnector for PeerBus {
 // Frames from the device's side
 // ============================================================================
 
+/// The cEMI message that brings the bus task the frame `internal`.
+pub(crate) fn indication(internal: &[u8], code: CemiMessageCode) -> Vec<u8> {
+    let mut cemi = vec![0; internal.len() + 3];
+    cemi[..internal.len()].copy_from_slice(internal);
+
+    let length = knx_to_cemi_message(&mut cemi, 0, internal.len(), code);
+    cemi.truncate(length);
+
+    cemi
+}
+
 fn new_frame(length: usize) -> KnxMessageBuffer<Vec<u8>> {
     let mut message = KnxMessageBuffer::new(vec![0; length], ServiceType::L_Data_Req);
 
@@ -353,7 +358,7 @@ fn new_frame(length: usize) -> KnxMessageBuffer<Vec<u8>> {
     message
 }
 
-fn transport_frame(source: IndividualAddress, destination: IndividualAddress, tpci: Tpci) -> Vec<u8> {
+pub(crate) fn transport_frame(source: IndividualAddress, destination: IndividualAddress, tpci: Tpci) -> Vec<u8> {
     let mut message = new_frame(offsets::MSG_TPCI + 1);
     message.set_source_addr(source);
     message.set_dest_addr(DestinationAddress::Individual(destination));
@@ -361,7 +366,7 @@ fn transport_frame(source: IndividualAddress, destination: IndividualAddress, tp
     message.into_inner()
 }
 
-fn application_frame(
+pub(crate) fn application_frame(
     source: IndividualAddress,
     destination: IndividualAddress,
     tpci: Tpci,

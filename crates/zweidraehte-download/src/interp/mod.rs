@@ -927,10 +927,14 @@ impl<D: DeviceManagement> Target<'_, D> {
 
     /// Close the connection to a restarting device and wait `seconds`
     /// before the next connect.
+    ///
+    /// The device has taken the restart. A device that carries the connection
+    /// of the tool can be gone before the connection to it is closed, which
+    /// says nothing about the restart.
     // TODO: count the time controls without device traffic take against
     // the wait.
     async fn restarting(&mut self, seconds: u32) -> Outcome {
-        self.disconnect().await?;
+        let _ = self.disconnect().await;
         self.session.connection = Connection::Restarting { milliseconds: seconds * 1000 };
 
         Ok(())
@@ -944,12 +948,15 @@ impl<D: DeviceManagement> Target<'_, D> {
     /// to need it.
     pub(crate) async fn disconnect(&mut self) -> Outcome {
         // A device still restarting keeps its wait: nothing is open.
-        if self.session.is_connected() {
+        let closed = if self.session.is_connected() {
             self.session.connection = Connection::Closed;
             let closed = self.device.disconnect().await;
             self.session.reception.release(self.device).await;
-            closed?;
-        }
+
+            closed
+        } else {
+            Ok(())
+        };
 
         self.session.scanned_types.clear();
         self.session.io_list = None;
@@ -957,7 +964,7 @@ impl<D: DeviceManagement> Target<'_, D> {
         self.session.descriptors.retain(|(object, _), _| matches!(object, ObjectSelector::Type { .. }));
         self.session.device_control = None;
 
-        Ok(())
+        Ok(closed?)
     }
 
     /// Capabilities reported at connection time, or `None` if disconnected.

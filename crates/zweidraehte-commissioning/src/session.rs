@@ -29,6 +29,7 @@ use zweidraehte_util::secret::SecretBytes;
 
 use super::keyring::KeyringImportPlan;
 use super::persistence::record_outcome;
+use super::restart::RestartedDevice;
 use super::revision::FileRevision;
 use super::sequence::ProjectSeqStore;
 use super::{
@@ -140,6 +141,17 @@ pub struct ProjectBatchReport {
     pub devices: Vec<ProjectDeviceReport>,
     /// Serial changes successfully persisted to authored project text.
     pub serial_updates: BTreeMap<ProjectDeviceId, Option<[u8; 6]>>,
+}
+
+/// What came of a queue over one connection.
+pub(crate) struct QueueRun {
+    pub report: ProjectBatchReport,
+    /// The device that was restarted last.
+    pub restarted: Option<RestartedDevice>,
+    /// A device that has not come back over this connection. The queue ended
+    /// with it, and `left` needs another connection.
+    pub missing: Option<RestartedDevice>,
+    pub left: ProgrammingBatchPlan,
 }
 
 /// Owns the project lock and journal for one mutable bus session.
@@ -322,14 +334,25 @@ impl ProjectCommissioningSession {
         initial: ProgrammingBatchPlan,
         inputs: ProjectProgrammingInputs<'_>,
         observer: &mut impl ProgrammingObserver,
-    ) -> Result<ProjectBatchReport> {
+    ) -> Result<QueueRun> {
+        // After the restart of the last device only its return was of interest.
+        if initial.devices.is_empty() {
+            return Ok(QueueRun {
+                report: ProjectBatchReport::default(),
+                restarted: None,
+                missing: None,
+                left: initial,
+            });
+        }
+
         // A tool below a segment coupler has that coupler pass its frames
         // on before the first device is reached, and gives the address
         // back when the queue is through, however it ended.
         let below = self.below_segment_coupler(bus, &inputs).await;
         let result = self.program_planned(bus, initial, inputs, observer, below.as_ref()).await;
+        let is_connected = !matches!(&result, Ok(run) if run.missing.is_some());
 
-        if let Some(registration) = below.and_then(|below| below.registration) {
+        if is_connected && let Some(registration) = below.and_then(|below| below.registration) {
             let coupler = registration.coupler();
 
             if let Err(error) = registration.clear(bus).await {
@@ -422,13 +445,16 @@ impl ProjectCommissioningSession {
     async fn program_planned(
         &self,
         bus: &KnxBus,
-        initial: ProgrammingBatchPlan,
+        mut initial: ProgrammingBatchPlan,
         inputs: ProjectProgrammingInputs<'_>,
         observer: &mut impl ProgrammingObserver,
         below: Option<&Below>,
-    ) -> Result<ProjectBatchReport> {
+    ) -> Result<QueueRun> {
         let mut reports = Vec::new();
-        for original in initial.devices {
+        let mut restarted = None;
+        let mut queue = std::mem::take(&mut initial.devices).into_iter();
+
+        while let Some(original) = queue.next() {
             let id = original.id.clone();
 
             // Everything up to the task's own outcome can still stop the
@@ -457,18 +483,6 @@ impl ProjectCommissioningSession {
                 let job = self.job(planned, &inputs, bus, below)?;
                 let (outcome, finding) = job.run(bus, observer, self).await?;
 
-                // The coupler the tool is registered at was itself the
-                // device: a restart has dropped the tool's address, and
-                // what the coupler was left with secures its management
-                // from here on. A task that only reads changes neither.
-                if let Some(registration) = job.registration
-                    && registration.coupler() == job.planned.device.individual_address()
-                    && !matches!(job.planned.task, ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read)
-                    && let Err(error) = registration.rekey(bus, outcome.state.loaded_key.key().copied()).await
-                {
-                    log::warn!("could not register again at segment coupler {}: {error}", registration.coupler());
-                }
-
                 Ok(Some((job, outcome, finding)))
             }
             .await;
@@ -489,6 +503,9 @@ impl ProjectCommissioningSession {
 
             let persisted = self.persist(&job, &outcome);
             let failed = outcome.result.clone().err();
+            let loaded_key = outcome.state.loaded_key.key().copied();
+            let restart = RestartedDevice::after(&job.planned);
+            let registration = job.registration;
             reports.push(job.report(outcome, finding));
 
             match (failed, persisted) {
@@ -514,9 +531,39 @@ impl ProjectCommissioningSession {
                 }
                 (None, Ok(())) => {}
             }
+
+            // The devices behind this one are out of reach until it is back,
+            // and so is the interface if this is the one in use.
+            let Some(device) = restart else { continue };
+            let is_back = device.is_back(bus, observer).await;
+            restarted = Some(device.clone());
+
+            if !is_back {
+                return Ok(QueueRun {
+                    report: ProjectBatchReport { devices: reports, ..Default::default() },
+                    restarted,
+                    missing: Some(device),
+                    left: ProgrammingBatchPlan { devices: queue.collect(), ..initial },
+                });
+            }
+
+            // The coupler the tool is registered at was itself the device: the
+            // restart has dropped the tool's address, and what the coupler was
+            // left with secures its management from here on.
+            if let Some(registration) = registration
+                && registration.coupler() == device.address()
+                && let Err(error) = registration.rekey(bus, loaded_key).await
+            {
+                log::warn!("could not register again at segment coupler {}: {error}", registration.coupler());
+            }
         }
 
-        Ok(ProjectBatchReport { devices: reports, ..Default::default() })
+        Ok(QueueRun {
+            report: ProjectBatchReport { devices: reports, ..Default::default() },
+            restarted,
+            missing: None,
+            left: initial,
+        })
     }
 
     /// Gather the current plan, device record and coupler path for one queued task.

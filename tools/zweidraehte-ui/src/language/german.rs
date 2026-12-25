@@ -630,6 +630,7 @@ pub const TEXTS: Texts = Texts {
     phase_programming: "Datenübertragung",
     phase_unloading: "Entladen",
     phase_restarting: "Neustart des Geräts",
+    phase_awaiting_restart: "Warten auf den Neustart des Geräts",
     phase_reading: "Auslesen der Daten",
     key_required: "Schlüssel erforderlich",
     other_program: "Anderes Applikationsprogramm",

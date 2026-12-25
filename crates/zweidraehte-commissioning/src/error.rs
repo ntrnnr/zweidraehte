@@ -99,6 +99,15 @@ pub enum Error {
     #[error("programming was cancelled")]
     Cancelled,
 
+    /// `device` took the connection with it when it restarted at the end of
+    /// its task, and the devices after it have not been programmed.
+    #[error("the interface has not come back since `{device}` was restarted: {source}")]
+    InterfaceGone {
+        device: ProjectDeviceId,
+        #[source]
+        source: Box<Error>,
+    },
+
     #[error("the shared project store lock is poisoned")]
     ProjectStorePoisoned,
 

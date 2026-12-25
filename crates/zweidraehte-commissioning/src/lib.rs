@@ -69,6 +69,7 @@ mod operation;
 mod path;
 mod programming;
 pub mod report;
+mod restart;
 mod revision;
 mod status;
 mod target;

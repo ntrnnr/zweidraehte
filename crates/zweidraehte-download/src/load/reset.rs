@@ -74,7 +74,9 @@ async fn reset<D: ToolAccess>(
         device.restart().await?;
     }
 
-    device.disconnect().await?;
+    // The restart is done. If the device carries the connection of the tool, it
+    // can be gone before the connection to it is closed.
+    let _ = device.disconnect().await;
 
     Ok(())
 }

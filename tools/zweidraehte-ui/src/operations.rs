@@ -717,6 +717,7 @@ fn phase_label(phase: Phase, task: Task) -> &'static str {
         (Phase::Executing, Task::Unload(_)) => texts().phase_unloading,
         (Phase::Executing, Task::Ask(DeviceTask::Restart)) => texts().phase_restarting,
         (Phase::Executing, Task::Ask(_)) => texts().phase_reading,
+        (Phase::Restarting, _) => texts().phase_awaiting_restart,
     }
 }
 

@@ -701,6 +701,7 @@ pub struct Texts {
     pub phase_programming: &'static str,
     pub phase_unloading: &'static str,
     pub phase_restarting: &'static str,
+    pub phase_awaiting_restart: &'static str,
     pub phase_reading: &'static str,
     pub key_required: &'static str,
     pub other_program: &'static str,

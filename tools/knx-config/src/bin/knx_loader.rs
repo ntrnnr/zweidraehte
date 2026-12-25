@@ -1728,6 +1728,10 @@ impl ProgrammingObserver for ProgressPrinter {
         }
     }
 
+    fn awaiting_restart(&mut self, device: &ProjectDeviceId) {
+        println!("  {device}: waiting for its restart");
+    }
+
     async fn awaiting_programming_mode(
         &mut self,
         device: &ProjectDeviceId,

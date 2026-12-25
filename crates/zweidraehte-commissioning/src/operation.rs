@@ -11,6 +11,7 @@ use super::{
 };
 use super::{ProgrammingObserver, ProjectTask};
 use crate::error::{Error, Result};
+use crate::restart::{RestartedDevice, connect_after};
 use std::future::Future;
 use zweidraehte_client::security::{Keyring, SecurityStore};
 use zweidraehte_client::{BusResult, KnxBus};
@@ -32,6 +33,7 @@ pub(crate) async fn execute_batch<Way, Connect, Connecting>(
     observer: &mut impl ProgrammingObserver,
 ) -> Result<ProjectBatchReport>
 where
+    Way: Clone,
     Connect: FnMut(Way, SecurityStore) -> Connecting,
     Connecting: Future<Output = BusResult<KnxBus>>,
 {
@@ -60,19 +62,67 @@ where
     let mut done = Vec::new();
     let mut failures = Vec::new();
     let mut failed = None;
+    let mut restarted: Option<RestartedDevice> = None;
 
-    for (way, plan) in legs {
+    for (way, mut plan) in legs {
         let result = async {
-            // Read anew for each leg: the one before has moved the sequence
-            // numbers on.
-            let bus = connect(way, session.security_store(inputs.keyring)?).await?;
-            let result = session.program_queued(&bus, plan, inputs, observer).await;
+            // The device whose restart ended the connection before.
+            let mut missing: Option<RestartedDevice> = None;
 
-            if let Err(error) = bus.disconnect().await {
-                failures.push(ProjectFinalizationFailure::Disconnect(error.into()));
+            loop {
+                let retry_until = match (&missing, &restarted) {
+                    (Some(device), _) => Some(device.may_return_until()),
+                    (None, Some(device)) => Some(device.may_interrupt_until()),
+                    (None, None) => None,
+                };
+
+                // The security is read anew for each connection: the one before
+                // has moved the sequence numbers on.
+                let opened =
+                    connect_after(retry_until, || Ok(connect(way.clone(), session.security_store(inputs.keyring)?)))
+                        .await;
+
+                let bus = match (opened, &missing) {
+                    (Ok(bus), _) => bus,
+                    // Everything is programmed. That the interface is not back
+                    // changes nothing about it.
+                    (Err(error), Some(device)) if plan.devices.is_empty() => {
+                        log::warn!("no connection after the restart of `{}`: {error}", device.id);
+
+                        return Ok(ProjectBatchReport::default());
+                    }
+                    (Err(error), Some(device)) => {
+                        return Err(Error::InterfaceGone { device: device.id.clone(), source: Box::new(error) });
+                    }
+                    (Err(error), None) => return Err(error),
+                };
+
+                if let Some(device) = missing.take()
+                    && !device.is_back(&bus, observer).await
+                {
+                    log::warn!("`{}` has not answered since its restart", device.id);
+                }
+
+                let run = session.program_queued(&bus, plan, inputs, observer).await;
+                // A connection that is gone cannot be closed, either.
+                let is_broken = matches!(&run, Ok(run) if run.missing.is_some());
+
+                match bus.disconnect().await {
+                    Err(error) if is_broken => log::debug!("leaving the connection that is gone: {error}"),
+                    Err(error) => failures.push(ProjectFinalizationFailure::Disconnect(error.into())),
+                    Ok(()) => {}
+                }
+
+                let run = run?;
+                if run.restarted.is_some() {
+                    restarted = run.restarted;
+                }
+
+                let Some(device) = run.missing else { return Ok(run.report) };
+                done.extend(run.report.devices);
+                missing = Some(device);
+                plan = run.left;
             }
-
-            result
         }
         .await;
 

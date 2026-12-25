@@ -288,6 +288,8 @@ pub enum Phase {
     /// Doing what the operation is for: writing, erasing, reading or
     /// comparing. This is the only phase whose extent is known.
     Executing,
+    /// Waiting for the device to answer after the restart that ends a load.
+    Restarting,
 }
 
 impl Phase {
@@ -1130,6 +1132,11 @@ impl ProgrammingObserver for WorkerProgress<'_> {
 
         let _ = self.tx.send(WorkerMessage::Phase(Phase::of(stage)));
         let _ = self.tx.send(message);
+    }
+
+    fn awaiting_restart(&mut self, device: &ProjectDeviceId) {
+        let _ = self.tx.send(WorkerMessage::Phase(Phase::Restarting));
+        let _ = self.tx.send(WorkerMessage::Task(format!("{device}: waiting for its restart"), 0, 0));
     }
 
     async fn access_key(&mut self, device: &ProjectDeviceId, level: u8) -> Option<u32> {
