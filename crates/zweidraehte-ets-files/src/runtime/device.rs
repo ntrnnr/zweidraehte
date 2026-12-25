@@ -213,6 +213,10 @@ pub(crate) struct DeviceDefinition {
 
     /// Module parameters indexed by `ModuleDefId::ParameterId`.
     module_parameters: HashMap<String, ParameterInfo>,
+
+    /// The module argument that a parameter or a parameter reference has its
+    /// value from (`BaseValue`), by the ID of the parameter or reference.
+    argument_parameters: HashMap<String, String>,
 }
 
 impl DeviceDefinition {
@@ -234,6 +238,7 @@ impl DeviceDefinition {
             .collect();
         let module_defs = build_module_def_lookup(&program);
         let module_parameters = build_module_parameter_lookup(&module_defs);
+        let argument_parameters = build_argument_parameter_lookup(&module_defs);
 
         Self {
             program,
@@ -249,7 +254,16 @@ impl DeviceDefinition {
             com_object_ref_order,
             module_defs,
             module_parameters,
+            argument_parameters,
         }
+    }
+
+    /// The argument that the parameter or reference `id` of a module has its
+    /// value from. `id` can have the instance in front of it.
+    fn value_argument(&self, id: &str) -> Option<&str> {
+        let id = id.split_once("::").map_or(id, |(_, id)| id);
+
+        self.argument_parameters.get(id).map(String::as_str)
     }
 }
 
@@ -455,8 +469,15 @@ impl Device {
     /// What is visible follows from the values alone, not from the way to
     /// them, and calculating it takes far longer than storing a value. So
     /// whoever has many of them calculates it once.
+    ///
+    /// A parameter that has its value from an argument of its module keeps
+    /// that one.
     pub fn set_parameter_values(&mut self, values: impl IntoIterator<Item = (String, ParameterValue)>) {
         for (id, value) in values {
+            if self.definition.value_argument(&id).is_some() {
+                continue;
+            }
+
             if self.is_module_parameter(&id) {
                 let known = self.get_configuration_parameter_info(&id).is_some();
                 self.touched_module_params.insert(id.clone(), known);
@@ -758,6 +779,7 @@ impl Device {
             _ => None,
         });
         let (hidden, writable) = effective_access(info, reference);
+        let writable = writable && self.definition.value_argument(id).is_none();
         let modified = touched && value.as_deref() != default.as_ref();
 
         Some(ParameterDescription {
@@ -829,7 +851,7 @@ impl Device {
     pub(crate) fn configuration_parameter_is_writable(&self, id: &str) -> bool {
         let Some(info) = self.get_configuration_parameter_info(id) else { return false };
 
-        effective_access(info, self.configuration_parameter_ref(id)).1
+        self.definition.value_argument(id).is_none() && effective_access(info, self.configuration_parameter_ref(id)).1
     }
 
     fn configuration_parameter_ref(&self, id: &str) -> Option<&ParameterRef> {
@@ -1415,6 +1437,8 @@ impl Device {
         let mut values: Vec<_> = self
             .active_param_refs
             .iter()
+            // Whoever opens the file knows the arguments of its modules.
+            .filter(|id| self.definition.value_argument(id).is_none())
             .filter_map(|id| {
                 let info = self.get_configuration_parameter_info(id)?;
                 let reference = self.configuration_parameter_ref(id);
@@ -1457,6 +1481,12 @@ impl Device {
     pub(crate) fn module_parameter_default(&self, composite_id: &str) -> Option<ParameterValue> {
         let (instance_id, parameter_id) = composite_id.split_once("::")?;
         let expanded = self.expanded_modules.get(instance_id)?;
+        // Nothing else can be the value of such a parameter, so it is what the
+        // expansion gave it.
+        if self.definition.value_argument(parameter_id).is_some() {
+            return self.module_param_values.get(composite_id).cloned();
+        }
+
         let module_def = self.definition.module_defs.get(&expanded.module_def_id)?;
         let parameter_ref = module_def
             .static_section
@@ -1833,6 +1863,11 @@ impl Device {
         for active in assignments {
             let target =
                 self.qualify_parameter_ref(active.module_instance.as_deref(), &active.assignment.target_param_ref_ref);
+            // The argument of the module goes before any other value.
+            if self.definition.value_argument(&target).is_some() {
+                continue;
+            }
+
             let value = match (&active.assignment.source_param_ref_ref, &active.assignment.value) {
                 (Some(source), None) => {
                     let source = self.qualify_parameter_ref(active.module_instance.as_deref(), source);
@@ -2152,6 +2187,10 @@ impl Device {
 
     /// Store a value without recomputing visibility, as an edit would.
     fn store_value(&mut self, id: &str, value: ParameterValue) {
+        if self.definition.value_argument(id).is_some() {
+            return;
+        }
+
         if id.contains("::") {
             let known = self.get_configuration_parameter_info(id).is_some();
             self.module_param_values.insert(id.to_owned(), value);
@@ -3071,6 +3110,80 @@ fn build_module_parameter_lookup(module_defs: &HashMap<String, ModuleDef>) -> Ha
     parameters
 }
 
+/// Which parameters and references of modules have their value from an argument
+/// of the module, and from which one.
+///
+/// The argument takes the place of the value: `Value` is not added to it, though
+/// the name `BaseValue` suggests as much. Products number the channels of a
+/// device with such parameters, and declare 1 where the first one has 1.
+fn build_argument_parameter_lookup(module_defs: &HashMap<String, ModuleDef>) -> HashMap<String, String> {
+    let mut arguments = HashMap::new();
+
+    for module_def in module_defs.values() {
+        // The parameters of a union have no such attribute.
+        for item in module_def.static_section.parameters.iter().flat_map(|parameters| &parameters.items) {
+            if let ParameterItem::Parameter(parameter) = item
+                && let Some(argument) = &parameter.base_value
+            {
+                arguments.insert(parameter.id.clone(), argument.clone());
+            }
+        }
+
+        for reference in module_def.static_section.parameter_refs.iter().flat_map(|refs| &refs.refs) {
+            if let Some(argument) = reference.base_value.as_ref().or_else(|| arguments.get(&reference.ref_id)) {
+                arguments.insert(reference.id.clone(), argument.clone());
+            }
+        }
+    }
+
+    arguments
+}
+
+/// Give the parameters of one instance that have their value from an argument
+/// this value, in place of any other. Returns what is wrong with the product if
+/// the module does not have the argument.
+fn apply_argument_values(
+    values: &mut ParameterValues,
+    module: &ExpandedModule,
+    module_def: &ModuleDef,
+    definition: &DeviceDefinition,
+) -> Result<(), String> {
+    let mut apply = |id: &str, parameter_id: &str| {
+        let Some(argument_id) = definition.value_argument(id) else { return Ok(()) };
+
+        let argument = module_def
+            .arguments
+            .iter()
+            .flat_map(|arguments| &arguments.arguments)
+            .find(|argument| argument.id == argument_id)
+            .and_then(|argument| module.args.get(&argument.name))
+            .ok_or_else(|| format!("module {} has no argument {argument_id} for parameter {id}", module.instance_id))?;
+        let raw = match argument {
+            ModuleArgValue::Numeric(value) => value.to_string(),
+            ModuleArgValue::Text(value) => value.clone(),
+        };
+
+        let parameter = definition.module_parameters.get(&format!("{}::{parameter_id}", module_def.id));
+        let parameter_type = parameter.and_then(|parameter| definition.param_types.get(&parameter.type_id));
+        values.insert(format!("{}::{id}", module.instance_id), parse_value_for_type(parameter_type, &raw));
+
+        Ok(())
+    };
+
+    for item in module_def.static_section.parameters.iter().flat_map(|parameters| &parameters.items) {
+        if let ParameterItem::Parameter(parameter) = item {
+            apply(&parameter.id, &parameter.id)?;
+        }
+    }
+
+    module_def
+        .static_section
+        .parameter_refs
+        .iter()
+        .flat_map(|refs| &refs.refs)
+        .try_for_each(|reference| apply(&reference.id, &reference.ref_id))
+}
+
 /// Give the parameters of one instance their initial values, except where they
 /// already have some.
 fn initialize_module_param_values(
@@ -3379,6 +3492,13 @@ impl ModuleExpander<'_> {
             &definition.module_parameters,
             &definition.param_types,
         );
+        if let Err(error) =
+            apply_argument_values(self.module_param_values, &self.expanded[&instance_id], module_def, definition)
+        {
+            self.error = Some(error);
+
+            return;
+        }
 
         // The modules inside have an instance for every one of this module, so
         // the rounds that made this one do not count for them again.
@@ -4849,6 +4969,58 @@ mod tests {
                 && second.read_on_init
         );
         assert_eq!(second.flag_sources.communication, EffectiveValueSource::Product);
+    }
+
+    /// `Level` and `RootMode` are the number of the channel, whatever value they
+    /// declare, are set to or are assigned. The objects of a channel go by it.
+    #[test]
+    fn a_parameter_with_a_base_value_is_the_argument_of_its_module() {
+        let xml = ALLOCATOR_REPEAT_FIXTURE
+            .replace(r#"Value="7">"#, r#"Value="7" BaseValue="M-00FA_A-5_MD-1_A-CH">"#)
+            .replace(
+                r#"Access="None" Value="0"><Memory"#,
+                r#"Access="None" Value="0" BaseValue="M-00FA_A-5_MD-1_A-CH"><Memory"#,
+            )
+            .replace(
+                r#"<ComObjectRefRef RefId="M-00FA_A-5_MD-1_O-1_R-1" />"#,
+                r#"<choose ParamRefId="M-00FA_A-5_MD-1_P-1_R-1"><when test="2"><ComObjectRefRef RefId="M-00FA_A-5_MD-1_O-1_R-1" /></when></choose>"#,
+            );
+        let selected =
+            SelectedProduct::from_document(parse_application_program(&xml).expect("the fixture parses"), None, None)
+                .expect("selected product with argument values");
+        let mut device = Device::from_product(Arc::new(selected), None, None);
+
+        let level = |channel| format!("M-00FA_A-5_MD-1_M-1@M-00FA_A-5_X-1[{channel:010}]::M-00FA_A-5_MD-1_P-1_R-1");
+        let check = |device: &Device| {
+            for channel in 1..=2 {
+                let level = level(channel);
+                let mode = level.replace("P-1_R-1", "P-2_R-2");
+                let expected = Some(ParameterValue::Integer(channel));
+
+                assert_eq!(device.get_module_parameter_value_by_composite_id(&level).cloned(), expected);
+                assert_eq!(device.get_module_parameter_value_by_composite_id(&mode).cloned(), expected);
+
+                let description = device.parameter_description(&level).expect("the level is known");
+                assert!(!description.writable && !description.modified);
+            }
+            assert_eq!(numbers(device), [230], "only the second channel has its object");
+            assert!(device.values_to_store().iter().all(|(id, _)| !id.contains("::")));
+        };
+        check(&device);
+
+        assert!(matches!(
+            device.try_set_parameter_value(&level(1), ParameterValue::Integer(5)),
+            Err(ConfigurationError::NotConfigurable(_))
+        ));
+        device.set_parameter_value(&level(1), ParameterValue::Integer(5));
+        check(&device);
+
+        let evaluated = device.evaluate(&[]).expect("the device evaluates");
+        for channel in 1..=2 {
+            let storage = level(channel).replace("_R-1", "");
+            let stored = evaluated.parameter_overlays().filter(|overlay| overlay.id == storage).last();
+            assert_eq!(stored.expect("the level is stored").value.as_ref(), &ParameterValue::Integer(channel));
+        }
     }
 
     #[test]

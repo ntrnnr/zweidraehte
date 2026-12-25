@@ -134,7 +134,7 @@ pub enum ModuleArgRole {
     /// Used for ComObject/@BaseNumber - object numbering.
     /// Allocates is computed from MODULE_COMM_OBJECTS length.
     ObjectNumber,
-    /// Used for Parameter/@BaseValue - relative parameter values
+    /// Used for Parameter/@BaseValue - the argument is the value of the parameter
     ValueBase,
     /// Generic argument without special handling
     #[default]

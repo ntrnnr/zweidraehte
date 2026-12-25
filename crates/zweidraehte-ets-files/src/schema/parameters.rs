@@ -810,9 +810,8 @@ pub struct Parameter {
     pub initial_value: Option<String>,
     #[serde(rename = "@Value")]
     pub value: String,
-    /// Reference to a module argument for relative value calculation.
-    /// When set, the final value = argument_value + Value.
-    /// Used in modules to add a base value to parameter defaults.
+    /// The module argument that is the value, in place of `Value` and of any
+    /// other one. It is not added to `Value`.
     #[serde(rename = "@BaseValue", skip_serializing_if = "Option::is_none")]
     pub base_value: Option<String>,
     #[serde(rename = "@InternalDescription", skip_serializing_if = "Option::is_none")]

@@ -1030,7 +1030,7 @@ args {
 | `param_offset` | `ParamOffset` | Base address for parameters (generates `BaseOffset`) |
 | `object_number` | `ObjectNumber` | Base index for comm objects (generates `BaseNumber`) |
 | `display(N)` | `Channel` | For `{{ArgName}}` text templates; N = values consumed per instance |
-| `value_base(N)` | `ValueBase` | Base for enum/value parameters (generates `BaseValue`); N = allocation count |
+| `value_base(N)` | `ValueBase` | The value of the parameters (generates `BaseValue`), in place of their default; N = allocation count |
 | `text(N)` | `Text` | String argument with max length N |
 | `custom` | `Custom` | Generic argument for other uses |
 

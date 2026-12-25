@@ -1001,7 +1001,7 @@ impl MtxmlGenerator {
     ///
     /// Creates the Parameters and ParameterRefs elements for the module's Static section.
     /// Parameters use `BaseOffset` to reference the module's parameter base argument,
-    /// and `BaseValue` to reference the module's value base argument for relative values.
+    /// and `BaseValue` to reference the module's value base argument, which is their value.
     ///
     /// Returns (Parameters, ParameterRefs, picture_param_map) where picture_param_map
     /// maps baggage names to their assigned param numbers for use in layout generation.
