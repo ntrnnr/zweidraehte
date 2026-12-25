@@ -614,6 +614,7 @@ pub const TEXTS: Texts = Texts {
     unload_application: "Applikation entladen",
     unload_all: "Adresse und Applikation entladen",
     compare_device: "Mit dem Projekt vergleichen",
+    compare_memory: "Mit dem Projekt vergleichen, einschließlich Programmspeicher",
     device_info: "Geräteinformationen",
     read_parameters: "Am Gerät eingestellte Parameter lesen",
     restart_device: "Neu starten",
@@ -665,6 +666,15 @@ pub const TEXTS: Texts = Texts {
     communication_not_compared: "Die Gruppenkommunikation konnte nicht verglichen werden.",
     parameters_not_compared: "Die Parameter konnten nicht verglichen werden.",
     no_visible_parameter: "Es ist kein sichtbarer Parameter betroffen.",
+    program_memory_matches: "Der Programmspeicher stimmt überein.",
+    different_key: "Anderer Schlüssel",
+    not_secured: "Nicht gesichert",
+    installation_number: "Installationsnummer",
+    address_assignment: "IP-Adressvergabe",
+    tunnel_addresses: "Zusätzliche physikalische Adressen",
+    secure_management: "Gesicherte Geräteverwaltung",
+    secure_tunnelling: "Gesichertes Tunneling",
+    secure_routing: "Gesichertes Routing",
     in_project: "Projekt",
     no_addresses: "keine",
     cannot_be_read: "ungültiger Wert",
@@ -784,6 +794,18 @@ pub const TEXTS: Texts = Texts {
     differing_octets: |count| match count {
         1 => "1 Oktett weicht ab".into(),
         _ => format!("{count} Oktette weichen ab"),
+    },
+    missing_keys: |addresses| format!("Im Gerät fehlende Gruppenschlüssel: {addresses}"),
+    other_keys: |addresses| format!("Abweichende Gruppenschlüssel im Gerät: {addresses}"),
+    surplus_keys: |addresses| format!("Nur im Gerät vorhandene Gruppenschlüssel: {addresses}"),
+    missing_senders: |addresses| format!("Im Gerät fehlende gesicherte Sender: {addresses}"),
+    surplus_senders: |addresses| format!("Nur im Gerät vorhandene gesicherte Sender: {addresses}"),
+    program_memory_differs: |count| {
+        let octets = if count == 1 { "1 Oktett" } else { &format!("{count} Oktetten") };
+
+        format!(
+            "Der Programmspeicher weicht in {octets} ab. Das kann normal sein, da ein laufendes Programm einen Teil davon nutzt."
+        )
     },
     differing_filter: |count| match count {
         1 => "Die Filtertabelle weicht bei 1 Gruppenadresse ab.".into(),

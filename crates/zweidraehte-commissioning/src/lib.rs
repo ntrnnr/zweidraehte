@@ -127,10 +127,15 @@ pub enum ProjectTask {
     /// programming button would. Nothing is loaded or erased, and nothing
     /// on record about the device changes.
     ProgrammingMode(bool),
-    /// Compare the device's current configuration with the project. Return
-    /// differences in the device report without updating the device or its
-    /// programming record.
+    /// Compare the device's current configuration with the project: its
+    /// parameters, its group communication with the security of it, and its IP
+    /// settings. Return differences in the device report without updating the
+    /// device or its programming record.
     Compare,
+    /// As `Compare`, and compare the memory of the program itself, which can
+    /// take minutes. What differs there is reported apart from the rest,
+    /// since a running device changes some of it.
+    CompareAll,
     /// Read device identity, application information, and load state into the
     /// report. Leave the device and programming record unchanged.
     Info,
@@ -152,7 +157,13 @@ impl ProjectTask {
             Self::Load(options) => {
                 options.intersects(DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION)
             }
-            Self::Unload(_) | Self::Reset | Self::ProgrammingMode(_) | Self::Compare | Self::Info | Self::Read => false,
+            Self::Unload(_)
+            | Self::Reset
+            | Self::ProgrammingMode(_)
+            | Self::Compare
+            | Self::CompareAll
+            | Self::Info
+            | Self::Read => false,
         }
     }
 
@@ -160,7 +171,12 @@ impl ProjectTask {
     /// configures, to load it or to compare a device with it. That needs
     /// the device's group communication, its secure peers and its builds.
     pub fn needs_application(self) -> bool {
-        self.loads_application() || self == Self::Compare
+        self.loads_application() || self.is_comparison()
+    }
+
+    /// Whether the task compares a device with the project.
+    pub fn is_comparison(self) -> bool {
+        matches!(self, Self::Compare | Self::CompareAll)
     }
 }
 
@@ -444,7 +460,7 @@ impl PlannedProjectDevice {
     /// state can require a full application download.
     pub fn download_build(&self) -> Option<std::result::Result<DownloadBuild, DownloadBuildError>> {
         let options = self.options & (DownloadOptions::APPLICATION | DownloadOptions::MEDIUM_CONFIGURATION);
-        if matches!(self.task, ProjectTask::Unload(_) | ProjectTask::Compare) || options.is_empty() {
+        if matches!(self.task, ProjectTask::Unload(_)) || self.task.is_comparison() || options.is_empty() {
             return None;
         }
 
@@ -917,7 +933,7 @@ impl ProjectPlanner<'_> {
                     DownloadOptions::from_bits(0)
                 }
                 // A comparison is of the application, all of it.
-                ProjectTask::Compare => DownloadOptions::APPLICATION,
+                ProjectTask::Compare | ProjectTask::CompareAll => DownloadOptions::APPLICATION,
             };
 
             Ok(PlannedProjectDevice {

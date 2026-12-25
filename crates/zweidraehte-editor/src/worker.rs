@@ -126,22 +126,25 @@ impl UnloadScope {
 }
 
 /// What a device can be asked or told without anything being loaded into
-/// it. The three that only read come first: they are the ones reached for
+/// it. Those that only read come first: they are the ones reached for
 /// without a second thought.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeviceTask {
     Compare,
+    /// Also the memory that belongs to the program itself.
+    CompareAll,
     Info,
     Read,
     Restart,
 }
 
 impl DeviceTask {
-    pub const ALL: [Self; 4] = [Self::Compare, Self::Info, Self::Read, Self::Restart];
+    pub const ALL: [Self; 5] = [Self::Compare, Self::CompareAll, Self::Info, Self::Read, Self::Restart];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Compare => "Compare with the project",
+            Self::CompareAll => "Compare all of the memory",
             Self::Info => "Device info",
             Self::Read => "Read adjusted parameters",
             Self::Restart => "Restart",
@@ -151,6 +154,10 @@ impl DeviceTask {
     pub const fn description(self) -> &'static str {
         match self {
             Self::Compare => "Reads the device back and says where it differs from the project. Nothing is written.",
+            Self::CompareAll => {
+                "As the comparison with the project, and reads the memory of the program itself. That can take \
+                 minutes. Nothing is written."
+            }
             Self::Info => "Asks the device what it holds and shows what it says. Nothing is written.",
             Self::Read => {
                 "Reads the parameters that can be changed on the device itself and shows them. Nothing is written, \
@@ -163,6 +170,7 @@ impl DeviceTask {
     fn task(self) -> ProjectTask {
         match self {
             Self::Compare => ProjectTask::Compare,
+            Self::CompareAll => ProjectTask::CompareAll,
             Self::Info => ProjectTask::Info,
             Self::Read => ProjectTask::Read,
             Self::Restart => ProjectTask::Reset,
@@ -836,7 +844,7 @@ fn device_task_summary(task: DeviceTask, device: &ProjectDeviceId, report: &Proj
 
     match task {
         DeviceTask::Restart => lines.push(format!("Restarted {device}")),
-        DeviceTask::Compare => match found.and_then(|found| found.comparison.as_ref()) {
+        DeviceTask::Compare | DeviceTask::CompareAll => match found.and_then(|found| found.comparison.as_ref()) {
             Some(comparison) => {
                 lines.push(if comparison.is_equal() {
                     format!("{device} holds what the project configures")

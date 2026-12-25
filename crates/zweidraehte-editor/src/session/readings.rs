@@ -59,7 +59,7 @@ impl Session {
         for device in &mut report.devices {
             match device.task {
                 ProjectTask::Info | ProjectTask::Read | ProjectTask::Reset | ProjectTask::ProgrammingMode(_) => {}
-                ProjectTask::Compare => {
+                ProjectTask::Compare | ProjectTask::CompareAll => {
                     let contents = device.comparison.as_mut().and_then(|comparison| comparison.contents.take());
                     let product = self.editor.project().devices.get(&device.id).map(|device| device.product.clone());
 

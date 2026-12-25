@@ -614,6 +614,7 @@ pub const TEXTS: Texts = Texts {
     unload_application: "Unload application",
     unload_all: "Unload address and application",
     compare_device: "Compare with project",
+    compare_memory: "Compare with project, including program memory",
     device_info: "Device information",
     read_parameters: "Read parameters set on the device",
     restart_device: "Restart",
@@ -665,6 +666,15 @@ pub const TEXTS: Texts = Texts {
     communication_not_compared: "Group communication could not be compared.",
     parameters_not_compared: "The parameters could not be compared.",
     no_visible_parameter: "No visible parameter is affected.",
+    program_memory_matches: "The program memory matches.",
+    different_key: "Different key",
+    not_secured: "Not secured",
+    installation_number: "Installation number",
+    address_assignment: "IP address assignment",
+    tunnel_addresses: "Additional individual addresses",
+    secure_management: "Secure device management",
+    secure_tunnelling: "Secure tunnelling",
+    secure_routing: "Secure routing",
     in_project: "Project",
     no_addresses: "none",
     cannot_be_read: "invalid value",
@@ -780,6 +790,18 @@ pub const TEXTS: Texts = Texts {
     differing_octets: |count| match count {
         1 => "1 octet differs".into(),
         _ => format!("{count} octets differ"),
+    },
+    missing_keys: |addresses| format!("Group keys missing in the device: {addresses}"),
+    other_keys: |addresses| format!("Group keys that are different in the device: {addresses}"),
+    surplus_keys: |addresses| format!("Group keys only in the device: {addresses}"),
+    missing_senders: |addresses| format!("Secured senders missing in the device: {addresses}"),
+    surplus_senders: |addresses| format!("Secured senders only in the device: {addresses}"),
+    program_memory_differs: |count| {
+        let octets = if count == 1 { "1 octet" } else { &format!("{count} octets") };
+
+        format!(
+            "The program memory differs in {octets}. This can be normal, because a running program uses part of it."
+        )
     },
     differing_filter: |count| match count {
         1 => "The filter table differs in 1 group address.".into(),

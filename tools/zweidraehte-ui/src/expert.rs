@@ -22,6 +22,7 @@ use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_proto::com_object::ComObjectFlags;
 
 use crate::columns::Column;
+use crate::comparison::object_security;
 use crate::contents::{name_or, priority_label};
 use crate::hex::{Hex, Owner};
 use crate::icons;
@@ -1224,6 +1225,7 @@ fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names<'_>) -> Strin
 enum Subject {
     Own,
     Address([u8; 2]),
+    Device([u8; 2]),
     Link { address: Option<[u8; 2]>, object: u16 },
     Object(u16),
 }
@@ -1237,7 +1239,9 @@ impl Subject {
             RowContent::Association { connection, object, unused: false, .. } => {
                 Self::Link { address: connected(tables, connection).map(|address| address.0), object }
             }
-            RowContent::Object { number, .. } => Self::Object(number),
+            RowContent::Object { number, .. } | RowContent::ObjectSecurity { number, .. } => Self::Object(number),
+            RowContent::GroupKey { connection } => Self::Address(connected(tables, connection)?.0),
+            RowContent::Peer { address, .. } => Self::Device(address.0),
             _ => return None,
         })
     }
@@ -1247,16 +1251,18 @@ impl Subject {
 struct TwoTables<'a> {
     project: &'a [PlacedTable],
     device: &'a [PlacedTable],
+    other_keys: &'a [GroupAddress],
     rows: BTreeMap<Subject, &'a PlacedRow>,
 }
 
 impl<'a> TwoTables<'a> {
     /// `None` where the device was not asked for the table of this `kind`.
-    fn new(kind: TableKind, project: &'a [PlacedTable], device: &'a [PlacedTable]) -> Option<Self> {
+    fn new(kind: TableKind, project: &'a [PlacedTable], contents: &'a DeviceContents) -> Option<Self> {
+        let device = &contents.tables[..];
         let table = device.iter().find(|table| table.kind == kind)?;
         let rows = table.rows.iter().filter_map(|row| Some((Subject::of(row, device)?, row))).collect();
 
-        Some(Self { project, device, rows })
+        Some(Self { project, device, other_keys: &contents.other_keys, rows })
     }
 
     /// What the device has instead of `row`. `None` where that is the same.
@@ -1266,13 +1272,28 @@ impl<'a> TwoTables<'a> {
     fn difference(&self, row: &PlacedRow) -> Option<String> {
         let subject = Subject::of(row, self.project)?;
         let Some(other) = self.rows.get(&subject) else {
-            // A device may have fewer objects than the program declares.
-            return (!matches!(subject, Subject::Object(_))).then(|| texts().not_on_device.to_owned());
+            // A device may have fewer objects than the program declares. One
+            // without a row is not secured.
+            let is_expected = match row.content {
+                RowContent::Object { .. } => false,
+                RowContent::ObjectSecurity { flags, .. } => flags != 0,
+                _ => true,
+            };
+
+            return is_expected.then(|| texts().not_on_device.to_owned());
         };
 
         match (row.content, other.content) {
             (RowContent::OwnAddress(ours), RowContent::OwnAddress(theirs)) => {
                 (ours != theirs).then(|| theirs.to_string())
+            }
+            (RowContent::GroupKey { .. }, RowContent::GroupKey { .. }) => {
+                let has_other = self.other_keys.iter().any(|address| subject == Subject::Address(address.0));
+
+                has_other.then(|| texts().different_key.to_owned())
+            }
+            (RowContent::ObjectSecurity { flags: ours, .. }, RowContent::ObjectSecurity { flags: theirs, .. }) => {
+                (ours != theirs).then(|| object_security(theirs).to_owned())
             }
             (RowContent::Association { sending: ours, .. }, RowContent::Association { sending: theirs, .. }) => {
                 (ours != theirs).then(|| role_label(false, theirs).to_owned())
@@ -1370,7 +1391,7 @@ fn table_rows(
     contents: Option<&DeviceContents>,
     has_only_differences: bool,
 ) -> Table<usize> {
-    let two = contents.and_then(|contents| TwoTables::new(table.kind, &part.tables, &contents.tables));
+    let two = contents.and_then(|contents| TwoTables::new(table.kind, &part.tables, contents));
     let more = two.as_ref().map(|two| two.more(table)).unwrap_or_default();
     let device_start = contents
         .and_then(|contents| contents.tables.iter().find(|held| held.kind == table.kind))

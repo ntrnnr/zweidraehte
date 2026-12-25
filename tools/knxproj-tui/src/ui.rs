@@ -2772,7 +2772,7 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
     let verb = match operation.request() {
         OperationRequest::Program { .. } => "Programming",
         OperationRequest::Unload { .. } => "Unloading",
-        OperationRequest::Task { task: DeviceTask::Compare, .. } => "Comparing",
+        OperationRequest::Task { task: DeviceTask::Compare | DeviceTask::CompareAll, .. } => "Comparing",
         OperationRequest::Task { task: DeviceTask::Info, .. } => "Asking",
         OperationRequest::Task { task: DeviceTask::Read, .. } => "Reading",
         OperationRequest::Task { task: DeviceTask::Restart, .. } => "Restarting",
@@ -2782,7 +2782,7 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
         (None, _) => (Color::Cyan, format!(" ⚡ {verb} device ")),
         // What a comparison, a device info or a read found is the result
         // itself, and is titled by what it is.
-        (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Compare, .. }) => {
+        (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Compare | DeviceTask::CompareAll, .. }) => {
             (Color::Green, " ✔ Comparison ".to_owned())
         }
         (Some(Ok(_)), OperationRequest::Task { task: DeviceTask::Info, .. }) => {

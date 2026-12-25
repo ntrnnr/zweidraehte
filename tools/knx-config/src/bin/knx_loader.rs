@@ -305,6 +305,11 @@ enum Command {
     Compare {
         /// Device to compare
         device: String,
+        /// Also compare the memory of the program itself, which can take
+        /// minutes. What differs there does not count as a difference, since a
+        /// running device changes some of it
+        #[arg(long)]
+        all: bool,
     },
     /// Ask the selected device what it holds and print it; nothing is
     /// written
@@ -736,7 +741,7 @@ async fn main() -> Result<()> {
             )
             .await
         }
-        Command::Compare { device } => {
+        Command::Compare { device, all } => {
             // A comparison asks none of a load's questions either.
             let observer = ProgressPrinter {
                 programming_mode_wait: PROGRAMMING_MODE_WAIT,
@@ -754,7 +759,8 @@ async fn main() -> Result<()> {
             // for a device that holds what the project configures, 1 for
             // one that differs, 2 where the comparison could not be made.
             let compared =
-                run_compare(store, args.master_data.as_deref(), &args.target, &args.security, &device, observer).await;
+                run_compare(store, args.master_data.as_deref(), &args.target, &args.security, &device, all, observer)
+                    .await;
 
             match compared {
                 Ok(true) => Ok(()),
@@ -2254,12 +2260,14 @@ async fn run_compare(
     target: &OptionalTargetArgs,
     security: &SecurityArgs,
     device_id: &str,
+    all: bool,
     mut observer: ProgressPrinter,
 ) -> Result<bool> {
     let project_keys = project_tunnel_keyring(target, security, &store)
         .context("while attempting to select the secure tunnel's credentials")?;
     let selected = [ProjectDeviceId::new(device_id).context("while attempting to parse the device identifier")?];
-    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, ProjectTask::Compare);
+    let task = if all { ProjectTask::CompareAll } else { ProjectTask::Compare };
+    let mut request = ProjectInputRequest::new(&selected, BatchSelection::Selected, task);
     request.sources.master_data = master_data;
     request.sources.keyring_path = security.keyring_path();
 
@@ -2838,7 +2846,7 @@ mod tests {
     fn cli_exposes_a_comparison() {
         assert!(matches!(
             Args::try_parse_from(["knx-loader", "compare", "button"]).expect("comparison parses").command,
-            Command::Compare { device } if device == "button"
+            Command::Compare { device, all: false } if device == "button"
         ));
         assert!(Args::try_parse_from(["knx-loader", "compare"]).is_err());
     }

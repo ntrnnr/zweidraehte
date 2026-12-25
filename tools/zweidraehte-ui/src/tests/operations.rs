@@ -15,7 +15,7 @@ use zweidraehte_commissioning::{
     ProjectTask, ReadParameter,
 };
 use zweidraehte_download::interp::OctetDifference;
-use zweidraehte_download::{Comparison, DeviceContents, Difference, Segment};
+use zweidraehte_download::{Comparison, DeviceContents, Difference, IpSetting, Segment};
 use zweidraehte_editor::worker::{
     Answer, DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
     Worker, WorkerMessage, WorkerOutcome,
@@ -532,6 +532,113 @@ fn what_a_device_holds_is_shown_next_to_the_plan() {
     harness.run_steps(20);
     assert!(harness.query_by_role_and_label(Role::Row, own).is_none());
     harness.get_by_role_and_label(Role::Row, "4003h Only in the device 08 09 1/0/9");
+}
+
+#[test]
+fn a_comparison_tells_how_the_security_and_the_ip_side_differ() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Compare with project, including program memory");
+
+    let group = |line| GroupAddress([0x08, line]);
+    let mut comparison = Comparison::default();
+    comparison.application_program_loaded = Some(true);
+    comparison.differences = vec![
+        Difference::GroupKeys { missing: vec![group(1), group(2)], other: vec![group(3)], surplus: Vec::new() },
+        Difference::SecurityPeers { missing: Vec::new(), surplus: vec![IndividualAddress::new(1, 1, 9)] },
+        Difference::ObjectSecurity { object: 0, configured: 3, device: 0 },
+        Difference::IpSetting { setting: IpSetting::AddressAssignment, configured: vec![4], device: vec![1] },
+        Difference::IpSetting { setting: IpSetting::SecureRouting, configured: vec![1], device: vec![0] },
+    ];
+    let own = OctetDifference { location: ResourceLocation::standard_memory(0x4000), configured: 1, device: 2 };
+    comparison.program_memory = Some(vec![own]);
+    let mut report = report_of("actuator", ProjectTask::CompareAll);
+    report.devices[0].comparison = Some(comparison);
+    bus.finish("not shown", report);
+    harness.run_steps(20);
+
+    harness.get_by_label("Group keys missing in the device: 1/0/1, 1/0/2");
+    harness.get_by_label("Group keys that are different in the device: 1/0/3");
+    assert!(!has_text(&harness, "Group keys only in the device"));
+    harness.get_by_label("Secured senders only in the device: 1.1.9");
+    for sides in [
+        "Project: Authentication and confidentiality\nDevice: Not secured",
+        "Project: Automatic (DHCP)\nDevice: Fixed",
+        "Project: On\nDevice: Off",
+        "The program memory differs in 1 octet.",
+    ] {
+        assert!(has_text(&harness, sides), "{sides}");
+    }
+}
+
+#[test]
+fn the_security_tables_of_a_device_are_shown_next_to_the_plan() {
+    let secured = |keys: &[u16], flags: u8, sequence| {
+        let at = |property| ResourceLocation::property(17, 0, property, 0);
+        let row = |index: usize, length: u32, content| PlacedRow { offset: index as u32 * length, length, content };
+        let table = |kind, property, rows: Vec<PlacedRow>| PlacedTable {
+            kind,
+            range: ImageRange::new(at(property), rows.iter().map(|row| row.length).sum()),
+            pointers: Vec::new(),
+            rows,
+        };
+        let keys = keys.iter().enumerate();
+        let sender = RowContent::Peer { address: IndividualAddress::new(1, 1, 9), sequence };
+
+        [
+            table(
+                TableKind::GroupKeys,
+                53,
+                keys.map(|(index, connection)| row(index, 18, RowContent::GroupKey { connection: *connection }))
+                    .collect(),
+            ),
+            table(TableKind::SecurityPeers, 54, vec![row(0, 8, sender)]),
+            table(TableKind::ObjectSecurity, 61, vec![row(0, 1, RowContent::ObjectSecurity { number: 0, flags })]),
+        ]
+    };
+
+    let (project, bus) = (plain_house(), Bus::default());
+    let plan = || {
+        let mut plan = dimmer_plan();
+        plan.parts[0].tables.retain(|table| table.kind != TableKind::GroupKeys);
+        plan.parts[0].tables.extend(secured(&[1], 3, 5));
+
+        plan
+    };
+    let mut harness = planned_dimmer(&project, "Tables", plan());
+    bus.listen_to(harness.state_mut());
+    choose(&mut harness, "Compare with project");
+
+    let mut report = differing_dimmer();
+    let contents = report.devices[0].comparison.as_mut().and_then(|comparison| comparison.contents.as_mut());
+    let contents = contents.expect("it was given some");
+    contents.tables[0].rows[1].content = RowContent::GroupAddress(GroupAddress([0x08, 0x01]));
+    contents.tables.extend(secured(&[1], 0, 70));
+    contents.other_keys = vec![GroupAddress([0x08, 0x01])];
+    bus.finish("not shown", report);
+    harness.run_steps(20);
+    plan_dimmer(harness.state_mut(), plan());
+    harness.run_steps(20);
+
+    let row_with = |harness: &Harness<'_, _>, text: &str| {
+        harness
+            .query_all_by_role(Role::Row)
+            .any(|row| row.accesskit_node().label().is_some_and(|label| label.contains(text)))
+    };
+    for (table, different) in [("Group key table", "Different key"), ("Security of the objects", "Not secured")] {
+        harness.get_by_label_contains(table).click();
+        harness.run_steps(20);
+        assert!(row_with(&harness, different), "{table}");
+    }
+
+    // The sequence number is another one with every telegram.
+    harness.get_by_label_contains("Secured senders").click();
+    harness.run_steps(20);
+    assert!(row_with(&harness, "1.1.9"));
+    harness.get_by_role_and_label(Role::CheckBox, "Only differences").click();
+    harness.run_steps(20);
+    assert!(!row_with(&harness, "1.1.9"));
 }
 
 #[test]

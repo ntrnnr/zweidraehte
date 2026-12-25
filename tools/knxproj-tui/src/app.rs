@@ -5206,7 +5206,7 @@ mod project_editor_tests {
         app.operations.device_task_menu = Some(DeviceTask::Compare);
         app.operations.move_device_task_selection(1);
 
-        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Info));
+        assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::CompareAll));
 
         app.operations.move_device_task_selection(10);
 
@@ -5216,11 +5216,11 @@ mod project_editor_tests {
 
         assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Compare));
 
-        app.operations.select_device_task(2);
+        app.operations.select_device_task(3);
 
         assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Read));
 
-        app.operations.select_device_task(3);
+        app.operations.select_device_task(4);
 
         assert_eq!(app.operations.device_task_menu(), Some(DeviceTask::Restart));
 

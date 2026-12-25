@@ -334,6 +334,7 @@ fn reconcile_serials(session: &ProjectCommissioningSession, outcome: &mut Outcom
             | ProjectTask::Reset
             | ProjectTask::ProgrammingMode(_)
             | ProjectTask::Compare
+            | ProjectTask::CompareAll
             | ProjectTask::Info
             | ProjectTask::Read => continue,
             ProjectTask::Update | ProjectTask::Load(_) => {

@@ -7,7 +7,7 @@
 
 use super::ReadParameter;
 use zweidraehte_download::profile::ResourceName;
-use zweidraehte_download::{Comparison, CouplerKind, DeviceInfo, InfoSection, InfoValue};
+use zweidraehte_download::{Comparison, CouplerKind, DeviceInfo, Difference, InfoSection, InfoValue};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 
 /// Format a comparison report with a line for each part and each difference.
@@ -26,7 +26,18 @@ pub fn comparison_lines(found: &Comparison) -> Vec<String> {
         part("parameters", found.parameters_loaded),
         part("group communication", found.communication_part_loaded),
     ];
+    // Only a device whose IP side was looked at can differ here.
+    if found.differences.iter().any(|difference| matches!(difference, Difference::IpSetting { .. })) {
+        lines.push(part("IP settings", Some(false)));
+    }
     lines.extend(found.differences.iter().map(ToString::to_string));
+
+    if let Some(own) = &found.program_memory {
+        lines.push(match own.len() {
+            0 => "the program's own memory is as loaded".to_owned(),
+            count => format!("the program's own memory: {count} octet(s) differ, which a running device can cause"),
+        });
+    }
 
     lines
 }
@@ -164,8 +175,6 @@ mod tests {
 
     #[test]
     fn a_comparison_is_told_part_by_part_and_difference_by_difference() {
-        use zweidraehte_download::Difference;
-
         let mut found = Comparison::default();
         found.application_program_loaded = Some(true);
         found.parameters_loaded = Some(false);

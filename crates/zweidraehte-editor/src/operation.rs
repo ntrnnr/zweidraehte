@@ -316,7 +316,10 @@ impl Operation {
     /// a comparison found to differ. `None` for any other operation, and for
     /// one that failed.
     pub fn read_parameters(&self) -> Option<&[ReadParameter]> {
-        if !matches!(self.request, OperationRequest::Task { task: DeviceTask::Read | DeviceTask::Compare, .. }) {
+        if !matches!(self.request, OperationRequest::Task {
+            task: DeviceTask::Read | DeviceTask::Compare | DeviceTask::CompareAll,
+            ..
+        }) {
             return None;
         }
 

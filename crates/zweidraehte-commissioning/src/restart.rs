@@ -59,7 +59,11 @@ impl RestartedDevice {
         let is_restarted = match planned.task {
             ProjectTask::Update | ProjectTask::Load(_) | ProjectTask::Reset => true,
             ProjectTask::Unload(options) => !options.intersects(DownloadOptions::NETWORK_CONFIGURATION),
-            ProjectTask::ProgrammingMode(_) | ProjectTask::Compare | ProjectTask::Info | ProjectTask::Read => false,
+            ProjectTask::ProgrammingMode(_)
+            | ProjectTask::Compare
+            | ProjectTask::CompareAll
+            | ProjectTask::Info
+            | ProjectTask::Read => false,
         };
 
         is_restarted.then(|| Self {

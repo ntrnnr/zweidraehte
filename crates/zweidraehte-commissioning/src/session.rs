@@ -15,7 +15,7 @@ use zweidraehte_client::security::{Keyring, SecurityStore};
 use zweidraehte_download::path::{CommunicationPath, Domain};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
-    AdjustedParameter, Compare, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
+    AdjustedParameter, CompareFurther, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
     LoadOutcome, LoadStage, LoadWarning, ProgrammingMode, Read, Reset, TaskRequest, Unload,
 };
 use zweidraehte_ets_files::product::ProductData;
@@ -900,8 +900,9 @@ impl DeviceJob<'_> {
             ProjectTask::ProgrammingMode(on) => {
                 (link.perform(ProgrammingMode::new(on, &mut callbacks), state).await, None)
             }
-            ProjectTask::Compare => {
-                let (outcome, found) = link.perform(Compare, state).await.split();
+            ProjectTask::Compare | ProjectTask::CompareAll => {
+                let compare = CompareFurther::default().with_program_memory(planned.task == ProjectTask::CompareAll);
+                let (outcome, found) = link.perform(compare, state).await.split();
                 let finding = found.map(|mut found| {
                     let differing = found.contents.as_mut().map(|contents| {
                         let held = std::mem::take(&mut contents.parameters);

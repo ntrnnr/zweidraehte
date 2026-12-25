@@ -57,8 +57,9 @@ const PROGRAM: [Task; 5] = [
     Task::Program(ProgrammingOperation::OverwriteIndividualAddress),
 ];
 const UNLOAD: [Task; 2] = [Task::Unload(UnloadScope::Application), Task::Unload(UnloadScope::All)];
-const ASK: [Task; 4] = [
+const ASK: [Task; 5] = [
     Task::Ask(DeviceTask::Compare),
+    Task::Ask(DeviceTask::CompareAll),
     Task::Ask(DeviceTask::Info),
     Task::Ask(DeviceTask::Read),
     Task::Ask(DeviceTask::Restart),
@@ -75,6 +76,7 @@ impl Task {
             Self::Unload(UnloadScope::Application) => texts().unload_application,
             Self::Unload(UnloadScope::All) => texts().unload_all,
             Self::Ask(DeviceTask::Compare) => texts().compare_device,
+            Self::Ask(DeviceTask::CompareAll) => texts().compare_memory,
             Self::Ask(DeviceTask::Info) => texts().device_info,
             Self::Ask(DeviceTask::Read) => texts().read_parameters,
             Self::Ask(DeviceTask::Restart) => texts().restart_device,
@@ -85,7 +87,7 @@ impl Task {
         match self {
             Self::Program(_) => icons::PROGRAM_DEVICE,
             Self::Unload(_) => icons::UNLOAD_DEVICE,
-            Self::Ask(DeviceTask::Compare) => icons::COMPARE,
+            Self::Ask(DeviceTask::Compare | DeviceTask::CompareAll) => icons::COMPARE,
             Self::Ask(DeviceTask::Info) => icons::INFORMATION,
             Self::Ask(DeviceTask::Read) => icons::READ_DEVICE,
             Self::Ask(DeviceTask::Restart) => icons::RESTART,

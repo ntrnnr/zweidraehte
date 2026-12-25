@@ -28,6 +28,7 @@ pub(super) fn record_outcome(
         ProjectTask::Reset
             | ProjectTask::ProgrammingMode(_)
             | ProjectTask::Compare
+            | ProjectTask::CompareAll
             | ProjectTask::Info
             | ProjectTask::Read
     ) {
@@ -80,6 +81,7 @@ pub(super) fn record_outcome(
         ProjectTask::Reset
         | ProjectTask::ProgrammingMode(_)
         | ProjectTask::Compare
+        | ProjectTask::CompareAll
         | ProjectTask::Info
         | ProjectTask::Read => {
             unreachable!("a task that writes nothing returned before any record was made")

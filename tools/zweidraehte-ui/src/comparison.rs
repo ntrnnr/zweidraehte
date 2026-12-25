@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{CursorIcon, Label, RichText, ScrollArea, Sense, Ui};
-use zweidraehte_download::{Comparison, Difference};
+use zweidraehte_download::{Comparison, Difference, IpSetting};
 use zweidraehte_editor::worker::{DeviceTask, OperationRequest};
 use zweidraehte_editor::{DifferingParameter, Operation, OperationId, ProductEditor, Session};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
@@ -20,6 +20,9 @@ use crate::theme::{Palette, strong};
 /// More lines than this are only counted.
 const MOST: usize = 100;
 const HEIGHT: f32 = 220.0;
+
+/// Puts a list into a sentence.
+type ListText = fn(&str) -> String;
 
 /// One difference: what it is about, and the two sides where there are two.
 #[derive(Debug, Clone, PartialEq)]
@@ -92,6 +95,15 @@ impl Comparisons {
             });
         }
 
+        match comparison.program_memory.as_deref() {
+            None => {}
+            Some([]) => _ = ui.add(Label::new(texts().program_memory_matches).wrap()),
+            Some(differing) => {
+                let note = (texts().program_memory_differs)(differing.len());
+                ui.add(Label::new(RichText::new(note).color(palette.text_weak)).wrap());
+            }
+        }
+
         // Nothing was asked for where the program is another one.
         if comparison.application_program_loaded == Some(true) {
             for (part, note) in [
@@ -133,6 +145,23 @@ fn lines_of(
 
     let mut lines = Vec::new();
     for difference in &comparison.differences {
+        // These have a line for each way to differ.
+        let lists: &[(ListText, String)] = match difference {
+            Difference::GroupKeys { missing, other, surplus } => &[
+                (texts().missing_keys, listed(missing)),
+                (texts().other_keys, listed(other)),
+                (texts().surplus_keys, listed(surplus)),
+            ],
+            Difference::SecurityPeers { missing, surplus } => {
+                &[(texts().missing_senders, listed(missing)), (texts().surplus_senders, listed(surplus))]
+            }
+            _ => &[],
+        };
+        if !lists.is_empty() {
+            lines.extend(lists.iter().filter(|(_, list)| !list.is_empty()).map(|(text, list)| plain(&text(list))));
+            continue;
+        }
+
         lines.push(match difference {
             Difference::DeviceNotFound => plain(texts().device_unreachable),
             Difference::ApplicationNotLoaded { .. } => plain(texts().no_program_loaded),
@@ -150,6 +179,16 @@ fn lines_of(
             Difference::ObjectAddresses { object: number, configured, device } => {
                 with_sides(object(*number), addresses(configured), addresses(device))
             }
+            Difference::ObjectSecurity { object: number, configured, device } => with_sides(
+                object(*number),
+                object_security(*configured).to_owned(),
+                object_security(*device).to_owned(),
+            ),
+            Difference::IpSetting { setting, configured, device } => with_sides(
+                setting_label(*setting).to_owned(),
+                setting_text(*setting, configured),
+                setting_text(*setting, device),
+            ),
             Difference::FilterTable { differing_bits } => plain(&(texts().differing_filter)(*differing_bits)),
             Difference::Contents(octets) => plain(&(texts().differing_octets)(octets.len())),
             // One that was added there and not here yet.
@@ -170,6 +209,50 @@ fn lines_of(
     }
 
     lines
+}
+
+fn listed(addresses: &[impl ToString]) -> String {
+    addresses.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+}
+
+/// How an object is secured, by its flags in the table of the device.
+pub fn object_security(flags: u8) -> &'static str {
+    match flags & 0b11 {
+        0 => texts().not_secured,
+        1 => texts().authentication,
+        _ => texts().authentication_confidentiality,
+    }
+}
+
+fn setting_label(setting: IpSetting) -> &'static str {
+    match setting {
+        IpSetting::InstallationId => texts().installation_number,
+        IpSetting::RoutingMulticastAddress => texts().multicast_address,
+        IpSetting::TimeToLive => texts().multicast_ttl,
+        IpSetting::FriendlyName => texts().friendly_name,
+        IpSetting::AddressAssignment => texts().address_assignment,
+        IpSetting::IpAddress => texts().ip_address,
+        IpSetting::SubnetMask => texts().subnet_mask,
+        IpSetting::DefaultGateway => texts().gateway,
+        IpSetting::AdditionalAddresses => texts().tunnel_addresses,
+        IpSetting::LatencyTolerance => texts().latency_tolerance,
+        IpSetting::SyncLatency => texts().sync_latency,
+        IpSetting::SecureManagement => texts().secure_management,
+        IpSetting::SecureTunnelling => texts().secure_tunnelling,
+        IpSetting::SecureRouting => texts().secure_routing,
+        // One that was added there and not here yet.
+        _ => texts().not_known,
+    }
+}
+
+fn setting_text(setting: IpSetting, octets: &[u8]) -> String {
+    match (setting, octets) {
+        (setting, [version]) if setting.is_service() => if *version == 0 { texts().off } else { texts().on }.to_owned(),
+        (IpSetting::AddressAssignment, [1]) => texts().fixed_address.to_owned(),
+        (IpSetting::AddressAssignment, [4]) => texts().dhcp.to_owned(),
+        (IpSetting::AdditionalAddresses, []) => texts().no_addresses.to_owned(),
+        (setting, octets) => setting.value_text(octets),
+    }
 }
 
 fn parameter_line(product: &ProductEditor, parameter: &DifferingParameter) -> Line {
@@ -206,7 +289,9 @@ pub fn show_overview(ui: &mut Ui, session: &Session, finished: &[&Operation]) ->
     // The last comparison of a device is the one that counts.
     let mut compared: BTreeMap<&ProjectDeviceId, Option<bool>> = BTreeMap::new();
     for operation in finished {
-        if let OperationRequest::Task { device, task: DeviceTask::Compare } = operation.request() {
+        if let OperationRequest::Task { device, task: DeviceTask::Compare | DeviceTask::CompareAll } =
+            operation.request()
+        {
             compared.insert(device, operation.comparison().map(|comparison| !comparison.is_equal()));
         }
     }
