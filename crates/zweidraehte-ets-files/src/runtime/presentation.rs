@@ -414,8 +414,13 @@ impl<'device> FormPresentation<'device> {
     }
 
     /// The branches of `choose` that its selector has now. There can be
-    /// several, and the default one is only for when there is no other.
+    /// several, and the default one is only for when there is no other. There
+    /// are none while the selector itself is in use nowhere.
     fn chosen(&self, choose: &'device Choose, scope: Scope<'device>) -> Vec<&'device When> {
+        if !self.device.is_choice_open(scope, &choose.param_ref_id) {
+            return Vec::new();
+        }
+
         let selector = self.device.selector_value(scope, &choose.param_ref_id);
         let matching = choose.whens.iter().filter(|when| {
             !when.default.unwrap_or(false)

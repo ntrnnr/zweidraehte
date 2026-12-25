@@ -136,6 +136,10 @@ pub struct Device {
     /// branch even though an editor must not display them.
     active_param_refs: HashSet<String>,
 
+    /// The references whose choices count: the active ones, and the targets
+    /// of active assignments.
+    open_selectors: HashSet<String>,
+
     /// Set of visible parameter ref IDs
     visible_param_refs: HashSet<String>,
 
@@ -384,6 +388,7 @@ impl Device {
             touched_param_refs: HashSet::new(),
             touched_module_params: HashMap::new(),
             active_param_refs: HashSet::new(),
+            open_selectors: HashSet::new(),
             visible_param_refs: HashSet::new(),
             visible_module_param_refs: HashSet::new(),
             visible_com_object_refs: HashSet::new(),
@@ -904,6 +909,13 @@ impl Device {
     /// the current dynamic configuration, including hidden controls.
     pub fn is_module_param_ref_active(&self, instance_id: &str, param_ref_id: &str) -> bool {
         self.active_param_refs.contains(&format!("{instance_id}::{param_ref_id}"))
+    }
+
+    /// Whether a choice on `ref_id`, as seen in `module` or in the program,
+    /// counts at all. While its selector is in use nowhere, none of its
+    /// branches is there, whatever value the selector has.
+    pub(crate) fn is_choice_open(&self, module: Option<&ExpandedModule>, ref_id: &str) -> bool {
+        self.open_selectors.contains(&self.scoped_parameter_id(module, ref_id))
     }
 
     /// Stored parameters that an active reference instantiates, or `None`
@@ -1605,6 +1617,7 @@ impl Device {
 
         self.visible_param_refs.clear();
         self.active_param_refs.clear();
+        self.open_selectors.clear();
         self.visible_module_param_refs.clear();
         self.visible_com_object_refs.clear();
         self.visible_module_com_object_refs.clear();
@@ -1754,6 +1767,8 @@ impl Device {
                 break;
             }
         }
+
+        self.open_selectors = open_selectors;
     }
 
     /// Rebuild the values which active dynamic `Assign` nodes impose. Starting
@@ -3513,6 +3528,7 @@ mod tests {
     use super::*;
     use crate::runtime::configuration::{ProductConfiguration, effective_com_objects};
     use crate::runtime::parser::{parse_application_program, parse_application_program_from_file};
+    use crate::runtime::presentation::FormPresentation;
     use std::path::Path;
 
     #[test]
@@ -4000,6 +4016,64 @@ mod tests {
         device.set_parameter_value("M-00FA_A-3_P-10", ParameterValue::Integer(0));
         assert!(!device.is_param_ref_visible("M-00FA_A-3_P-12_R-12"));
         assert!(!device.is_com_object_ref_visible("M-00FA_A-3_O-1_R-1"));
+    }
+
+    /// A channel that a switch on another page turns on and off, as actuators
+    /// have it. Only the page that is never shown says "off" to the device: its
+    /// reference has a value of its own. The switch of the pair of channels is
+    /// placed only while channels are paired, and starts as on.
+    fn switched_channel_device() -> Device {
+        let xml = GATED_CHANNEL_FIXTURE
+            .replacen(
+                r#"<ParameterRef Id="M-00FA_A-3_P-12_R-12" RefId="M-00FA_A-3_P-12" />"#,
+                r#"<ParameterRef Id="M-00FA_A-3_P-12_R-12" RefId="M-00FA_A-3_P-12" />
+                   <ParameterRef Id="M-00FA_A-3_P-12_R-13" RefId="M-00FA_A-3_P-12" Access="None" Value="99" />"#,
+                1,
+            )
+            .replacen(
+                "</Dynamic>",
+                r#"<choose ParamRefId="M-00FA_A-3_P-10_R-10">
+                     <when test="0">
+                       <Channel Id="M-00FA_A-3_CH-2" Name="Off" Text="off" Number="2">
+                         <ParameterBlock Id="M-00FA_A-3_PB-3" Text="" Access="None">
+                           <ParameterRefRef RefId="M-00FA_A-3_P-12_R-13" />
+                         </ParameterBlock>
+                       </Channel>
+                     </when>
+                   </choose>
+                   <choose ParamRefId="M-00FA_A-3_P-11_R-11">
+                     <when test="0">
+                       <Channel Id="M-00FA_A-3_CH-3" Name="Pair" Text="pair" Number="3">
+                         <ParameterBlock Id="M-00FA_A-3_PB-4" Text="pair">
+                           <ParameterRefRef RefId="M-00FA_A-3_P-12_R-12" />
+                         </ParameterBlock>
+                       </Channel>
+                     </when>
+                   </choose>
+                   </Dynamic>"#,
+                1,
+            );
+        let selected = SelectedProduct::from_document(parse_application_program(&xml).expect("fixture"), None, None)
+            .expect("selected product");
+
+        Device::from_product(Arc::new(selected), None, None)
+    }
+
+    #[test]
+    fn a_choice_whose_switch_is_nowhere_has_no_pages() {
+        let channels = |device: &Device| {
+            let tree = FormPresentation::new(device).tree();
+
+            tree.into_iter().map(|node| node.name).collect::<Vec<_>>()
+        };
+
+        // The switch of the pair has the value that would show its page. It is
+        // placed nowhere while the usage is 0.
+        let mut device = switched_channel_device();
+        assert!(!channels(&device).contains(&"pair".to_owned()), "{:?}", channels(&device));
+
+        device.set_parameter_value("M-00FA_A-3_P-10", ParameterValue::Integer(3));
+        assert!(channels(&device).contains(&"pair".to_owned()), "{:?}", channels(&device));
     }
 
     /// The real ETS6 MV-0021 product the fixture above distills
