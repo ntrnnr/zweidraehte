@@ -7,6 +7,8 @@
 use std::collections::BTreeSet;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
@@ -495,6 +497,9 @@ pub struct Worker {
     /// What it reports. [`WorkerMessage::Done`] is the last message.
     pub messages: Receiver<WorkerMessage>,
     pub answers: UnboundedSender<Answer>,
+    /// Set to end the operation before its next device. This is no
+    /// [`Answer`], since those are only read while a question is open.
+    pub stop: Arc<AtomicBool>,
 }
 
 /// Start `job`. The project file has to hold what the operation is to work
@@ -502,30 +507,33 @@ pub struct Worker {
 pub fn spawn(job: Job) -> Worker {
     let (tx, messages) = channel();
     let (answers, mut control) = unbounded_channel();
+    let stop = Arc::new(AtomicBool::new(false));
+    let is_stopped = Arc::clone(&stop);
 
     std::thread::spawn(move || {
         let outcome = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-            Ok(runtime) => runtime.block_on(run(&job, &tx, &mut control)),
+            Ok(runtime) => runtime.block_on(run(&job, &tx, &mut control, &is_stopped)),
             Err(error) => Err(format!("starting the async runtime: {error}")),
         };
 
         let _ = tx.send(WorkerMessage::Done(outcome));
     });
 
-    Worker { messages, answers }
+    Worker { messages, answers, stop }
 }
 
 async fn run(
     job: &Job,
     tx: &Sender<WorkerMessage>,
     control: &mut UnboundedReceiver<Answer>,
+    stop: &AtomicBool,
 ) -> Result<WorkerOutcome, String> {
     match &job.request {
         OperationRequest::Program { operation, scope, current_address } => {
-            program(job, *operation, scope, *current_address, tx, control).await
+            program(job, *operation, scope, *current_address, tx, control, stop).await
         }
-        OperationRequest::Unload { device, scope } => unload(job, device, *scope, tx, control).await,
-        OperationRequest::Task { device, task } => run_task(job, device, *task, tx, control).await,
+        OperationRequest::Unload { device, scope } => unload(job, device, *scope, tx, control, stop).await,
+        OperationRequest::Task { device, task } => run_task(job, device, *task, tx, control, stop).await,
     }
 }
 
@@ -791,6 +799,7 @@ async fn run_task(
     task: DeviceTask,
     tx: &Sender<WorkerMessage>,
     control: &mut UnboundedReceiver<Answer>,
+    stop: &AtomicBool,
 ) -> Result<WorkerOutcome, String> {
     stage(tx, "Opening project");
 
@@ -802,7 +811,7 @@ async fn run_task(
     }
 
     let routes = job.routes(&programming, tx, control).await?;
-    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: None, interface: false };
+    let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: None, interface: false };
     let execution = Job::execute(programming, routes, &mut progress).await;
 
     let summary = match &execution {
@@ -867,6 +876,7 @@ async fn program(
     current_address: Option<IndividualAddress>,
     tx: &Sender<WorkerMessage>,
     control: &mut UnboundedReceiver<Answer>,
+    stop: &AtomicBool,
 ) -> Result<WorkerOutcome, String> {
     stage(tx, "Opening project");
 
@@ -980,7 +990,7 @@ async fn program(
     // load runs over the bus behind it; a device management connection
     // loads its device without a wait.
     let interface = matches!(routes[..], [Route { target: BusTarget::Usb(_), .. }]);
-    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: assignment_serial, interface };
+    let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: assignment_serial, interface };
     let execution = Job::execute(programming, routes, &mut progress).await;
     let completed = execution
         .as_ref()
@@ -1067,6 +1077,7 @@ async fn unload(
     scope: UnloadScope,
     tx: &Sender<WorkerMessage>,
     control: &mut UnboundedReceiver<Answer>,
+    stop: &AtomicBool,
 ) -> Result<WorkerOutcome, String> {
     stage(tx, "Opening project");
 
@@ -1082,7 +1093,7 @@ async fn unload(
     programming.set_policy(ProgrammingPolicy::default());
 
     let routes = job.routes(&programming, tx, control).await?;
-    let mut progress = WorkerProgress { tx, control: Some(control), serial_number: None, interface: false };
+    let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: None, interface: false };
     let execution = Job::execute(programming, routes, &mut progress).await;
 
     Ok(WorkerOutcome {
@@ -1098,6 +1109,8 @@ struct WorkerProgress<'a> {
     tx: &'a Sender<WorkerMessage>,
     /// The operator's commands; `None` where nobody can answer.
     control: Option<&'a mut UnboundedReceiver<Answer>>,
+    /// Whether the operator wants no further device to be started.
+    stop: &'a AtomicBool,
     /// The serial number the operator may switch to.
     serial_number: Option<[u8; 6]>,
     /// Whether the operator may put the bus's USB interface into
@@ -1117,6 +1130,10 @@ impl WorkerProgress<'_> {
 }
 
 impl ProgrammingObserver for WorkerProgress<'_> {
+    fn cancelled(&self) -> bool {
+        self.stop.load(Ordering::Relaxed)
+    }
+
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
         let _ = self.tx.send(WorkerMessage::Started(device.clone()));
         let _ = self.tx.send(WorkerMessage::Task(format!("{device}: {}", options_label(options)), 0, 0));

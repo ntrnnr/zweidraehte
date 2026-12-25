@@ -382,6 +382,11 @@ impl Session {
         self.operations.len() != before
     }
 
+    /// Take everything out of the queue. The running operation goes on.
+    pub fn clear_queued_operations(&mut self) {
+        self.operations.retain(|operation| operation.state() != OperationState::Queued);
+    }
+
     pub fn clear_finished_operations(&mut self) {
         self.operations.retain(|operation| operation.state() != OperationState::Finished);
     }

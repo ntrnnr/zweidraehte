@@ -70,6 +70,7 @@ pub const COMPARE: &str = regular::GIT_DIFF;
 pub const READ_DEVICE: &str = regular::SLIDERS_HORIZONTAL;
 pub const RESTART: &str = regular::POWER;
 pub const QUEUED: &str = regular::HOURGLASS;
+pub const STOP: &str = regular::STOP_CIRCLE;
 pub const RUNNING: &str = regular::PLAY;
 pub const ASKS: &str = regular::HAND_POINTING;
 pub const SUCCEEDED: &str = regular::CHECK_CIRCLE;

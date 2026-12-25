@@ -244,6 +244,13 @@ impl KnxConnector for PlainLine {
 /// to the same line. Returns the devices that were restarted and how many
 /// connections it took.
 async fn restart_both(outage: Outage) -> (Result<ProjectBatchReport>, Vec<IndividualAddress>, usize) {
+    restart_both_for(outage, &mut ()).await
+}
+
+async fn restart_both_for(
+    outage: Outage,
+    observer: &mut impl ProgrammingObserver,
+) -> (Result<ProjectBatchReport>, Vec<IndividualAddress>, usize) {
     let SecureFixture { project, products, catalogs, state, .. } = secure_fixture();
     let directory = tempfile::tempdir().expect("project directory");
     let path = directory.path().join("project.knx");
@@ -281,7 +288,7 @@ async fn restart_both(outage: Outage) -> (Result<ProjectBatchReport>, Vec<Indivi
             Ok(KnxBus::builder().with_security(security).attach(connector, ConnectorInfo::new(CLIENT, 64)))
         }
     };
-    let result = execute_batch(session, plan, vec![((), devices)], connect, inputs, &mut ()).await;
+    let result = execute_batch(session, plan, vec![((), devices)], connect, inputs, observer).await;
     let restarted = std::mem::take(&mut line.lock().expect("the line is free").restarted);
 
     (result, restarted, opened.get())
@@ -311,6 +318,35 @@ async fn a_queue_waits_for_a_coupler_that_restarts() {
     assert_eq!(result.expect("the queue goes on").devices.len(), 2);
     assert_eq!(restarted.len(), 2);
     assert_eq!(connections, 1);
+}
+
+/// Asks for the batch to stop at a point in time.
+struct CancelAt(Instant);
+
+impl ProgrammingObserver for CancelAt {
+    fn cancelled(&self) -> bool {
+        Instant::now() >= self.0
+    }
+}
+
+/// Whoever stops the queue does not have to wait for the device to come back,
+/// whether or not the connection is gone as well.
+#[tokio::test(start_paused = true)]
+async fn a_queue_is_stopped_during_a_restart() {
+    for takes_the_interface in [true, false] {
+        let started = Instant::now();
+        let outage = Outage { lasts: Duration::from_secs(3600), takes_the_interface };
+        let mut observer = CancelAt(started + Duration::from_secs(10));
+        let (result, restarted, _) = restart_both_for(outage, &mut observer).await;
+
+        let Error::ProjectBatch(failure) = result.expect_err("the second device is left out") else {
+            panic!("the batch has a report")
+        };
+        assert!(matches!(failure.source.as_deref(), Some(Error::Cancelled)), "{failure:?}");
+        assert_eq!(failure.report.devices.len(), 1, "the first device is done");
+        assert_eq!(restarted, [RESTARTING]);
+        assert!(started.elapsed() < Duration::from_secs(20), "{:?}", started.elapsed());
+    }
 }
 
 /// An interface that stays away ends the queue with the reason, and with the

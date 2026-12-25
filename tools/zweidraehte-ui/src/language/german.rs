@@ -589,6 +589,9 @@ pub const TEXTS: Texts = Texts {
     clear_finished: "Abgeschlossene Vorgänge entfernen",
     take_from_queue: "Aus der Warteschlange entfernen",
     in_queue: "In der Warteschlange",
+    clear_queue: "Warteschlange leeren",
+    stop_after_device: "Nach diesem Gerät anhalten",
+    stops_after_device: "Der Vorgang wird nach diesem Gerät angehalten.",
     step_log: "Details",
     done: "Erledigt",
     waits_for_answer: "Eingabe erforderlich",
@@ -721,6 +724,7 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     device_of: |number, count, device| format!("{number} von {count}: {device}"),
+    stopped_after: |done, count| format!("Angehalten. {done} von {count} Geräten wurden programmiert."),
     waits_for_button: |address| {
         format!(
             "Durch Drücken der Programmiertaste an diesem Gerät wird die Adresse {address} vergeben. Die \

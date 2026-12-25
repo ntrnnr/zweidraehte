@@ -70,6 +70,15 @@ where
             let mut missing: Option<RestartedDevice> = None;
 
             loop {
+                // A queue with nothing left to do is done and not cancelled.
+                if observer.cancelled() {
+                    return if plan.devices.is_empty() {
+                        Ok(ProjectBatchReport::default())
+                    } else {
+                        Err(Error::Cancelled)
+                    };
+                }
+
                 let retry_until = match (&missing, &restarted) {
                     (Some(device), _) => Some(device.may_return_until()),
                     (None, Some(device)) => Some(device.may_interrupt_until()),
@@ -78,9 +87,12 @@ where
 
                 // The security is read anew for each connection: the one before
                 // has moved the sequence numbers on.
-                let opened =
-                    connect_after(retry_until, || Ok(connect(way.clone(), session.security_store(inputs.keyring)?)))
-                        .await;
+                let opened = connect_after(
+                    retry_until,
+                    || observer.cancelled(),
+                    || Ok(connect(way.clone(), session.security_store(inputs.keyring)?)),
+                )
+                .await;
 
                 let bus = match (opened, &missing) {
                     (Ok(bus), _) => bus,
@@ -91,6 +103,7 @@ where
 
                         return Ok(ProjectBatchReport::default());
                     }
+                    (Err(Error::Cancelled), _) => return Err(Error::Cancelled),
                     (Err(error), Some(device)) => {
                         return Err(Error::InterfaceGone { device: device.id.clone(), source: Box::new(error) });
                     }

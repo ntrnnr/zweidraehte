@@ -3,12 +3,17 @@
 use std::cell::RefCell;
 use std::collections::BTreeSet;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 use eframe::egui::accesskit::Role;
 use egui_kittest::kittest::Queryable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
-use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
+use zweidraehte_commissioning::{
+    Error as ProjectError, ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport, ProjectDeviceReport,
+    ProjectTask, ReadParameter,
+};
 use zweidraehte_editor::worker::{
     Answer, DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
     Worker, WorkerMessage, WorkerOutcome,
@@ -20,6 +25,7 @@ use super::*;
 struct Started {
     request: OperationRequest,
     messages: Sender<WorkerMessage>,
+    stop: Arc<AtomicBool>,
     answers: UnboundedReceiver<Answer>,
 }
 
@@ -34,9 +40,10 @@ impl Bus {
         app.session_mut().set_fixture_workers(move |job| {
             let (messages, received) = channel();
             let (sent, answers) = unbounded_channel();
-            started.borrow_mut().push(Started { request: job.request, messages, answers });
+            let stop = Arc::new(AtomicBool::new(false));
+            started.borrow_mut().push(Started { request: job.request, messages, answers, stop: Arc::clone(&stop) });
 
-            Worker { messages: received, answers: sent }
+            Worker { messages: received, answers: sent, stop }
         });
     }
 
@@ -56,6 +63,10 @@ impl Bus {
             execution: Ok(report),
             status_scope: BTreeSet::new(),
         })));
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.0.borrow().last().expect("an operation was started").stop.load(Ordering::Relaxed)
     }
 
     pub(super) fn answer(&self) -> Option<Answer> {
@@ -414,6 +425,54 @@ fn values_read_from_a_device_go_into_the_project() {
     harness.run_steps(20);
     assert!(has_text(&harness, "Values applied: 1."));
     assert!(harness.state_mut().editor_mut().has_unsaved_edits());
+}
+
+/// That it ended early was the user's wish, and no failure to look into.
+#[test]
+fn several_devices_can_be_stopped_after_the_present_one() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Program application");
+    assert!(harness.query_by_label("Stop after this device").is_none(), "there is only one so far");
+
+    bus.say(WorkerMessage::Devices(vec![id("actuator"), id("button"), id("relay")]));
+    bus.say(WorkerMessage::Started(id("actuator")));
+    harness.run_steps(20);
+    harness.get_by_role_and_label(Role::Button, "Stop after this device").click();
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Stops after this device."));
+    assert!(harness.query_by_role_and_label(Role::Button, "Stop after this device").is_none());
+    assert!(bus.is_stopped());
+
+    let report = report_of("actuator", ProjectTask::Update);
+    let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Preparation, report);
+    failure.source = Some(Box::new(ProjectError::Cancelled));
+    bus.say(WorkerMessage::Done(Ok(WorkerOutcome {
+        summary: String::new(),
+        execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
+        status_scope: BTreeSet::new(),
+    })));
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Stopped. 1 of 3 devices were programmed."));
+    assert!(!has_text(&harness, icons::PROBLEM));
+}
+
+#[test]
+fn everything_that_waits_is_taken_from_the_queue_at_once() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Device information");
+    choose(&mut harness, "Compare with project");
+    assert!(harness.query_by_label("Clear queue").is_none(), "one has a button of its own");
+    choose(&mut harness, "Restart");
+
+    harness.get_by_role_and_label(Role::Button, "Clear queue").click();
+    harness.run_steps(20);
+    bus.finish("actuator says:", report_of("actuator", ProjectTask::Info));
+    harness.run_steps(20);
+    assert_eq!(bus.requests().len(), 1);
 }
 
 /// The queue belongs to the project and not to what is in front.

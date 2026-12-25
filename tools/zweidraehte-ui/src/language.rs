@@ -659,6 +659,9 @@ pub struct Texts {
     pub clear_finished: &'static str,
     pub take_from_queue: &'static str,
     pub in_queue: &'static str,
+    pub clear_queue: &'static str,
+    pub stop_after_device: &'static str,
+    pub stops_after_device: &'static str,
     /// Unfolds what an operation did step by step.
     pub step_log: &'static str,
     pub done: &'static str,
@@ -766,6 +769,8 @@ pub struct Texts {
     // With something in them
     /// The number of the device, how many there are, and its name.
     pub device_of: fn(usize, usize, &str) -> String,
+    /// How many devices were programmed, out of how many.
+    pub stopped_after: fn(usize, usize) -> String,
     /// The address that the device is to get.
     pub waits_for_button: fn(&str) -> String,
     pub asks_access_key: fn(u8) -> String,

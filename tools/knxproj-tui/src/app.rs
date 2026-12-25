@@ -3704,7 +3704,7 @@ mod project_editor_tests {
     fn start_worker(app: &mut App, request: OperationRequest) -> (Sender<WorkerMessage>, UnboundedReceiver<Answer>) {
         let (tx, messages) = channel();
         let (answers, received) = unbounded_channel();
-        let mut worker = Some(Worker { messages, answers });
+        let mut worker = Some(Worker { messages, answers, stop: Default::default() });
 
         session(app).set_fixture_workers(move |_job| worker.take().expect("the test starts one operation"));
         app.start_operation(request);

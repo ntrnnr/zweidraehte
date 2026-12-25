@@ -5,12 +5,17 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Sender, channel};
 
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use zweidraehte_client::{BusTarget, FoundInterface, InterfaceAccess};
 use zweidraehte_commissioning::interface::InterfaceKey;
-use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
+use zweidraehte_commissioning::{
+    Error as ProjectError, ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport, ProjectDeviceReport,
+    ProjectTask, ReadParameter,
+};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectStore};
 use zweidraehte_proto::address::IndividualAddress;
@@ -30,6 +35,7 @@ struct Started {
     request: OperationRequest,
     upcoming: Vec<OperationRequest>,
     messages: Sender<WorkerMessage>,
+    stop: Arc<AtomicBool>,
     answers: UnboundedReceiver<Answer>,
 }
 
@@ -56,9 +62,16 @@ fn session() -> (tempfile::TempDir, Session, Bus) {
     session.set_fixture_workers(move |job| {
         let (messages, received) = channel();
         let (sent, answers) = unbounded_channel();
-        started.borrow_mut().push(Started { request: job.request, upcoming: job.upcoming, messages, answers });
+        let stop = Arc::new(AtomicBool::new(false));
+        started.borrow_mut().push(Started {
+            request: job.request,
+            upcoming: job.upcoming,
+            messages,
+            answers,
+            stop: Arc::clone(&stop),
+        });
 
-        Worker { messages: received, answers: sent }
+        Worker { messages: received, answers: sent, stop }
     });
 
     (directory, session, bus)
@@ -237,6 +250,69 @@ fn the_phases_start_anew_with_each_device_and_only_an_absent_one_is_tried_again(
     session.poll_operations();
     session.running_mut().expect("an operation runs").retry().expect("it can be tried again");
     assert_eq!(bus.borrow_mut()[0].answers.try_recv(), Ok(Answer::Retry));
+}
+
+/// What was done stays done, and what is behind the operation in the queue still
+/// has its turn.
+#[test]
+fn an_operation_on_several_devices_stops_before_the_next_one() {
+    let (_directory, mut session, bus) = session();
+    let first = session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    session.enqueue(ask("relay", DeviceTask::Info)).expect("project saves");
+    let say = |message| bus.borrow()[0].messages.send(message).expect("the session listens");
+
+    assert!(!session.running_mut().expect("an operation runs").stop(), "there is no other device yet");
+
+    say(WorkerMessage::Devices(vec![id("button"), id("relay")]));
+    say(WorkerMessage::Started(id("button")));
+    session.poll_operations();
+    let operation = session.running_mut().expect("an operation runs");
+    assert!(operation.stop());
+    assert!(operation.is_stopping());
+    assert!(!operation.can_stop(), "it was asked to already");
+    assert!(bus.borrow()[0].stop.load(Ordering::Relaxed));
+
+    let mut report = ProjectBatchReport::default();
+    report.devices.push(ProjectDeviceReport::new(id("button"), ProjectTask::Info));
+    let mut failure = ProjectBatchFailure::new(ProjectBatchFailureStage::Preparation, report);
+    failure.source = Some(Box::new(ProjectError::Cancelled));
+    say(WorkerMessage::Done(Ok(WorkerOutcome {
+        summary: String::new(),
+        execution: Err(ProjectError::ProjectBatch(Box::new(failure))),
+        status_scope: BTreeSet::new(),
+    })));
+    session.poll_operations();
+
+    let operation = session.operation(first).expect("it is kept");
+    assert_eq!(operation.stopped_after(), Some((1, 2)));
+    assert!(!operation.is_stopping());
+    assert_eq!(states(&session), [OperationState::Finished, OperationState::Running]);
+}
+
+#[test]
+fn a_stop_before_the_last_device_changes_nothing() {
+    let (_directory, mut session, bus) = session();
+    session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    let say = |message| bus.borrow()[0].messages.send(message).expect("the session listens");
+
+    say(WorkerMessage::Devices(vec![id("button"), id("relay")]));
+    say(WorkerMessage::Started(id("button")));
+    say(WorkerMessage::Started(id("relay")));
+    session.poll_operations();
+
+    assert!(!session.running_mut().expect("an operation runs").stop());
+    assert!(!bus.borrow()[0].stop.load(Ordering::Relaxed));
+}
+
+#[test]
+fn the_queue_is_cleared_without_the_running_operation() {
+    let (_directory, mut session, _bus) = session();
+    for device in ["button", "relay", "button"] {
+        session.enqueue(ask(device, DeviceTask::Info)).expect("project saves");
+    }
+
+    session.clear_queued_operations();
+    assert_eq!(states(&session), [OperationState::Running]);
 }
 
 #[test]

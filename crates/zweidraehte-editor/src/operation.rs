@@ -1,6 +1,7 @@
 //! An operation on the bus as a front end follows it: waiting, running
 //! with its progress and its questions, or finished with its result.
 
+use std::sync::atomic::Ordering;
 use std::sync::mpsc::TryRecvError;
 
 use thiserror::Error;
@@ -104,6 +105,10 @@ pub struct Operation {
     direct: Vec<DirectAccess>,
     /// The operator chose no interface when asked for one.
     has_no_interface: bool,
+    /// The operator has asked for no further device to be started.
+    is_stopping: bool,
+    /// It ended for that reason.
+    was_stopped: bool,
     result: Option<Result<String, String>>,
     execution: Option<ProjectResult<ProjectBatchReport>>,
 }
@@ -134,6 +139,8 @@ impl Operation {
             interfaces: Vec::new(),
             direct: Vec::new(),
             has_no_interface: false,
+            is_stopping: false,
+            was_stopped: false,
             result: None,
             execution: None,
         }
@@ -176,6 +183,39 @@ impl Operation {
         let index = self.devices.iter().position(|other| other == device)?;
 
         (self.devices.len() > 1).then_some((device, index + 1, self.devices.len()))
+    }
+
+    /// Whether [`Self::stop`] would leave out a device.
+    pub fn can_stop(&self) -> bool {
+        self.state() == OperationState::Running
+            && !self.is_stopping
+            && self.turn().is_some_and(|(_, number, count)| number < count)
+    }
+
+    /// End the operation before its next device. The present one is
+    /// finished, since a device left halfway through a load does not work.
+    /// `false` where there is no other device to leave out.
+    pub fn stop(&mut self) -> bool {
+        let Some(worker) = self.worker.as_ref().filter(|_| self.can_stop()) else { return false };
+
+        worker.stop.store(true, Ordering::Relaxed);
+        self.is_stopping = true;
+
+        true
+    }
+
+    /// Whether the operation runs only until the present device is done.
+    pub fn is_stopping(&self) -> bool {
+        self.is_stopping && self.state() == OperationState::Running
+    }
+
+    /// How many devices were done, and out of how many, where
+    /// [`Self::stop`] ended the operation. `None` where it ended otherwise,
+    /// also if it was through or failed before the stop took effect.
+    pub fn stopped_after(&self) -> Option<(usize, usize)> {
+        let Some(Err(ProjectError::ProjectBatch(failure))) = &self.execution else { return None };
+
+        self.was_stopped.then_some((failure.report.devices.len(), self.devices.len()))
     }
 
     /// The phases the present device was in so far, the present one included.
@@ -537,6 +577,15 @@ impl Operation {
         self.worker = None;
         self.prompt = None;
         self.advance(None);
+        // Something that went wrong while the operation was closed is still a
+        // failure, whatever made it end.
+        self.was_stopped = matches!(
+            &execution,
+            Some(Err(ProjectError::ProjectBatch(failure)))
+                if matches!(failure.source.as_deref(), Some(ProjectError::Cancelled))
+                    && failure.state_errors.is_empty()
+                    && failure.finalization.is_empty()
+        );
         self.result = Some(result);
         self.execution = execution;
     }

@@ -589,6 +589,9 @@ pub const TEXTS: Texts = Texts {
     clear_finished: "Clear finished operations",
     take_from_queue: "Remove from queue",
     in_queue: "Queued",
+    clear_queue: "Clear queue",
+    stop_after_device: "Stop after this device",
+    stops_after_device: "Stops after this device.",
     step_log: "Details",
     done: "Done",
     waits_for_answer: "Input required",
@@ -721,6 +724,7 @@ pub const TEXTS: Texts = Texts {
 
     // With something in them
     device_of: |number, count, device| format!("{number} of {count}: {device}"),
+    stopped_after: |done, count| format!("Stopped. {done} of {count} devices were programmed."),
     waits_for_button: |address| {
         format!(
             "Press the programming button on this device to assign the address {address}. Programming continues \

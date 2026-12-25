@@ -344,6 +344,9 @@ pub struct Overview {
 /// drawn, which only reads the session.
 enum Deed {
     Remove(OperationId),
+    /// End the running operation before its next device.
+    Stop,
+    ClearQueue,
     Clear,
     Window(ListAction),
 }
@@ -376,7 +379,8 @@ impl OperationsView {
 
     pub fn overview(&self, session: &Session) -> Overview {
         let is_unseen = |operation: &Operation| Some(operation.id()) > self.seen;
-        let has_failed = |operation: &Operation| matches!(operation.result(), Some(Err(_)));
+        let has_failed =
+            |operation: &Operation| matches!(operation.result(), Some(Err(_))) && operation.stopped_after().is_none();
         let operations = session.operations();
 
         Overview {
@@ -389,6 +393,7 @@ impl OperationsView {
     pub fn show(&mut self, ui: &mut Ui, session: &mut Session) -> Option<ListAction> {
         let palette = Palette::from_ui(ui);
         let mut deed = None;
+        let mut has_queue_heading = false;
 
         let (finished, open): (Vec<_>, Vec<_>) =
             session.operations().iter().partition(|operation| operation.state() == OperationState::Finished);
@@ -402,21 +407,25 @@ impl OperationsView {
                     ui.add(Label::new(RichText::new(texts().no_operations).color(palette.text_weak)).wrap());
                 }
 
+                let queued = open.iter().filter(|operation| operation.state() == OperationState::Queued).count();
                 for operation in open {
+                    // Devices that were chosen together are an operation each.
+                    // Several of them can be taken out at once.
+                    if queued > 1 && operation.state() == OperationState::Queued && !has_queue_heading {
+                        has_queue_heading = true;
+                        if group_heading(ui, texts().in_queue, texts().clear_queue) {
+                            deed = Some(Deed::ClearQueue);
+                        }
+                    }
                     self.show_operation(ui, session, operation, &mut deed);
                 }
 
                 if finished.is_empty() {
                     return;
                 }
-                ui.horizontal(|ui| {
-                    ui.label(strong(texts().finished));
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if small_button(ui, icons::DELETE, texts().clear_finished).clicked() {
-                            deed = Some(Deed::Clear);
-                        }
-                    });
-                });
+                if group_heading(ui, texts().finished, texts().clear_finished) {
+                    deed = Some(Deed::Clear);
+                }
                 // The last one is what the user is waiting to see.
                 for operation in finished.into_iter().rev() {
                     self.show_operation(ui, session, operation, &mut deed);
@@ -426,6 +435,8 @@ impl OperationsView {
 
         match deed? {
             Deed::Remove(id) => _ = session.remove_operation(id),
+            Deed::Stop => _ = session.running_mut().map(Operation::stop),
+            Deed::ClearQueue => session.clear_queued_operations(),
             Deed::Clear => session.clear_finished_operations(),
             Deed::Window(action) => return Some(action),
         }
@@ -480,15 +491,17 @@ impl OperationsView {
                     ui.label(RichText::new(icon).size(18.0).color(colour));
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let removal = match operation.state() {
-                            OperationState::Queued => Some(texts().take_from_queue),
-                            OperationState::Finished => Some(texts().remove_from_list),
+                        let remove = Deed::Remove(operation.id());
+                        let button = match operation.state() {
+                            OperationState::Queued => Some((icons::CLOSE, texts().take_from_queue, remove)),
+                            OperationState::Finished => Some((icons::CLOSE, texts().remove_from_list, remove)),
+                            _ if operation.can_stop() => Some((icons::STOP, texts().stop_after_device, Deed::Stop)),
                             _ => None,
                         };
-                        if let Some(name) = removal
-                            && small_button(ui, icons::CLOSE, name).clicked()
+                        if let Some((icon, name, action)) = button
+                            && small_button(ui, icon, name).clicked()
                         {
-                            *deed = Some(Deed::Remove(operation.id()));
+                            *deed = Some(action);
                         }
 
                         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
@@ -518,6 +531,9 @@ impl OperationsView {
             let name = label_of_device(session.editor().project(), device);
             ui.add(Label::new(strong((texts().device_of)(number, count, &name))).truncate());
         }
+        if operation.is_stopping() {
+            ui.add(Label::new(RichText::new(texts().stops_after_device).color(Palette::from_ui(ui).warning)).wrap());
+        }
 
         show_phases(ui, operation);
         show_interface(ui, session, operation);
@@ -528,6 +544,10 @@ impl OperationsView {
         let palette = Palette::from_ui(ui);
 
         match operation.result() {
+            // It ended as it was told to, between two devices.
+            Some(Err(_)) if let Some((done, count)) = operation.stopped_after() => {
+                ui.add(Label::new((texts().stopped_after)(done, count)).wrap());
+            }
             Some(Err(reason)) => {
                 show_phases(ui, operation);
                 ui.add(Label::new(RichText::new(reason).color(palette.error)).wrap());
@@ -764,9 +784,21 @@ fn has_reached_no_device(operation: &Operation) -> bool {
     matches!(operation.execution(), Some(Ok(report)) if report.devices.is_empty())
 }
 
+/// What the operations below have in common, with a button that removes all of
+/// them. Returns whether it was pressed.
+fn group_heading(ui: &mut Ui, title: &str, removal: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.label(strong(title));
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| small_button(ui, icons::DELETE, removal).clicked())
+            .inner
+    })
+    .inner
+}
+
 fn state_icon(palette: &Palette, operation: &Operation) -> (&'static str, Color32) {
     match (operation.state(), operation.result()) {
         (_, Some(Ok(_))) => (icons::SUCCEEDED, palette.tint(Tint::Green)),
+        (_, Some(Err(_))) if operation.stopped_after().is_some() => (icons::STOP, palette.text_weak),
         (_, Some(Err(_))) => (icons::PROBLEM, palette.error),
         (OperationState::Running, _) if operation.prompt().is_some() => (icons::ASKS, palette.warning),
         (OperationState::Running, _) => (icons::RUNNING, palette.accent),

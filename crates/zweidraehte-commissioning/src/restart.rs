@@ -23,7 +23,7 @@ use zweidraehte_download::DownloadOptions;
 use zweidraehte_project::ProjectDeviceId;
 use zweidraehte_proto::address::IndividualAddress;
 
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::programming::ProgrammingObserver;
 use crate::{PlannedProjectDevice, ProjectTask};
 
@@ -121,9 +121,11 @@ impl RestartedDevice {
 }
 
 /// Open a connection. After the restart of a device the interface may not be
-/// back yet, so what fails before `retry_until` is tried again.
+/// back yet, so what fails before `retry_until` is tried again, unless the
+/// queue `is_cancelled` by then.
 pub(crate) async fn connect_after<Connecting>(
     retry_until: Option<Instant>,
+    is_cancelled: impl Fn() -> bool,
     mut connect: impl FnMut() -> Result<Connecting>,
 ) -> Result<KnxBus>
 where
@@ -133,6 +135,10 @@ where
         match connect()?.await {
             Ok(bus) => return Ok(bus),
             Err(error) if retry_until.is_some_and(|until| Instant::now() + PAUSE < until) => {
+                if is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
+
                 log::debug!("the interface is not back yet: {error}");
                 sleep(PAUSE).await;
             }
