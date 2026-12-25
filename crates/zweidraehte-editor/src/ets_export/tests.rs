@@ -29,14 +29,14 @@ fn import(file: &Path, password: Option<&str>, directory: &tempfile::TempDir, na
     project
 }
 
-fn export(project: &Path, file: &Path, password: Option<&str>) -> Result<ExportReport> {
+pub(crate) fn export(project: &Path, file: &Path, password: Option<&str>) -> Result<ExportReport> {
     let directory = file.parent().expect("it is in the directory of the test");
 
     export_ets_project(project, file, password, &converter_key(), Some(&master_data_beside(directory)))
 }
 
 /// The project in the file at `path`, without its products.
-fn read(path: &Path, password: Option<&str>) -> EtsProject {
+pub(crate) fn read(path: &Path, password: Option<&str>) -> EtsProject {
     let bytes = std::fs::read(path).expect("the file is there");
     KnxprojArchive::from_bytes(&bytes).expect("it is an archive").read_project(password).expect("it has a project")
 }

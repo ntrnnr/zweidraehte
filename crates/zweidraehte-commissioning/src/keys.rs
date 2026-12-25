@@ -173,24 +173,17 @@ impl<'a> KeyResolver<'a> {
         let application_security = data_secure_enabled.then_some(SecurityConfig::new(group_keys, siat, group_objects));
         let ip_secure = self.ip_secure(device, device_id, keyring_device, &mut provenance)?;
 
-        let ip_secure_management =
-            device.topology().ip.as_ref().is_some_and(|configuration| configuration.security.is_some());
-        if material.tool_key().is_none() {
-            if !data_secure_enabled && ip_secure_management && material.fdsk().is_none() {
-                return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
-            }
-
-            // Only a device that is to be secured gets a tool key. One that
-            // supports Data Secure and is to run without it is loaded in
-            // plaintext, even if the project has its certificate.
-            //
-            // A device to be secured that nothing is known of yet, neither its
-            // serial number nor its certificate, says its serial number itself.
-            // The load then takes the certificate that the project has for
-            // that number, or asks for it. The key it installs is made here.
-            if data_secure_enabled || ip_secure.is_some() {
-                material = material.requiring_tool_key_generation();
-            }
+        // Only a device that is to be secured gets a tool key. One that
+        // supports Data Secure or IP Secure and is to run without them is
+        // loaded in plaintext, even if the project has its certificate, and
+        // needs none: the load leaves out what only a secured device takes.
+        //
+        // A device to be secured that nothing is known of yet, neither its
+        // serial number nor its certificate, says its serial number itself.
+        // The load then takes the certificate that the project has for
+        // that number, or asks for it. The key it installs is made here.
+        if material.tool_key().is_none() && (data_secure_enabled || ip_secure.is_some()) {
+            material = material.requiring_tool_key_generation();
         }
 
         let mut material = material.with_secured_groups(resolved_groups).with_provenance(provenance);
@@ -837,8 +830,10 @@ mod tests {
         }
     }
 
+    /// Settings that secure nothing are what every device with IP Secure has
+    /// at first. Such a device is set up without its certificate.
     #[test]
-    fn ip_secure_service_changes_require_secure_management_credentials() {
+    fn an_unsecured_ip_secure_device_needs_no_credentials() {
         let mut configuration = configuration();
         configuration.security.net_security.values_mut().for_each(|policy| *policy = NetSecurityPolicy::Plain);
         configuration.topology.ip = Some(ToolManagedIpConfiguration {
@@ -859,7 +854,7 @@ mod tests {
             password_users: Vec::new(),
         });
 
-        let error = KeyResolver::new(&TestSource::default())
+        let resolved = KeyResolver::new(&TestSource::default())
             .with_keyring(None)
             .material(
                 &device(&configuration),
@@ -868,9 +863,10 @@ mod tests {
                 &[],
                 false,
             )
-            .expect_err("IP Secure service configuration cannot use plaintext management");
+            .expect("nothing is secured");
 
-        assert!(error.to_string().contains("tool key or FDSK"));
+        assert!(resolved.ip_secure().is_none());
+        assert!(!resolved.needs_tool_key_generation(), "the load stays in plaintext");
     }
 
     #[test]

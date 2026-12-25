@@ -52,7 +52,7 @@ mod product;
 mod programming;
 mod report;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 
 pub use report::{ExportNote, ExportReport, ProjectSetting};
 
@@ -737,8 +737,10 @@ impl<'p> Export<'p> {
             self.password(source, KeyScope::IpUser { interface: interface(), user_id: MANAGEMENT })?;
         result.are_passwords_loaded = remains.are_passwords_loaded && self.has_passwords_of_import(source)?;
 
-        let is_ip_secured = source.ip.as_ref().is_some_and(|ip| ip.security.is_some());
-        if !source.data_secure.is_enabled() && !is_ip_secured {
+        // A tool key in the file says that the device is commissioned securely.
+        // The project can have one from a time when it was. Services of KNX IP
+        // Secure are only secured on a device that uses Data Secure as well.
+        if !source.data_secure.is_enabled() {
             return Ok(());
         }
         let Some(keys) = self.store.keys() else { return Ok(()) };

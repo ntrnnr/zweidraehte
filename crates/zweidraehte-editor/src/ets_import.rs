@@ -830,6 +830,8 @@ impl<'s> Import<'s> {
                 None => {}
             }
 
+            let routes_securely =
+                next.security.as_ref().is_some_and(|security| security.routing == IpServiceSecurity::Secure);
             if let (Some(security), Some(_)) = (&mut next.security, &source.tool_key) {
                 if is_secured {
                     security.device_management = IpServiceSecurity::Secure;
@@ -837,10 +839,10 @@ impl<'s> Import<'s> {
                 if has_secured_tunnels {
                     security.tunnelling = IpServiceSecurity::Secure;
                 }
-            } else {
-                // Without a tool key the device is not commissioned securely.
-                // Settings that say so would have to be written with a key. Its
-                // passwords wait in the key store.
+            } else if routes_securely {
+                // Without a tool key the device is not commissioned securely,
+                // and cannot follow its line. Settings would have to say that
+                // it does.
                 next.security = None;
             }
             assign_users(&first, &mut next, &side);

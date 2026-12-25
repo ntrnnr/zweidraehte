@@ -10,6 +10,8 @@ use zweidraehte_project::{KeyId, KeyKind, KeyScope, ObjectTexts, ParamValue, Pro
 
 use super::*;
 use crate::ProjectEditor;
+use crate::document::PreparedProduct;
+use crate::ets_export::tests::{export, read};
 
 const HEAD: &str = r#"<KNX CreatedBy="zweidraehte" ToolVersion="1" xmlns="http://knx.org/xml/project/23">"#;
 
@@ -396,7 +398,12 @@ fn a_file_becomes_a_project_and_the_rest_is_reported() {
     );
 
     let open = device("open_interface").ip.as_ref().expect("it is set up");
-    assert_eq!(open.security, None, "settings of any kind take a key");
+    let security = open.security.as_ref().expect("the product has IP Secure");
+    assert_eq!(
+        (security.routing, security.device_management, security.tunnelling),
+        (IpServiceSecurity::Plain, IpServiceSecurity::Plain, IpServiceSecurity::Plain),
+        "it has no tool key"
+    );
 
     // The mistake below also keeps the devices from being compared. The reason
     // for that lists it once more.
@@ -489,4 +496,59 @@ fn an_import_takes_the_place_of_nothing() {
     let again = import_ets_project(&file, None, None, &target, Some(&master_data_beside(directory.path())));
     assert!(matches!(&again, Err(Error::ProjectExists(path)) if *path == target), "{again:?}");
     assert_eq!(std::fs::read(&target).expect("the project is there"), before);
+}
+
+#[test]
+fn an_interface_can_be_secured_later_and_opened_again() {
+    // The mistake that stops a download would keep the project from being saved.
+    let groups = GROUPS.replace(r#"Key="AAECAwQFBgcICQoLDA0ODw==""#, r#"Security="Off""#);
+    // To derive the keys of the passwords takes seconds, and none is needed.
+    let passwords = [
+        r#"DeviceAuthenticationCode="authentic" DeviceManagementPassword="managing""#,
+        r#"DeviceAuthenticationCode="unused" DeviceManagementPassword="unused""#,
+        r#"Password="tunnel one""#,
+        r#"Password="tunnel two""#,
+        r#"Password="spare tunnel""#,
+    ];
+    let topology = passwords.iter().fold(TOPOLOGY.to_owned(), |topology, password| topology.replace(password, ""));
+    let (directory, file) = file_with(&topology, &groups);
+    let master_data = master_data_beside(directory.path());
+    let target = directory.path().join("project").join("project.knx");
+    std::fs::create_dir(target.parent().expect("it is in a directory")).expect("directory is made");
+    import_ets_project(&file, None, None, &target, Some(&master_data)).expect("the file can be imported");
+
+    let mut editor = ProjectEditor::open(&target).expect("the project opens");
+    let [open, secured] =
+        ["open_interface", "interface"].map(|id| ProjectDeviceId::new(id).expect("literal is an identifier"));
+    for id in [&open, &secured] {
+        let device = &editor.project().devices[id];
+        let product = PreparedProduct::from_project(editor.project(), device, None, Some(&master_data))
+            .expect("the product is there");
+        editor.open_device(id, product).expect("device opens");
+    }
+
+    // This is how it comes from a file whose line routes securely.
+    let side = editor.device(&open).expect("it is open").view().ip_side(Some(Medium::Ip)).expect("it is on KNX/IP");
+    let mut ip = editor.project().devices[&open].ip.clone().expect("it is set up");
+    ip.security = None;
+    editor.set_ip_configuration(&open, "Cleared", ip, &side).expect("it needs no settings");
+
+    editor.set_data_secure(&open, "Secured", true).expect("the product has it");
+    let security = editor.project().devices[&open].ip.as_ref().and_then(|ip| ip.security.clone());
+    let security = security.expect("it can follow its line now");
+    assert_eq!(security.device_management, IpServiceSecurity::Plain, "nobody asked for that");
+
+    // The key stays in the project, and ETS would take the device for a
+    // secured one if it were in the file.
+    editor.set_data_secure(&secured, "Opened", false).expect("the product has it");
+    editor.save(None).expect("the project is saved");
+    let store = ProjectStore::open(&target).expect("the project opens");
+    assert!(spelled(&store, KeyScope::Device("interface".into()), KeyKind::ToolKey).is_some());
+
+    let exported = directory.path().join("exported.knxproj");
+    export(&target, &exported, None).expect("the project can be exported");
+    let project = read(&exported, None);
+    let backbone = &project.installations[0].areas[0].lines[0].segments[0].devices;
+    let interface = backbone.iter().find(|device| device.address == Some(1)).expect("it is on the backbone");
+    assert!(interface.tool_key.is_none());
 }

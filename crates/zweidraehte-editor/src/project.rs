@@ -23,6 +23,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::document::{DeviceSettings, PreparedProduct};
+use crate::ip::first_security;
 use crate::product::{DownloadPlan, PreviewContext, ProductEditor};
 use crate::status::StatusCalculation;
 use crate::{Error, Result};
@@ -360,31 +361,40 @@ impl ProjectEditor {
     /// Switch the Data Secure of an open device, where its product has it.
     ///
     /// The keys of KNX IP Secure are only written to a device that uses Data
-    /// Secure, so its secured services go with it.
+    /// Secure, so its secured services go with it. A device on a line with
+    /// secured routing can have no settings of IP Secure without Data Secure,
+    /// and gets them here.
     pub fn set_data_secure(&mut self, id: &ProjectDeviceId, label: impl Into<String>, on: bool) -> Result<()> {
+        let medium = self.draft.devices.get(id).and_then(|device| device.medium);
+        let side = self.device(id).and_then(|editor| editor.view().ip_side(medium));
+        let has_ip_secure = side.is_some_and(|side| side.is_secure);
+
         let edit = |product: &mut ProductEditor| {
             if product.view().data_secure_enabled() != on {
                 product.toggle_data_secure();
             }
         };
 
-        let unsecure = |edited: AuthoredProject| {
+        let follow = |edited: AuthoredProject| {
             let device = &edited.devices[id];
-            let Some(ip) = device.ip.as_ref().filter(|ip| !on && ip.security.is_some()) else { return Ok(edited) };
+            let Some(mut ip) = device.ip.clone() else { return Ok(edited) };
 
-            let mut ip = ip.clone();
-            ip.password_users.clear();
-            if let Some(security) = &mut ip.security {
-                security.device_management = IpServiceSecurity::Plain;
-                security.tunnelling = IpServiceSecurity::Plain;
-                security.tunnelling_users.clear();
+            match &mut ip.security {
+                Some(security) if !on => {
+                    security.device_management = IpServiceSecurity::Plain;
+                    security.tunnelling = IpServiceSecurity::Plain;
+                    security.tunnelling_users.clear();
+                    ip.password_users.clear();
+                }
+                security @ None if on && has_ip_secure => *security = Some(first_security(&edited, device)),
+                _ => return Ok(edited),
             }
             let draft = ProjectDeviceDraft { ip: Some(ip), ..draft_device(&edited, device) };
 
             Ok(edited.reparse(edited.render_device_update(&draft)?)?)
         };
 
-        self.edit_device_and(id, label, edit, unsecure).map(drop)
+        self.edit_device_and(id, label, edit, follow).map(drop)
     }
 
     /// Choose what a coupler passes on.
