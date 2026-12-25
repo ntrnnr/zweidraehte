@@ -268,6 +268,8 @@ pub enum Value {
         stored: Option<SecretBytes>,
         /// What to say while there is none.
         missing: &'static str,
+        /// Whether the device still has another one, which this one replaces.
+        is_pending: bool,
     },
     /// Buttons with an icon and a name.
     Buttons(Vec<(&'static str, &'static str, Request)>),
@@ -359,7 +361,9 @@ impl Properties {
                 return properties;
             }
 
-            properties.push(Section::Security, row.label, Value::Key { key: row.key, stored, missing: row.missing })
+            let is_pending = keys.is_pending(&row.key);
+            let value = Value::Key { key: row.key, stored, missing: row.missing, is_pending };
+            properties.push(Section::Security, row.label, value)
         })
     }
 
@@ -1540,10 +1544,15 @@ impl Form {
                             }
                         }
                     }
-                    Value::Key { key, stored, missing } => match stored {
-                        Some(stored) => show_secret(ui, &property.label, &stored, self.is_revealed(&key)),
-                        None => _ = ui.weak(missing),
-                    },
+                    Value::Key { key, stored, missing, is_pending } => {
+                        match stored {
+                            Some(stored) => show_secret(ui, &property.label, &stored, self.is_revealed(&key)),
+                            None => _ = ui.weak(missing),
+                        }
+                        if is_pending {
+                            ui.weak(texts().written_on_download);
+                        }
+                    }
                     Value::Buttons(buttons) => {
                         ui.horizontal(|ui| {
                             for (icon, name, request) in buttons {

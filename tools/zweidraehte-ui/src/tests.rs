@@ -25,6 +25,7 @@ use zweidraehte_download::interp::{
 use zweidraehte_download::{ImageRange, ProcedureStep, ResourceLocation};
 use zweidraehte_editor::ProductDocument;
 use zweidraehte_editor::document::DeviceSettings;
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::product::{
     DetailField, DownloadPlan, MemoryAnnotation, MemorySegment, PlannedPart, ProcedureRow, ProcedureView,
 };
@@ -2087,6 +2088,36 @@ fn a_certificate_is_checked_hidden_and_tells_the_serial_number() {
     harness.get_all_by_role_and_label(Role::Button, "Delete").last().expect("the dialog has one").click();
     harness.run();
     harness.get_by_role_and_label(Role::Button, "Enter: Device certificate");
+}
+
+#[test]
+fn a_tool_key_is_changed_and_waits_for_the_next_download() {
+    let project = plain_house();
+    let mut harness = dimmer(&project);
+    let key = EditableKey::DeviceToolKey(actuator());
+    let old = "00112233445566778899AABBCCDDEEFF";
+    harness.state_mut().editor_mut().persist_key(&key, old).expect("the key is stored");
+    // Whatever is stored outside of the window is seen on coming back to it.
+    select(&mut harness, "Ground floor");
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run();
+    show_section(&mut harness, "Security");
+    assert!(!has_text(&harness, "The device still uses the previous key"));
+
+    press(&mut harness, "Replace: Tool key");
+    assert!(has_text(&harness, "The existing key is then deleted"));
+    assert!(harness.get_by_role_and_label(Role::Button, "Replace").accesskit_node().is_disabled());
+    harness.get_by_role_and_label(Role::Button, &format!("{}  Generate", icons::KEY)).click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Replace").click();
+    harness.run();
+
+    assert!(has_text(&harness, "The device still uses the previous key"));
+    let editor = harness.state_mut().editor_mut();
+    assert!(editor.has_replaced_tool_key(&actuator()).expect("the keys read"));
+    let stored = editor.stored_keys(&[key]).expect("the keys read").remove(0).expect("it is there");
+    assert_eq!(stored.text.as_str().map(str::len), Ok(32));
+    assert_ne!(stored.text.as_str(), Ok(old));
 }
 
 #[test]

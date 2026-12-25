@@ -736,13 +736,22 @@ impl<'p> Export<'p> {
 
         let state = self.store.state();
         let loaded = state.and_then(|state| state.programming(source.id.as_str())).map(|record| record.loaded_key);
-        let is_loaded = match loaded {
-            Some(LoadedKeyRecord::Key { fingerprint }) => fingerprint == record.metadata.fingerprint,
-            Some(LoadedKeyRecord::None) => false,
-            Some(LoadedKeyRecord::Unknown) | None => remains.is_tool_key_loaded,
+        let loaded = match loaded {
+            Some(LoadedKeyRecord::Key { fingerprint }) if fingerprint == record.metadata.fingerprint => {
+                Some(key.clone())
+            }
+            // The project got another one since. The file has a place for both.
+            Some(LoadedKeyRecord::Key { fingerprint }) => {
+                let retired = keys.retired_tool_keys(source.id.as_str())?;
+                let held = retired.iter().find(|record| record.metadata.fingerprint == fingerprint);
+
+                held.map(|record| record.value.key16_ref().map(Secret::key)).transpose().map_err(KeyStoreError::from)?
+            }
+            Some(LoadedKeyRecord::None) => None,
+            Some(LoadedKeyRecord::Unknown) | None => remains.is_tool_key_loaded.then(|| key.clone()),
         };
-        if is_loaded {
-            result.loaded_tool_key = Some(key.clone());
+        if loaded.is_some() {
+            result.loaded_tool_key = loaded;
             let sender = match (source.serial, source.address) {
                 (Some(serial), _) => Some(SenderIdentity::ManagedSerial(format_serial(&serial))),
                 (None, address) => address.map(|address| SenderIdentity::UnmanagedAddress(address.to_string())),

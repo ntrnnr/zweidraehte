@@ -1736,8 +1736,14 @@ part of undo.
   files or in a pasted image. No device has to be there for them. The table
   "Device certificates" of the project lists all, with the device of each.
 - Certificates, BCU keys, authentication codes and passwords can be replaced.
-  Tool keys, group keys and the backbone key cannot, since a device that has
-  one could no longer be reached or understood.
+  Group keys and the backbone key cannot, since the devices that have one could
+  no longer understand each other.
+- A tool key can be replaced with one that is typed or generated. The device is
+  then shown as one to be programmed, and gets the new key with its next
+  download, whatever else that loads. Until then `keys.toml` has the old key
+  under `retired_tool_key`, and the download gets into the device with it. The
+  old key is deleted as soon as the device has the new one, so that a copy of
+  the project from before the change can no longer reach the device.
 - The project has buttons that import and export a keyring (`.knxkeys`). They
   need a saved project.
 
@@ -2054,8 +2060,8 @@ The load task (`zweidraehte_download::Load` run by `DeviceLink::perform`) runs i
    the known serial number, give up or cancel; the default gives up after
    120 s.
 2. For a secure-capable device it reconciles Data Secure: it finds a key the
-   device answers to (the last loaded key, the FDSK, the project's Tool Key),
-   reads Security Mode and switches mode and key to what the project wants.
+   device answers to (the last loaded key, the FDSK, the project's Tool Key,
+   then any the project had before that and has not loaded over yet), reads Security Mode and switches mode and key to what the project wants.
    Switching security off resets the device, so a partial download becomes a
    full one. A device answering with another serial number than the one last
    loaded is programmed only as an agreed replacement

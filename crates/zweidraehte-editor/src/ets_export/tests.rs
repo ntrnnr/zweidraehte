@@ -11,7 +11,7 @@ use zweidraehte_project::ProjectEvent;
 
 use super::*;
 use crate::ets_import::import_ets_project;
-use crate::ets_import::tests::{file, master_data_beside, sound_file};
+use crate::ets_import::tests::{file, master_data_beside, sound_file, sound_file_with_loaded_key};
 use crate::ets_rest::description;
 
 fn converter_key() -> ConverterKey {
@@ -306,6 +306,26 @@ fn a_device_that_ets_has_loaded_is_up_to_date_until_it_is_changed() {
 
     std::fs::write(&project, source).expect("the project is written");
     assert_eq!(marks(&exported_button(&project, &directory)), [true; 5]);
+}
+
+/// The tool key was changed after the last download. Without the old one nobody
+/// gets into the device to write the new one.
+#[test]
+fn a_tool_key_that_is_not_loaded_yet_comes_with_the_one_that_is() {
+    let (directory, original) = sound_file_with_loaded_key("EBESExQVFhcYGRobHB0eHw==");
+    let project = import(&original, None, &directory, "project");
+
+    let store = ProjectStore::open(&project).expect("the project opens");
+    let retired = store.keys().expect("it has keys").retired_tool_keys("kuechentaster").expect("they read");
+    assert_eq!(retired.iter().map(|key| key.value.as_slice()[0]).collect::<Vec<_>>(), [0x10]);
+    let record = store.state().and_then(|state| state.programming("kuechentaster")).expect("ETS has loaded it");
+    assert_eq!(record.loaded_key, LoadedKeyRecord::Key { fingerprint: retired[0].metadata.fingerprint });
+    drop(store);
+
+    let button = exported_button(&project, &directory);
+    let first = |key: &Option<Secret>| key.as_ref().and_then(Secret::key16).map(|key| key[0]);
+    assert_eq!((first(&button.tool_key), first(&button.loaded_tool_key)), (Some(0x00), Some(0x10)));
+    assert_eq!(button.sequence_number, Some(4711));
 }
 
 /// The project has no build to compare the device with later, as with a product

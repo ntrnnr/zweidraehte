@@ -14,7 +14,7 @@ use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::{Session, error_message};
 use zweidraehte_project::{
     IpServiceSecurity, KeyEpoch, Medium, NetSecurityPolicy, ProjectDevice, SpelledCredential, format_serial,
-    parse_fdsk, parse_password,
+    parse_fdsk, parse_password, random_key,
 };
 
 use crate::certificates;
@@ -40,6 +40,8 @@ pub struct StoredKeys {
     /// The item and the revision of the project they were read for.
     of: Option<(Item, u64)>,
     keys: Vec<(EditableKey, SpelledCredential)>,
+    /// Whether the tool key was changed and the device does not have it yet.
+    has_replaced_tool_key: bool,
     /// Why they cannot be read. That is not the same as having none.
     problem: Option<String>,
 }
@@ -66,6 +68,16 @@ impl StoredKeys {
             }
             Err(error) => self.problem = Some(error_message(&error)),
         }
+
+        if let Item::Device(id) = item {
+            // If the file cannot be read, that is said above.
+            self.has_replaced_tool_key = session.editor().has_replaced_tool_key(id).unwrap_or_default();
+        }
+    }
+
+    /// Whether `key` still has to be written to the device in place of another.
+    pub fn is_pending(&self, key: &EditableKey) -> bool {
+        self.has_replaced_tool_key && matches!(key, EditableKey::DeviceToolKey(_))
     }
 
     pub fn problem(&self) -> Option<&str> {
@@ -218,6 +230,7 @@ impl KeyForm {
     fn warning(&self) -> Option<&'static str> {
         let warning = match self.key {
             EditableKey::AccessKey(_) => texts().replaces_access_key,
+            EditableKey::DeviceToolKey(_) => texts().replaces_tool_key,
             EditableKey::AuthenticationCode(_) | EditableKey::IpPassword { .. } => texts().replaces_password,
             _ => texts().replaces_certificate,
         };
@@ -244,6 +257,15 @@ impl KeyForm {
 
             if std::mem::take(&mut self.wants_focus) {
                 input.request_focus();
+            }
+
+            // Nobody has to think of a key that only tools ever use.
+            let can_generate = matches!(self.key, EditableKey::DeviceToolKey(_));
+            if can_generate && ui.button(format!("{}  {}", icons::KEY, texts().generate)).clicked() {
+                match random_key() {
+                    Ok(key) => self.text = key.iter().map(|octet| format!("{octet:02X}")).collect(),
+                    Err(error) => self.problem = Some(error.to_string()),
+                }
             }
 
             if is_valid && let Some(serial) = self.serial() {

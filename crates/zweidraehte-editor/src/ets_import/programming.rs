@@ -13,11 +13,9 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use zweidraehte_commissioning::{ProjectStatusCache, ProjectStatusRequest};
-use zweidraehte_ets_files::installation::EtsProgramming;
-use zweidraehte_project::{
-    DeviceProgrammingRecord, KeyId, KeyKind, KeyMaterialSource, KeyScope, LoadedKeyRecord, ProjectDeviceId,
-    ProjectEvent, ProjectStore,
-};
+use zweidraehte_ets_files::installation::{EtsProgramming, Secret};
+use zweidraehte_project::{DeviceProgrammingRecord, LoadedKeyRecord, ProjectDeviceId, ProjectEvent, ProjectStore};
+use zweidraehte_util::secret::SecretBytes;
 
 use super::Import;
 use super::report::ImportNote;
@@ -90,12 +88,11 @@ impl Import<'_> {
                 loaded_at: programming.last_download,
                 ..DeviceProgrammingRecord::default()
             };
-            if source.loaded_tool_key.is_some() && source.loaded_tool_key == source.tool_key {
-                let key = KeyId { scope: KeyScope::Device(id.as_str().to_owned()), kind: KeyKind::ToolKey };
-                let stored = store.keys().map(|keys| keys.read(&key, None)).transpose()?.flatten();
-                if let Some(stored) = stored {
-                    record.loaded_key = LoadedKeyRecord::Key { fingerprint: stored.metadata.fingerprint };
-                }
+            // It can be another one than the project has for the device now; the
+            // key store has both.
+            let loaded_key = source.loaded_tool_key.as_ref().filter(|_| source.tool_key.is_some());
+            if let Some(key) = loaded_key.and_then(Secret::key16) {
+                record.loaded_key = LoadedKeyRecord::Key { fingerprint: SecretBytes::from(key).fingerprint() };
             }
             if record == DeviceProgrammingRecord::default() {
                 continue;

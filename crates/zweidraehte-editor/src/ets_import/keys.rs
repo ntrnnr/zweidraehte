@@ -93,8 +93,14 @@ impl Import<'_> {
             let id = device.id.as_str();
             let placed = &self.devices[&device.id];
 
-            if let Some(key) = &placed.source.tool_key {
-                check(id, digits(key).and_then(|key| keys.put_device_tool_key(id, &key, ORIGIN)));
+            // Where they differ the key was changed after the last download. The
+            // device still has the loaded one, so that goes first and is then
+            // replaced by the other.
+            let source = placed.source;
+            let loaded = source.loaded_tool_key.as_ref().filter(|_| source.tool_key.is_some());
+            let tool_key = KeyId { scope: KeyScope::Device(id.to_owned()), kind: KeyKind::ToolKey };
+            for key in loaded.into_iter().chain(&source.tool_key) {
+                check(id, digits(key).and_then(|key| keys.enter(tool_key.clone(), None, &key, ORIGIN, true)));
             }
             if let Some(label) = device.serial.and_then(|serial| certificates.remove(&serial)) {
                 check(id, keys.put_device_fdsk(id, &label, ORIGIN));

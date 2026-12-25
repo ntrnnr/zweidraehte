@@ -230,7 +230,13 @@ pub(crate) fn file() -> (tempfile::TempDir, PathBuf) {
 /// The file without that mistake, and without the KNX/IP interfaces: to derive
 /// the keys of their passwords takes a test seconds.
 pub(crate) fn sound_file() -> (tempfile::TempDir, PathBuf) {
+    sound_file_with_loaded_key("AAECAwQFBgcICQoLDA0ODw==")
+}
+
+/// The same with `key` as the tool key that ETS has loaded.
+pub(crate) fn sound_file_with_loaded_key(key: &str) -> (tempfile::TempDir, PathBuf) {
     let (_, living) = TOPOLOGY.split_once("</Line>").expect("the backbone is the first line");
+    let living = living.replace(r#"LoadedToolKey="AAECAwQFBgcICQoLDA0ODw==""#, &format!(r#"LoadedToolKey="{key}""#));
     let topology = format!(r#"<Area Address="1" Name="Ground">{living}"#);
 
     file_with(&topology, &GROUPS.replace(r#"Key="AAECAwQFBgcICQoLDA0ODw==""#, r#"Security="Off""#))

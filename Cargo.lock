@@ -9869,6 +9869,7 @@ dependencies = [
  "zweidraehte-ets-files",
  "zweidraehte-project",
  "zweidraehte-proto",
+ "zweidraehte-util",
 ]
 
 [[package]]

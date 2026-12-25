@@ -200,6 +200,14 @@ impl ProjectEditor {
         Ok(stored)
     }
 
+    /// Whether the tool key of `device` was changed and no load has written the
+    /// new one to the device yet.
+    pub fn has_replaced_tool_key(&self, device: &ProjectDeviceId) -> Result<bool> {
+        let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(false) };
+
+        Ok(!keys.retired_tool_keys(device.as_str())?.is_empty())
+    }
+
     /// The certificate that stands in for `target` by the serial number of the
     /// device, where it is known.
     fn certificate_of(&self, target: &EditableKey) -> Option<EditableKey> {
@@ -268,6 +276,10 @@ impl ProjectEditor {
 
     /// [`Self::persist_key`] in place of the one that is stored, where that
     /// can be: see [`EditableKey::is_replaceable`].
+    ///
+    /// A tool key is only changed in the project by this. The device gets it
+    /// with its next load, and until then the project keeps the one before; see
+    /// [`Self::has_replaced_tool_key`].
     pub fn replace_key(&mut self, target: &EditableKey, input: &str) -> Result<()> {
         self.store_key(target, input, true)
     }
