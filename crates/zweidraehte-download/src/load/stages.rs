@@ -142,10 +142,11 @@ impl<N: NetworkConfiguration, C: LoadCallbacks> DeviceTask for Load<'_, N, C> {
         // operator learns where it is; whether its address is loaded after all
         // is theirs to say. Loading it takes the
         // programming button, or the serial number where the operator chooses
-        // it at that prompt.
+        // it at that prompt. A device that was merely disconnected can be
+        // tried again as often as the operator likes.
         let absent = |result: &Result<(), LoadError>| matches!(result, Err(LoadError::Access(error)) if error.kind == AccessErrorKind::DeviceNotFound);
 
-        if absent(&result) && !what.options.intersects(DownloadOptions::ADDRESSES) {
+        while absent(&result) && !what.options.intersects(DownloadOptions::ADDRESSES) {
             loading.link.close_after(true).await;
 
             let address = request.device.individual_address;
@@ -156,20 +157,25 @@ impl<N: NetworkConfiguration, C: LoadCallbacks> DeviceTask for Load<'_, N, C> {
             };
 
             let how = loading.callbacks.load_address(address, answers_at).await;
-            result = if how == AddressLoad::Declined {
-                Err(LoadError::NotAtAddress { address, answers_at })
-            } else {
-                // The load starts over from what it was asked for, with the
-                // address added to it.
-                loading.what = what;
-                loading.what.options |= DownloadOptions::INDIVIDUAL_ADDRESS;
+            if how == AddressLoad::Declined {
+                result = Err(LoadError::NotAtAddress { address, answers_at });
+                break;
+            }
 
-                if how == AddressLoad::SerialNumber {
-                    loading.what.options |= DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
-                }
+            // The load starts over from what it was asked for.
+            loading.what = what;
+            if how == AddressLoad::Retry {
+                result = loading.run().await;
+                continue;
+            }
 
-                loading.run().await
-            };
+            loading.what.options |= DownloadOptions::INDIVIDUAL_ADDRESS;
+            if how == AddressLoad::SerialNumber {
+                loading.what.options |= DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+            }
+
+            result = loading.run().await;
+            break;
         }
 
         // Whatever the task acted on is reported, also where it failed.

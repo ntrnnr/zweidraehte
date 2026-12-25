@@ -225,7 +225,16 @@ pub enum WorkerMessage {
     Task(String, usize, usize),
     /// Octets done and in total within the current step.
     Data(u64, u64),
+    /// The devices the operation is for, in the order of their turn.
+    Devices(Vec<ProjectDeviceId>),
+    /// It is the turn of this device.
+    Started(ProjectDeviceId),
+    Phase(Phase),
+    /// The load waits for the programming button of `device`, to give it
+    /// `address`.
     AwaitingProgrammingMode {
+        device: ProjectDeviceId,
+        address: IndividualAddress,
         serial_number: Option<[u8; 6]>,
         /// The bus runs through a USB interface, which the operator may
         /// have put into programming mode in place of a button.
@@ -263,6 +272,36 @@ pub enum WorkerMessage {
     Done(Result<WorkerOutcome, String>),
 }
 
+/// What an operation is doing with a device, for whoever wants to know how far
+/// it is and not each step of it.
+///
+/// Exhaustive by design: a front end has a word for each.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    /// Reading the project and finding a way to the device.
+    Preparing,
+    Connecting,
+    Checking,
+    /// Bringing the keys of the device to those of the project.
+    Securing,
+    Addressing,
+    /// Doing what the operation is for: writing, erasing, reading or
+    /// comparing. This is the only phase whose extent is known.
+    Executing,
+}
+
+impl Phase {
+    fn of(stage: LoadStage) -> Self {
+        match stage {
+            LoadStage::Addressing | LoadStage::ResettingAddress => Self::Addressing,
+            LoadStage::Security => Self::Securing,
+            LoadStage::Connecting => Self::Connecting,
+            LoadStage::Checking | LoadStage::Building => Self::Checking,
+            _ => Self::Executing,
+        }
+    }
+}
+
 /// What the operator tells a worker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -279,6 +318,8 @@ pub enum Answer {
     Certificate(Option<[u8; 16]>),
     /// The operator's answer to a [`LoadQuestion`]; `true` goes on.
     Answer(bool),
+    /// Try the device again that did not answer.
+    Retry,
     /// The interface to use, for an interface request.
     Interface(Box<ChosenInterface>),
 }
@@ -350,6 +391,12 @@ impl LoadQuestion {
     /// by that instead of by the programming button.
     pub fn takes_serial_number(self) -> bool {
         matches!(self, Self::AbsentDevice { answers_at: Some(_), .. })
+    }
+
+    /// Whether [`Answer::Retry`] answers the question too: nothing speaks
+    /// against the load but that the device did not answer.
+    pub fn can_retry(self) -> bool {
+        matches!(self, Self::AbsentDevice { .. })
     }
 
     /// The progress line once the operator agreed.
@@ -879,6 +926,8 @@ async fn program(
     let needs_programming_button =
         address_targets.iter().any(|device| plan.device(device).expect("planned device").serial_target().is_none());
 
+    let _ = tx.send(WorkerMessage::Devices(plan.devices().iter().map(|device| device.id().clone()).collect()));
+
     let target_label = if affected_only { "Affected devices" } else { "Selected device" };
 
     stage(
@@ -967,6 +1016,7 @@ fn programming_mode_decision(
                 | Answer::AccessKey(_)
                 | Answer::Certificate(_)
                 | Answer::Answer(_)
+                | Answer::Retry
                 | Answer::Interface(_),
             ) => {}
             Ok(Answer::Cancel) | Err(TryRecvError::Disconnected) => {
@@ -1066,6 +1116,7 @@ impl WorkerProgress<'_> {
 
 impl ProgrammingObserver for WorkerProgress<'_> {
     fn started(&mut self, device: &ProjectDeviceId, options: DownloadOptions) {
+        let _ = self.tx.send(WorkerMessage::Started(device.clone()));
         let _ = self.tx.send(WorkerMessage::Task(format!("{device}: {}", options_label(options)), 0, 0));
     }
 
@@ -1077,6 +1128,7 @@ impl ProgrammingObserver for WorkerProgress<'_> {
             stage => WorkerMessage::Task(format!("{device}: {}", stage_label(stage)), 0, 0),
         };
 
+        let _ = self.tx.send(WorkerMessage::Phase(Phase::of(stage)));
         let _ = self.tx.send(message);
     }
 
@@ -1144,6 +1196,7 @@ impl ProgrammingObserver for WorkerProgress<'_> {
         loop {
             match control.recv().await {
                 Some(Answer::Answer(true)) => return AddressLoad::ProgrammingButton,
+                Some(Answer::Retry) => return AddressLoad::Retry,
                 Some(Answer::UseSerialNumber) if answers_at.is_some() => return AddressLoad::SerialNumber,
                 Some(Answer::Answer(false) | Answer::Cancel) | None => return AddressLoad::Declined,
                 Some(_) => {}
@@ -1168,6 +1221,8 @@ impl ProgrammingObserver for WorkerProgress<'_> {
 
         if waited.is_zero() {
             let _ = self.tx.send(WorkerMessage::AwaitingProgrammingMode {
+                device: device.clone(),
+                address,
                 serial_number: self.serial_number,
                 interface: self.interface,
             });

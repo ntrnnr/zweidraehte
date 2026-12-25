@@ -13,14 +13,15 @@ use zweidraehte_commissioning::interface::InterfaceKey;
 use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectStore};
+use zweidraehte_proto::address::IndividualAddress;
 
 use super::{OperationPoll, Session, SessionSettings, TakenOver};
 use crate::fixture::{bench, id, level, set_level};
 use crate::interface::{CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSelection, PinnedInterface};
 use crate::project::SerialUpdates;
 use crate::worker::{
-    Answer, DeviceTask, InterfaceRequest, OperationRequest, ProgrammingOperation, ProgrammingScope, Worker,
-    WorkerMessage, WorkerOutcome,
+    Answer, DeviceTask, InterfaceRequest, LoadQuestion, OperationRequest, Phase, ProgrammingOperation,
+    ProgrammingScope, Worker, WorkerMessage, WorkerOutcome,
 };
 use crate::{Error, Operation, OperationState, ProjectEditor, Prompt, PromptError};
 
@@ -182,7 +183,8 @@ fn a_wait_for_the_programming_button_takes_only_the_answers_it_offers() {
     session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
     let say = |message| bus.borrow()[0].messages.send(message).expect("the session listens");
 
-    say(WorkerMessage::AwaitingProgrammingMode { serial_number: None, interface: true });
+    let address = IndividualAddress::new(1, 1, 5);
+    say(WorkerMessage::AwaitingProgrammingMode { device: id("button"), address, serial_number: None, interface: true });
     assert_eq!(session.poll_operations(), OperationPoll::Progress);
 
     let operation = session.running_mut().expect("an operation runs");
@@ -191,7 +193,10 @@ fn a_wait_for_the_programming_button_takes_only_the_answers_it_offers() {
 
     // The wait goes on after the interface was switched, but not twice.
     operation.switch_interface().expect("the interface can be switched");
-    assert_eq!(operation.prompt(), Some(&Prompt::Assignment { serial_number: None, interface: false }));
+    assert_eq!(
+        operation.prompt(),
+        Some(&Prompt::Assignment { device: id("button"), address, serial_number: None, interface: false })
+    );
     assert_eq!(operation.switch_interface(), Err(PromptError::NotAsked));
     assert_eq!(bus.borrow_mut()[0].answers.try_recv(), Ok(Answer::SwitchInterface));
 
@@ -200,6 +205,38 @@ fn a_wait_for_the_programming_button_takes_only_the_answers_it_offers() {
     let operation = session.running_mut().expect("an operation runs");
     assert_eq!(operation.prompt(), None, "the device was found");
     assert_eq!(operation.decline(), Err(PromptError::NotAsked));
+}
+
+#[test]
+fn the_phases_start_anew_with_each_device_and_only_an_absent_one_is_tried_again() {
+    let (_directory, mut session, bus) = session();
+    session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
+    let say = |message| bus.borrow()[0].messages.send(message).expect("the session listens");
+
+    say(WorkerMessage::Devices(vec![id("button"), id("relay")]));
+    say(WorkerMessage::Started(id("button")));
+    say(WorkerMessage::Phase(Phase::Connecting));
+    say(WorkerMessage::Phase(Phase::Executing));
+    say(WorkerMessage::Phase(Phase::Connecting));
+    session.poll_operations();
+    let operation = session.running().expect("an operation runs");
+    assert_eq!(operation.turn(), Some((&id("button"), 1, 2)));
+    assert_eq!(operation.phases(), [Phase::Preparing, Phase::Connecting, Phase::Executing]);
+    assert_eq!(operation.phase(), Phase::Connecting, "the load started over");
+
+    say(WorkerMessage::Started(id("relay")));
+    say(WorkerMessage::Question { device: id("relay"), question: LoadQuestion::FullDownload });
+    session.poll_operations();
+    let operation = session.running_mut().expect("an operation runs");
+    assert_eq!(operation.turn(), Some((&id("relay"), 2, 2)));
+    assert_eq!(operation.phases(), [Phase::Connecting]);
+    assert_eq!(operation.retry(), Err(PromptError::NotAsked), "the device did answer");
+
+    let question = LoadQuestion::AbsentDevice { address: IndividualAddress::new(1, 1, 6), answers_at: None };
+    say(WorkerMessage::Question { device: id("relay"), question });
+    session.poll_operations();
+    session.running_mut().expect("an operation runs").retry().expect("it can be tried again");
+    assert_eq!(bus.borrow_mut()[0].answers.try_recv(), Ok(Answer::Retry));
 }
 
 #[test]

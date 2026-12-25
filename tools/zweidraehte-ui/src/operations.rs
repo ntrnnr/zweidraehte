@@ -8,11 +8,11 @@
 use std::collections::BTreeSet;
 
 use eframe::egui::{
-    Align, Button, Color32, Frame, Key, Label, Layout, RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, Widget,
-    WidgetInfo, accesskit, vec2,
+    Align, Button, Color32, Frame, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui, WidgetInfo, accesskit,
+    vec2,
 };
 use zweidraehte_editor::worker::{
-    DeviceTask, LoadQuestion, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope,
+    DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
 };
 use zweidraehte_editor::{Operation, OperationId, OperationState, Prompt, PromptError, Session};
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial};
@@ -345,7 +345,6 @@ pub struct Overview {
 enum Deed {
     Remove(OperationId),
     Clear,
-    Answer(Reply),
     Window(ListAction),
 }
 
@@ -353,6 +352,7 @@ enum Deed {
 enum Reply {
     Accept,
     Decline,
+    Retry,
     SerialNumber,
     Interface,
     /// What was typed.
@@ -427,7 +427,6 @@ impl OperationsView {
         match deed? {
             Deed::Remove(id) => _ = session.remove_operation(id),
             Deed::Clear => session.clear_finished_operations(),
-            Deed::Answer(reply) => self.answer(session, reply),
             Deed::Window(action) => return Some(action),
         }
 
@@ -440,6 +439,7 @@ impl OperationsView {
         let result = match (reply, operation.prompt()) {
             (Reply::Accept, _) => operation.accept(),
             (Reply::Decline, _) => operation.decline(),
+            (Reply::Retry, _) => operation.retry(),
             (Reply::SerialNumber, _) => operation.use_serial_number(),
             (Reply::Interface, _) => operation.switch_interface(),
             (Reply::Typed, Some(Prompt::Certificate { .. })) => operation.enter_certificate(&self.typed),
@@ -502,7 +502,7 @@ impl OperationsView {
                 }
 
                 match operation.state() {
-                    OperationState::Running => self.show_progress(ui, session, operation, deed),
+                    OperationState::Running => self.show_progress(ui, session, operation),
                     OperationState::Finished => self.show_result(ui, session, operation, deed),
                     _ => _ = ui.weak(texts().in_queue),
                 }
@@ -513,32 +513,25 @@ impl OperationsView {
             .widget_info(|| WidgetInfo::labeled(accesskit::Role::Group, true, format!("{title}: {}", task.label())));
     }
 
-    fn show_progress(&mut self, ui: &mut Ui, session: &Session, operation: &Operation, deed: &mut Option<Deed>) {
-        show_bar(ui, operation.percent());
-        show_interface(ui, session, operation);
-
-        if let Some(prompt) = operation.prompt() {
-            self.show_prompt(ui, session, prompt, operation.takes_serial_number(), deed);
-        } else {
-            let (done, total) = operation.step();
-            let step = if total > 0 { (texts().step_of)(done + 1, total) } else { String::new() };
-            let current = operation.current().unwrap_or(texts().starting);
-            let text = if step.is_empty() { current.to_owned() } else { format!("{step}: {current}") };
-
-            ui.add(Label::new(text).wrap());
-            if let Some((done, total)) = operation.data() {
-                ui.weak((texts().octets_of)(done, total));
-            }
+    fn show_progress(&mut self, ui: &mut Ui, session: &Session, operation: &Operation) {
+        if let Some((device, number, count)) = operation.turn() {
+            let name = label_of_device(session.editor().project(), device);
+            ui.add(Label::new(strong((texts().device_of)(number, count, &name))).truncate());
         }
+
+        show_phases(ui, operation);
+        show_interface(ui, session, operation);
         self.show_steps(ui, operation);
     }
 
     fn show_result(&mut self, ui: &mut Ui, session: &Session, operation: &Operation, deed: &mut Option<Deed>) {
         let palette = Palette::from_ui(ui);
-        show_interface(ui, session, operation);
 
         match operation.result() {
-            Some(Err(reason)) => _ = ui.add(Label::new(RichText::new(reason).color(palette.error)).wrap()),
+            Some(Err(reason)) => {
+                show_phases(ui, operation);
+                ui.add(Label::new(RichText::new(reason).color(palette.error)).wrap());
+            }
             Some(Ok(summary)) => {
                 let summary = match operation.request() {
                     OperationRequest::Task { task: DeviceTask::Restart, .. } => texts().done,
@@ -568,10 +561,12 @@ impl OperationsView {
             }
         }
 
+        show_interface(ui, session, operation);
         self.show_steps(ui, operation);
     }
 
-    /// What has been done so far, for whoever wants to know.
+    /// Everything that was done so far, for whoever looks for the reason of
+    /// something. It is a log in the words of the library.
     fn show_steps(&mut self, ui: &mut Ui, operation: &Operation) {
         if operation.past().is_empty() {
             return;
@@ -579,7 +574,7 @@ impl OperationsView {
 
         let is_unfolded = self.unfolded.contains(&operation.id());
         let icon = if is_unfolded { icons::COLLAPSE } else { icons::EXPAND };
-        let label = RichText::new(format!("{icon}  {}", texts().steps)).text_style(TextStyle::Small);
+        let label = RichText::new(format!("{icon}  {}", texts().step_log)).text_style(TextStyle::Small);
         if ui.add(Button::new(label).small().frame_when_inactive(false)).clicked() {
             if is_unfolded {
                 self.unfolded.remove(&operation.id());
@@ -601,93 +596,127 @@ impl OperationsView {
     // Questions
     // ================================================================================
 
-    fn show_prompt(
-        &mut self,
-        ui: &mut Ui,
-        session: &Session,
-        prompt: &Prompt,
-        takes_serial: bool,
-        deed: &mut Option<Deed>,
-    ) {
+    /// Ask in front of the window what the running operation asks. Returns
+    /// whether there is a question.
+    pub fn show_question(&mut self, ui: &Ui, session: &mut Session) -> bool {
+        let Some(operation) = session.running() else { return false };
+        let Some(prompt) = operation.prompt() else { return false };
+
         let name = |id: &ProjectDeviceId| label_of_device(session.editor().project(), id);
-        let mut reply = None;
+        let takes_serial = operation.takes_serial_number();
+        let is_typed = !self.typed.trim().is_empty();
 
-        match prompt {
-            // A dialog in front of the window asks this.
-            Prompt::Interface(_) => _ = ui.add(Label::new(texts().choose_interface).wrap()),
-            Prompt::Assignment { interface, .. } => {
-                ui.label(strong(texts().press_button));
-                ui.add(Label::new(texts().goes_on_by_itself).wrap());
+        let reply = match prompt {
+            // The interfaces have a dialog of their own.
+            Prompt::Interface(_) => return false,
+            Prompt::Assignment { device, address, interface, .. } => {
+                let mut choices = Vec::new();
+                if takes_serial {
+                    choices.push(Choice::new(texts().use_serial_number, Reply::SerialNumber));
+                }
+                if *interface {
+                    choices.push(Choice::new(texts().switch_interface, Reply::Interface));
+                }
 
-                ui.horizontal_wrapped(|ui| {
-                    if takes_serial && ui.button(texts().use_serial_number).clicked() {
-                        reply = Some(Reply::SerialNumber);
-                    }
-                    if *interface && ui.button(texts().switch_interface).clicked() {
-                        reply = Some(Reply::Interface);
-                    }
-                    if ui.button(texts().cancel).clicked() {
-                        reply = Some(Reply::Decline);
-                    }
-                });
+                let heading = heading(icons::ASKS, texts().press_button);
+                dialog::show(ui, &heading, &choices, Reply::Decline, |ui| {
+                    ui.label(strong(name(device)));
+                    ui.add(Label::new((texts().waits_for_button)(&address.to_string())).wrap());
+                })
             }
-            Prompt::AccessKey { level, .. } => {
-                ui.add(Label::new((texts().asks_access_key)(*level)).wrap());
-                reply = self.show_input(ui, texts().access_key);
+            Prompt::AccessKey { device, level } => {
+                let explanation = (texts().asks_access_key)(*level);
+                self.ask_for_text(ui, &name(device), &explanation, texts().access_key, is_typed)
             }
-            Prompt::Certificate { serial, .. } => {
-                ui.add(Label::new((texts().asks_certificate)(&format_serial(serial))).wrap());
-                reply = self.show_input(ui, texts().certificate);
+            Prompt::Certificate { device, serial } => {
+                let explanation = (texts().asks_certificate)(&format_serial(serial));
+                self.ask_for_text(ui, &name(device), &explanation, texts().certificate, is_typed)
             }
             Prompt::Question { device, question } => {
-                let (finding, asks) = question_text(*question, &name(device));
-                ui.add(Label::new(finding).wrap());
-                ui.add(Label::new(strong(asks)).wrap());
+                let words = QuestionWords::of(*question, &name(device));
 
-                ui.horizontal_wrapped(|ui| {
-                    if ui.button(texts().yes).clicked() {
-                        reply = Some(Reply::Accept);
-                    }
-                    if takes_serial && ui.button(texts().use_serial_number).clicked() {
-                        reply = Some(Reply::SerialNumber);
-                    }
-                    if ui.button(texts().no).clicked() {
-                        reply = Some(Reply::Decline);
-                    }
-                });
+                let heading = heading(icons::PROBLEM, words.title);
+                dialog::show(ui, &heading, &words.choices, Reply::Decline, |ui| {
+                    ui.label(strong(name(device)));
+                    ui.add(Label::new(words.finding).wrap());
+                    ui.add(Label::new(words.consequence).wrap());
+                })
             }
-        }
+        };
 
         if let Some(reply) = reply {
-            *deed = Some(Deed::Answer(reply));
+            self.answer(session, reply);
         }
+
+        true
     }
 
-    fn show_input(&mut self, ui: &mut Ui, label: &str) -> Option<Reply> {
-        let palette = Palette::from_ui(ui);
-        let mut reply = None;
+    fn ask_for_text(&mut self, ui: &Ui, device: &str, explanation: &str, label: &str, is_typed: bool) -> Option<Reply> {
+        let heading = heading(icons::KEY, texts().key_required);
+        let choices = [Choice { text: texts().apply, answer: Reply::Typed, is_enabled: is_typed }];
 
-        let name = ui.label(strong(label)).id;
-        let input = TextEdit::singleline(&mut self.typed).id_salt(label).desired_width(f32::INFINITY);
-        let input = input.ui(ui).labelled_by(name);
-        if input.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter)) {
-            reply = Some(Reply::Typed);
-        }
-
-        if let Some(problem) = &self.problem {
-            ui.add(Label::new(RichText::new(problem).color(palette.error)).wrap());
-        }
-
-        ui.horizontal(|ui| {
-            if ui.add_enabled(!self.typed.trim().is_empty(), Button::new(texts().apply)).clicked() {
-                reply = Some(Reply::Typed);
-            }
-            if ui.button(texts().cancel).clicked() {
-                reply = Some(Reply::Decline);
-            }
+        let answer = dialog::show(ui, &heading, &choices, Reply::Decline, |ui| {
+            ui.label(strong(device));
+            ui.add(Label::new(explanation).wrap());
+            ui.add_space(4.0);
+            field(ui, label, &mut self.typed, "", self.problem.as_deref());
         });
 
-        reply
+        answer.or((is_typed && dialog::is_entered(ui)).then_some(Reply::Typed))
+    }
+}
+
+fn heading(icon: &'static str, title: &'static str) -> Heading<'static> {
+    // Two answers that say what they do and "Cancel" fit beside each other.
+    const WIDTH: f32 = 570.0;
+
+    Heading { id: "operation question", icon, title, width: WIDTH }
+}
+
+/// The phases of an operation below each other: those that are done, and the
+/// present one with how far it is.
+fn show_phases(ui: &mut Ui, operation: &Operation) {
+    let palette = Palette::from_ui(ui);
+    let task = Task::of(operation.request());
+
+    for &phase in operation.phases() {
+        let is_present = phase == operation.phase();
+        let (icon, colour) = match operation.result() {
+            _ if !is_present => (icons::SUCCEEDED, palette.tint(Tint::Green)),
+            Some(_) => (icons::PROBLEM, palette.error),
+            None if operation.prompt().is_some() => (icons::ASKS, palette.warning),
+            None => (icons::RUNNING, palette.accent),
+        };
+        let name = phase_label(phase, task);
+        let has_extent = is_present && operation.result().is_none() && operation.step().1 > 0;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(icon).color(colour));
+            ui.label(if is_present { strong(name) } else { RichText::new(name).color(palette.text_weak) });
+
+            if has_extent {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(format!("{} %", operation.percent()));
+                });
+            }
+        });
+        if has_extent {
+            show_bar(ui, operation.percent());
+        }
+    }
+}
+
+fn phase_label(phase: Phase, task: Task) -> &'static str {
+    match (phase, task) {
+        (Phase::Preparing, _) => texts().phase_preparing,
+        (Phase::Connecting, _) => texts().phase_connecting,
+        (Phase::Checking, _) => texts().phase_checking,
+        (Phase::Securing, _) => texts().phase_securing,
+        (Phase::Addressing, _) => texts().phase_addressing,
+        (Phase::Executing, Task::Program(_)) => texts().phase_programming,
+        (Phase::Executing, Task::Unload(_)) => texts().phase_unloading,
+        (Phase::Executing, Task::Ask(DeviceTask::Restart)) => texts().phase_restarting,
+        (Phase::Executing, Task::Ask(_)) => texts().phase_reading,
     }
 }
 
@@ -755,27 +784,70 @@ fn problem_with_answer(error: &PromptError) -> String {
     }
 }
 
-/// What the load found on `device`, and what it asks because of that.
-fn question_text(question: LoadQuestion, device: &str) -> (String, String) {
-    let (finding, asks) = match question {
-        LoadQuestion::FullDownload => ((texts().has_other_program)(device), texts().load_completely),
-        LoadQuestion::Replacement { previous, current } => (
-            (texts().is_other_device)(device, &format_serial(&previous), &format_serial(&current)),
-            texts().program_as_replacement,
-        ),
-        LoadQuestion::UnexpectedKey => ((texts().has_other_key)(device), texts().write_key),
-        LoadQuestion::ConflictingDevice { address } => {
-            ((texts().address_is_taken)(device, &address.to_string()), texts().take_address)
-        }
-        LoadQuestion::AbsentDevice { address, answers_at: Some(at) } => {
-            ((texts().answers_elsewhere)(device, &address.to_string(), &at.to_string()), texts().load_address)
-        }
-        LoadQuestion::AbsentDevice { address, answers_at: None } => {
-            ((texts().does_not_answer)(device, &address.to_string()), texts().load_address_by_button)
-        }
-        // One that was added since is asked in the words of the library.
-        other => (device.to_owned(), other.text()),
-    };
+/// A question of a load in the words of the interface. Every answer besides
+/// "Cancel" says what it does, since a "yes" is given without reading.
+struct QuestionWords {
+    title: &'static str,
+    /// What the load found.
+    finding: String,
+    /// What follows from going on, or what can be done about it.
+    consequence: &'static str,
+    choices: Vec<Choice<Reply>>,
+}
 
-    (finding, asks.to_owned())
+impl QuestionWords {
+    fn of(question: LoadQuestion, device: &str) -> Self {
+        let accept = |text| vec![Choice::new(text, Reply::Accept)];
+
+        match question {
+            LoadQuestion::FullDownload => Self {
+                title: texts().other_program,
+                finding: (texts().has_other_program)(device),
+                consequence: texts().loads_completely,
+                choices: accept(texts().load_completely),
+            },
+            LoadQuestion::Replacement { previous, current } => Self {
+                title: texts().other_device,
+                finding: (texts().is_other_device)(device, &format_serial(&previous), &format_serial(&current)),
+                consequence: texts().replaces_device,
+                choices: accept(texts().program_as_replacement),
+            },
+            LoadQuestion::UnexpectedKey => Self {
+                title: texts().other_key,
+                finding: (texts().has_other_key)(device),
+                consequence: texts().writes_key,
+                choices: accept(texts().write_key),
+            },
+            LoadQuestion::ConflictingDevice { address } => Self {
+                title: texts().address_in_use,
+                finding: (texts().address_is_taken)(device, &address.to_string()),
+                consequence: texts().takes_address,
+                choices: accept(texts().take_address),
+            },
+            LoadQuestion::AbsentDevice { address, answers_at: Some(at) } => Self {
+                title: texts().device_elsewhere,
+                finding: (texts().answers_elsewhere)(device, &address.to_string(), &at.to_string()),
+                consequence: texts().assigns_address,
+                choices: vec![
+                    Choice::new(texts().assign_by_serial, Reply::SerialNumber),
+                    Choice::new(texts().assign_by_button, Reply::Accept),
+                ],
+            },
+            // Nothing is wrong with the project here, so what comes first is
+            // to look after the device and try again.
+            LoadQuestion::AbsentDevice { address, answers_at: None } => Self {
+                title: texts().device_unreachable,
+                finding: (texts().does_not_answer)(device, &address.to_string()),
+                consequence: texts().unreachable_help,
+                choices: vec![
+                    Choice::new(texts().try_again, Reply::Retry),
+                    Choice::new(texts().assign_by_button, Reply::Accept),
+                ],
+            },
+            // One that was added since is asked in the words of the library.
+            other => {
+                Self { title: other.text(), finding: device.to_owned(), consequence: "", choices: accept(texts().yes) }
+            }
+        }
+    }
 }

@@ -175,6 +175,9 @@ pub trait LoadCallbacks {
 pub enum AddressLoad {
     /// The load fails with [`LoadError::NotAtAddress`].
     Declined,
+    /// The load starts over as it was asked for, now that the device may be
+    /// back: connected again, or supplied with power.
+    Retry,
     /// The address is loaded to the device whose programming button is
     /// pressed; the operator may still switch to the serial number while
     /// the load waits for it.

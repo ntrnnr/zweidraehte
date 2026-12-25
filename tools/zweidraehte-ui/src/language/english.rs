@@ -589,8 +589,7 @@ pub const TEXTS: Texts = Texts {
     clear_finished: "Clear finished operations",
     take_from_queue: "Remove from queue",
     in_queue: "Queued",
-    starting: "Starting",
-    steps: "Steps",
+    step_log: "Details",
     done: "Done",
     waits_for_answer: "Input required",
     operation_failed: "An operation failed",
@@ -614,18 +613,39 @@ pub const TEXTS: Texts = Texts {
     restarts_devices: "The following devices will be restarted one after another:",
     current_address: "Current individual address",
     current_address_rule: "The address at which the device currently responds",
-    press_button: "Press the programming button on the device",
-    goes_on_by_itself: "The operation continues automatically once the device is found.",
+    press_button: "Press the programming button",
     use_serial_number: "Use the serial number",
     switch_interface: "Use the USB interface itself",
     no_access_key: "The access key must have 8 hexadecimal digits.",
     no_certificate: "This is neither a valid device certificate nor a key of 32 hexadecimal digits.",
-    load_completely: "Program the device completely?",
-    program_as_replacement: "Program as a replacement device?",
-    write_key: "Write the project key and program the device completely?",
-    take_address: "Remove the address from the other device?",
-    load_address: "Program the individual address?",
-    load_address_by_button: "Program the individual address using the programming button?",
+    load_completely: "Program completely",
+    program_as_replacement: "Program as replacement",
+    write_key: "Write key",
+    take_address: "Remove address",
+    phase_preparing: "Preparing",
+    phase_connecting: "Connecting to the device",
+    phase_checking: "Checking the device",
+    phase_securing: "Updating security keys",
+    phase_addressing: "Assigning the individual address",
+    phase_programming: "Transferring data",
+    phase_unloading: "Unloading",
+    phase_restarting: "Restarting the device",
+    phase_reading: "Reading data",
+    key_required: "Key required",
+    other_program: "Different application program",
+    loads_completely: "The device will be programmed completely, which takes longer.",
+    other_device: "Different device found",
+    replaces_device: "The project will use the responding device from now on.",
+    other_key: "Different device key",
+    writes_key: "The key of the project will be written to the device, and the device will be programmed completely.",
+    address_in_use: "Address already in use",
+    takes_address: "The other device will lose this address and must then be assigned a new one. Its application is kept.",
+    device_elsewhere: "Device found at another address",
+    assigns_address: "The address of the project must be assigned before programming can continue.",
+    assign_by_serial: "Assign by serial number",
+    assign_by_button: "Assign by programming button",
+    device_unreachable: "Device not reachable",
+    unreachable_help: "The device may be disconnected or without power, or the selected interface may not reach its line. If the device was replaced or reset to its factory settings, its address must be assigned again.",
     take_over_values: "Apply these values to the project",
     still_running: "An operation is still running",
     interrupts_operation: "A device that is currently being programmed may be left without a working application. Queued operations will be discarded.",
@@ -699,8 +719,13 @@ pub const TEXTS: Texts = Texts {
     ],
 
     // With something in them
-    step_of: |step, all| format!("Step {step} of {all}"),
-    octets_of: |done, all| format!("{done} of {all} octets"),
+    device_of: |number, count, device| format!("{number} of {count}: {device}"),
+    waits_for_button: |address| {
+        format!(
+            "Press the programming button on this device to assign the address {address}. Programming continues \
+             automatically once the device is detected."
+        )
+    },
     asks_access_key: |level| {
         format!(
             "The device does not accept the access key of the project, and without it only grants access level {level}."
@@ -726,9 +751,7 @@ pub const TEXTS: Texts = Texts {
     answers_elsewhere: |device, address, at| {
         format!("{device} does not respond at {address}. Its serial number was found at {at}.")
     },
-    does_not_answer: |device, address| {
-        format!("{device} does not respond at {address}. It may have been reset to its factory settings.")
-    },
+    does_not_answer: |device, address| format!("{device} does not respond at the address {address}."),
     took_over: |taken, unshown, unread| {
         format!("Values applied: {taken}. Not visible in the configuration: {unshown}. Not readable: {unread}.")
     },

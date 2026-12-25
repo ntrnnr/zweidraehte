@@ -544,6 +544,10 @@ impl App {
         self.answer(Operation::use_serial_number);
     }
 
+    pub fn retry(&mut self) {
+        self.answer(Operation::retry);
+    }
+
     pub fn switch_interface(&mut self) {
         self.answer(Operation::switch_interface);
     }

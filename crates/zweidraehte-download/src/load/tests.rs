@@ -8222,7 +8222,9 @@ impl LoadCallbacks for AbsentDevice {
 
     async fn load_address(&mut self, address: IndividualAddress, answers_at: Option<IndividualAddress>) -> AddressLoad {
         self.asked.push((address, answers_at));
-        self.load
+
+        // Whoever tries again gives up when that did not help.
+        if self.load == AddressLoad::Retry && self.asked.len() > 1 { AddressLoad::Declined } else { self.load }
     }
 }
 
@@ -8276,6 +8278,32 @@ fn a_device_gone_from_its_address_is_offered_its_address() {
 
     assert_eq!(by_serial.button_waits, 0, "nobody is asked to press the button");
     assert!(network.calls.contains(&format!("write {address} by serial")), "{:?}", network.calls);
+}
+
+/// A device that was disconnected is loaded once it is back, and keeps its
+/// address: trying again is the load that was asked for, and no other.
+#[test]
+fn a_load_is_tried_again_without_writing_the_address() {
+    let address = IndividualAddress::new(1, 1, 23);
+    let retry = || AbsentDevice { load: AddressLoad::Retry, asked: Vec::new(), button_waits: 0 };
+
+    let mut network = Network::default();
+    let mut target = Fake::new(0x0012);
+    target.unanswered_connections = 1;
+    let mut once = retry();
+    let state = DeviceProgrammingState::default();
+    let outcome = load_network_with(&mut network, &mut target, DownloadOptions::APPLICATION, state.clone(), &mut once);
+    outcome.result.expect("the device is back");
+    assert_eq!(once.asked, [(address, None)]);
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")), "{:?}", network.calls);
+
+    // One that stays away is asked about again.
+    let mut target = Fake::new(0x0012);
+    target.unanswered_connections = 2;
+    let mut twice = retry();
+    let outcome = load_network_with(&mut network, &mut target, DownloadOptions::APPLICATION, state, &mut twice);
+    assert!(matches!(outcome.result, Err(LoadError::NotAtAddress { .. })), "{:?}", outcome.result);
+    assert_eq!(twice.asked.len(), 2);
 }
 
 // ================================================================================

@@ -2844,7 +2844,7 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
         let bold = Style::default().fg(Color::White).add_modifier(Modifier::BOLD);
 
         match operation.prompt() {
-            Some(Prompt::Assignment { serial_number, interface }) => {
+            Some(Prompt::Assignment { serial_number, interface, .. }) => {
                 say(&mut prompt, "Press the programming button on exactly one device.", yellow);
 
                 if let Some(serial) = serial_number {
@@ -2971,20 +2971,23 @@ fn render_operation_popup(frame: &mut Frame, app: &mut App) {
         (Some(Prompt::AccessKey { .. }), _) => "Enter: use key (stored for the device) | Esc: decline",
         (Some(Prompt::Certificate { .. }), _) => "Enter: use certificate (stored for the device) | Esc: decline",
         (Some(Prompt::Question { .. }), _) if operation.takes_serial_number() => {
-            "y: programming button | s: serial number | n/Esc: decline"
+            "y: programming button | s: serial number | r: try again | n/Esc: decline"
+        }
+        (Some(Prompt::Question { question, .. }), _) if question.can_retry() => {
+            "y: programming button | r: try again | n/Esc: decline"
         }
         (Some(Prompt::Question { .. }), _) => "y: yes, go on | n/Esc: decline",
         (Some(Prompt::Interface(_)), _) => "Enter: choose an interface | Esc: cancel",
-        (Some(Prompt::Assignment { serial_number: Some(_), interface: true }), _) => {
+        (Some(Prompt::Assignment { serial_number: Some(_), interface: true, .. }), _) => {
             "s: use shown serial | i: interface into programming mode | Esc: cancel assignment"
         }
-        (Some(Prompt::Assignment { serial_number: Some(_), interface: false }), _) => {
+        (Some(Prompt::Assignment { serial_number: Some(_), interface: false, .. }), _) => {
             "s: use shown serial | Esc: cancel assignment"
         }
-        (Some(Prompt::Assignment { serial_number: None, interface: true }), _) => {
+        (Some(Prompt::Assignment { serial_number: None, interface: true, .. }), _) => {
             "i: interface into programming mode | Esc: cancel assignment"
         }
-        (Some(Prompt::Assignment { serial_number: None, interface: false }), _) => {
+        (Some(Prompt::Assignment { serial_number: None, interface: false, .. }), _) => {
             "waiting for programming button | Esc: cancel assignment"
         }
         (None, OperationRequest::Program { .. }) => "programming — hands off the keyboard",

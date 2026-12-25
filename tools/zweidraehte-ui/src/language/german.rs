@@ -589,8 +589,7 @@ pub const TEXTS: Texts = Texts {
     clear_finished: "Abgeschlossene Vorgänge entfernen",
     take_from_queue: "Aus der Warteschlange entfernen",
     in_queue: "In der Warteschlange",
-    starting: "Wird gestartet",
-    steps: "Schritte",
+    step_log: "Details",
     done: "Erledigt",
     waits_for_answer: "Eingabe erforderlich",
     operation_failed: "Ein Vorgang ist fehlgeschlagen",
@@ -614,18 +613,39 @@ pub const TEXTS: Texts = Texts {
     restarts_devices: "Die folgenden Geräte werden nacheinander neu gestartet:",
     current_address: "Aktuelle physikalische Adresse",
     current_address_rule: "Die Adresse, unter der das Gerät derzeit antwortet",
-    press_button: "Programmiertaste am Gerät drücken",
-    goes_on_by_itself: "Der Vorgang wird automatisch fortgesetzt, sobald das Gerät gefunden wurde.",
+    press_button: "Programmiertaste drücken",
     use_serial_number: "Seriennummer verwenden",
     switch_interface: "USB-Schnittstelle selbst verwenden",
     no_access_key: "Der Zugriffsschlüssel muss aus 8 Hexadezimalziffern bestehen.",
     no_certificate: "Das ist weder ein gültiges Gerätezertifikat noch ein Schlüssel aus 32 Hexadezimalziffern.",
-    load_completely: "Gerät vollständig programmieren?",
-    program_as_replacement: "Als Ersatzgerät programmieren?",
-    write_key: "Projektschlüssel schreiben und Gerät vollständig programmieren?",
-    take_address: "Adresse vom anderen Gerät entfernen?",
-    load_address: "Physikalische Adresse programmieren?",
-    load_address_by_button: "Physikalische Adresse mit der Programmiertaste programmieren?",
+    load_completely: "Vollständig programmieren",
+    program_as_replacement: "Als Ersatz programmieren",
+    write_key: "Schlüssel schreiben",
+    take_address: "Adresse entfernen",
+    phase_preparing: "Vorbereitung",
+    phase_connecting: "Verbindung zum Gerät",
+    phase_checking: "Prüfung des Geräts",
+    phase_securing: "Aktualisierung der Schlüssel",
+    phase_addressing: "Vergabe der physikalischen Adresse",
+    phase_programming: "Datenübertragung",
+    phase_unloading: "Entladen",
+    phase_restarting: "Neustart des Geräts",
+    phase_reading: "Auslesen der Daten",
+    key_required: "Schlüssel erforderlich",
+    other_program: "Anderes Applikationsprogramm",
+    loads_completely: "Das Gerät wird vollständig programmiert. Das dauert länger.",
+    other_device: "Anderes Gerät gefunden",
+    replaces_device: "Das Projekt verwendet künftig das antwortende Gerät.",
+    other_key: "Anderer Geräteschlüssel",
+    writes_key: "Der Schlüssel des Projekts wird in das Gerät geschrieben, und das Gerät wird vollständig programmiert.",
+    address_in_use: "Adresse bereits vergeben",
+    takes_address: "Das andere Gerät verliert diese Adresse und benötigt danach eine neue. Seine Applikation bleibt erhalten.",
+    device_elsewhere: "Gerät unter anderer Adresse gefunden",
+    assigns_address: "Vor dem Programmieren muss die Adresse aus dem Projekt vergeben werden.",
+    assign_by_serial: "Per Seriennummer vergeben",
+    assign_by_button: "Per Programmiertaste vergeben",
+    device_unreachable: "Gerät nicht erreichbar",
+    unreachable_help: "Möglicherweise ist das Gerät nicht angeschlossen oder ohne Spannung, oder seine Linie ist über die gewählte Schnittstelle nicht erreichbar. Nach einem Austausch oder dem Zurücksetzen auf Werkseinstellungen muss die Adresse neu vergeben werden.",
     take_over_values: "Diese Werte ins Projekt übernehmen",
     still_running: "Ein Vorgang läuft noch",
     interrupts_operation: "Ein Gerät, das gerade programmiert wird, hat danach möglicherweise keine funktionierende Applikation. Vorgänge in der Warteschlange werden verworfen.",
@@ -699,8 +719,13 @@ pub const TEXTS: Texts = Texts {
     ],
 
     // With something in them
-    step_of: |step, all| format!("Schritt {step} von {all}"),
-    octets_of: |done, all| format!("{done} von {all} Oktetten"),
+    device_of: |number, count, device| format!("{number} von {count}: {device}"),
+    waits_for_button: |address| {
+        format!(
+            "Durch Drücken der Programmiertaste an diesem Gerät wird die Adresse {address} vergeben. Die \
+             Programmierung wird automatisch fortgesetzt, sobald das Gerät erkannt wurde."
+        )
+    },
     asks_access_key: |level| {
         format!(
             "Das Gerät akzeptiert den Zugriffsschlüssel des Projekts nicht und gewährt ohne ihn nur die Zugriffsstufe {level}."
@@ -730,11 +755,7 @@ pub const TEXTS: Texts = Texts {
     answers_elsewhere: |device, address, at| {
         format!("{device} antwortet nicht unter {address}. Seine Seriennummer wurde unter {at} gefunden.")
     },
-    does_not_answer: |device, address| {
-        format!(
-            "{device} antwortet nicht unter {address}. Möglicherweise wurde es auf Werkseinstellungen zurückgesetzt."
-        )
-    },
+    does_not_answer: |device, address| format!("{device} antwortet nicht unter der Adresse {address}."),
     took_over: |taken, unshown, unread| {
         format!("Übernommene Werte: {taken}. In der Konfiguration nicht sichtbar: {unshown}. Nicht lesbar: {unread}.")
     },

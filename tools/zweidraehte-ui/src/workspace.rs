@@ -1472,7 +1472,9 @@ impl Workspace {
         // A dialog has the keyboard to itself.
         if self.dialog.is_some() {
             self.show_dialog(ui);
-        } else if !interfaces.show_dialog(ui, &mut self.session) {
+        } else if !interfaces.show_dialog(ui, &mut self.session)
+            && !self.operations.show_question(ui, &mut self.session)
+        {
             self.handle_shortcuts(ui);
         }
         self.calculate_status(ui);

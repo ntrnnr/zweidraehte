@@ -6,10 +6,11 @@ use std::sync::mpsc::TryRecvError;
 use thiserror::Error;
 use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
 use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
+use zweidraehte_proto::address::IndividualAddress;
 
 use crate::worker::{
     Answer, ChosenInterface, DeviceTask, DirectAccess, InterfaceRequest, InterfaceUse, LoadQuestion, OperationRequest,
-    Worker, WorkerMessage, WorkerOutcome,
+    Phase, Worker, WorkerMessage, WorkerOutcome,
 };
 
 /// Names an operation of a session for as long as the session lives.
@@ -35,6 +36,9 @@ pub enum Prompt {
     /// The programming button has to be pressed on exactly one device.
     /// [`Operation::decline`] gives up waiting.
     Assignment {
+        device: ProjectDeviceId,
+        /// The address the device is to get.
+        address: IndividualAddress,
         /// The device can be found by this number instead, with
         /// [`Operation::use_serial_number`].
         serial_number: Option<[u8; 6]>,
@@ -52,7 +56,8 @@ pub enum Prompt {
     Certificate { device: ProjectDeviceId, serial: [u8; 6] },
     /// Answered with [`Operation::accept`], or declined. Where
     /// [`LoadQuestion::takes_serial_number`] says so,
-    /// [`Operation::use_serial_number`] is a third answer.
+    /// [`Operation::use_serial_number`] is another answer, and where
+    /// [`LoadQuestion::can_retry`] says so, [`Operation::retry`] is.
     Question { device: ProjectDeviceId, question: LoadQuestion },
     /// None of the interfaces that were found can be used without asking.
     /// Answered with
@@ -87,6 +92,11 @@ pub struct Operation {
     worker: Option<Worker>,
     past: Vec<String>,
     current: Option<String>,
+    devices: Vec<ProjectDeviceId>,
+    device: Option<ProjectDeviceId>,
+    /// Each phase the device was in, in the order they were first reached.
+    phases: Vec<Phase>,
+    phase: Phase,
     step: (usize, usize),
     data: Option<(u64, u64)>,
     prompt: Option<Prompt>,
@@ -114,6 +124,10 @@ impl Operation {
             worker: None,
             past: Vec::new(),
             current: None,
+            devices: Vec::new(),
+            device: None,
+            phases: vec![Phase::Preparing],
+            phase: Phase::Preparing,
             step: (0, 0),
             data: None,
             prompt: None,
@@ -153,6 +167,26 @@ impl Operation {
     /// What is being done.
     pub fn current(&self) -> Option<&str> {
         self.current.as_deref()
+    }
+
+    /// The device whose turn it is, with its number from 1 and how many there
+    /// are. `None` before the first one and for an operation on one device.
+    pub fn turn(&self) -> Option<(&ProjectDeviceId, usize, usize)> {
+        let device = self.device.as_ref()?;
+        let index = self.devices.iter().position(|other| other == device)?;
+
+        (self.devices.len() > 1).then_some((device, index + 1, self.devices.len()))
+    }
+
+    /// The phases the present device was in so far, the present one included.
+    /// A load that starts over comes to a phase again, so the present one is
+    /// not always the last.
+    pub fn phases(&self) -> &[Phase] {
+        &self.phases
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
     }
 
     /// The interfaces the operation chose. Empty before that, and where the
@@ -280,6 +314,18 @@ impl Operation {
         };
 
         self.answer(Answer::UseSerialNumber, Some(progress));
+
+        Ok(())
+    }
+
+    /// Try the device again that did not answer.
+    pub fn retry(&mut self) -> Result<(), PromptError> {
+        let progress = match &self.prompt {
+            Some(Prompt::Question { device, question }) if question.can_retry() => format!("{device}: trying again"),
+            _ => return Err(PromptError::NotAsked),
+        };
+
+        self.answer(Answer::Retry, Some(progress));
 
         Ok(())
     }
@@ -428,11 +474,25 @@ impl Operation {
                 self.data = None;
             }
             WorkerMessage::Data(done, total) => self.data = Some((done, total)),
-            WorkerMessage::AwaitingProgrammingMode { serial_number, interface } => {
+            WorkerMessage::Devices(devices) => self.devices = devices,
+            WorkerMessage::Started(device) => {
+                // The way to the next device of several is prepared already.
+                if self.device.replace(device).is_some() {
+                    self.phases = vec![Phase::Connecting];
+                    self.phase = Phase::Connecting;
+                }
+            }
+            WorkerMessage::Phase(phase) => {
+                if !self.phases.contains(&phase) {
+                    self.phases.push(phase);
+                }
+                self.phase = phase;
+            }
+            WorkerMessage::AwaitingProgrammingMode { device, address, serial_number, interface } => {
                 self.advance(Some("Waiting for one device in physical programming mode".into()));
                 self.step = (0, 0);
                 self.data = None;
-                self.prompt = Some(Prompt::Assignment { serial_number, interface });
+                self.prompt = Some(Prompt::Assignment { device, address, serial_number, interface });
             }
             WorkerMessage::AccessKeyRequest { device, level } => {
                 self.prompt = Some(Prompt::AccessKey { device, level });

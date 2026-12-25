@@ -10,8 +10,8 @@ use egui_kittest::kittest::Queryable;
 use tokio::sync::mpsc::{UnboundedReceiver, unbounded_channel};
 use zweidraehte_commissioning::{ProjectBatchReport, ProjectDeviceReport, ProjectTask, ReadParameter};
 use zweidraehte_editor::worker::{
-    Answer, DeviceTask, LoadQuestion, OperationRequest, ProgrammingOperation, ProgrammingScope, UnloadScope, Worker,
-    WorkerMessage, WorkerOutcome,
+    Answer, DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
+    Worker, WorkerMessage, WorkerOutcome,
 };
 
 use super::*;
@@ -105,11 +105,15 @@ fn a_device_is_programmed_and_the_list_says_how_far_it_is() {
     assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::All)]);
     harness.get_by_label("1.1.100 Actuator: Program address and application");
 
+    bus.say(WorkerMessage::Phase(Phase::Connecting));
+    bus.say(WorkerMessage::Phase(Phase::Executing));
     bus.say(WorkerMessage::Task("actuator: writing the parameters".into(), 3, 12));
     bus.say(WorkerMessage::Data(20, 80));
     harness.run_steps(20);
-    assert!(has_text(&harness, "Step 4 of 12: actuator: writing the parameters"));
-    assert!(has_text(&harness, "20 of 80 octets"));
+    harness.get_by_label("Connecting to the device");
+    harness.get_by_label("Transferring data");
+    assert!(has_text(&harness, "27 %"));
+    assert!(!has_text(&harness, "writing the parameters"), "only the details have that");
 
     bus.finish("Programmed actuator", report_of("actuator", ProjectTask::Update));
     harness.run_steps(20);
@@ -240,9 +244,15 @@ fn a_question_brings_the_list_back_and_is_answered_there() {
     );
 
     let serial_number = Some([0, 0xFA, 0, 0, 0, 1]);
-    bus.say(WorkerMessage::AwaitingProgrammingMode { serial_number, interface: false });
+    let address = IndividualAddress::new(1, 1, 100);
+    bus.say(WorkerMessage::AwaitingProgrammingMode {
+        device: id("actuator"),
+        address,
+        serial_number,
+        interface: false,
+    });
     harness.run_steps(20);
-    assert!(has_text(&harness, "Press the programming button on the device"));
+    assert!(has_text(&harness, "Press the programming button on this device to assign the address 1.1.100."));
     assert!(harness.query_by_label("Use the USB interface itself").is_none());
 
     harness.get_by_role_and_label(Role::Button, "Use the serial number").click();
@@ -251,10 +261,90 @@ fn a_question_brings_the_list_back_and_is_answered_there() {
 
     bus.say(WorkerMessage::Question { device: id("actuator"), question: LoadQuestion::FullDownload });
     harness.run_steps(20);
-    assert!(has_text(&harness, "Program the device completely?"));
-    harness.get_by_role_and_label(Role::Button, "No").click();
-    harness.run_steps(20);
+    assert!(has_text(&harness, "The device will be programmed completely"));
+    press(&mut harness, "Cancel");
     assert_eq!(bus.answer(), Some(Answer::Answer(false)));
+}
+
+/// A device that is merely off needs no new address, so that is not what is
+/// offered first.
+#[test]
+fn a_device_that_does_not_answer_can_be_tried_again() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Program application");
+
+    let absent = |answers_at| WorkerMessage::Question {
+        device: id("actuator"),
+        question: LoadQuestion::AbsentDevice { address: IndividualAddress::new(1, 1, 100), answers_at },
+    };
+    bus.say(absent(None));
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Device not reachable"));
+    assert!(has_text(&harness, "does not respond at the address 1.1.100."));
+    press(&mut harness, "Try again");
+    assert_eq!(bus.answer(), Some(Answer::Retry));
+
+    bus.say(absent(None));
+    harness.run_steps(20);
+    press(&mut harness, "Assign by programming button");
+    assert_eq!(bus.answer(), Some(Answer::Answer(true)));
+
+    bus.say(absent(Some(IndividualAddress::new(15, 15, 255))));
+    harness.run_steps(20);
+    press(&mut harness, "Assign by serial number");
+    assert_eq!(bus.answer(), Some(Answer::UseSerialNumber));
+}
+
+/// The pictures of the card and its questions, for a look at them.
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_operations_draw_in_both_themes() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+    let project = plain_house();
+
+    for (theme, language, name) in [(Theme::Light, Language::English, "light"), (Theme::Dark, Language::German, "dark")]
+    {
+        let bus = Bus::default();
+        let mut harness = window_after(theme, Some(&project), |app| {
+            open_dimmer(app);
+            bus.listen_to(app);
+        });
+        click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+        choose(&mut harness, "Program application");
+        set_language(language);
+
+        let save = |harness: &mut Harness<'_, App>, what: &str| {
+            harness.run_steps(20);
+            let picture = harness.render().expect("the adapter draws");
+            picture.save(directory.join(format!("{what}-{name}.png"))).expect("the directory can be written to");
+        };
+
+        for phase in [Phase::Connecting, Phase::Checking, Phase::Executing] {
+            bus.say(WorkerMessage::Phase(phase));
+        }
+        bus.say(WorkerMessage::Task("actuator: writing the parameters".into(), 7, 12));
+        save(&mut harness, "progress");
+
+        let address = IndividualAddress::new(1, 1, 100);
+        let question = LoadQuestion::AbsentDevice { address, answers_at: None };
+        bus.say(WorkerMessage::Question { device: id("actuator"), question });
+        save(&mut harness, "unreachable");
+
+        let serial_number = Some([0, 0xFA, 0, 0, 0, 1]);
+        bus.say(WorkerMessage::AwaitingProgrammingMode {
+            device: id("actuator"),
+            address,
+            serial_number,
+            interface: true,
+        });
+        save(&mut harness, "button");
+
+        bus.say(WorkerMessage::Done(Err("the connection was closed by the device".into())));
+        save(&mut harness, "failed");
+        set_language(Language::English);
+    }
 }
 
 #[test]

@@ -584,6 +584,7 @@ fn handle_key(app: &mut App, code: KeyCode, modifiers: KeyModifiers) {
             Some(Prompt::Question { .. }) => match code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => app.accept_question(),
                 KeyCode::Char('s') | KeyCode::Char('S') => app.use_serial_number(),
+                KeyCode::Char('r') | KeyCode::Char('R') => app.retry(),
                 KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => app.decline_prompt(),
                 _ => {}
             },
