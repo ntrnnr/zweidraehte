@@ -1213,24 +1213,27 @@ fn expert_dimmer<'a>(project: &Project, tab: &str) -> Harness<'a, App> {
     planned_dimmer(project, tab, dimmer_plan())
 }
 
+/// Have `plan` for the dimmer as if it was calculated.
+fn plan_dimmer(app: &mut App, plan: DownloadPlan) {
+    // The status after it fails, as with a key that is missing, which
+    // leaves the plans to be looked at.
+    let (worker, messages) = channel();
+    let plans = BTreeMap::from([(ProjectDeviceId::new("actuator").expect("literal is an identifier"), Arc::new(plan))]);
+    let planned = StatusMessage::Planned {
+        plans,
+        cache: ProjectStatusCache::default(),
+        loaded_at: BTreeMap::new(),
+        imported: BTreeSet::new(),
+    };
+    app.editor_mut().await_fixture_status(messages, 1);
+    worker.send(planned).expect("the editor listens");
+    worker.send(StatusMessage::Done(Err("a key is missing".into()))).expect("the editor listens");
+}
+
 fn planned_dimmer<'a>(project: &Project, tab: &str, plan: DownloadPlan) -> Harness<'a, App> {
     let mut harness = window_after(Theme::Light, Some(project), |app| {
         open_dimmer(app);
-
-        // The status after it fails, as with a key that is missing, which
-        // leaves the plans to be looked at.
-        let (worker, messages) = channel();
-        let plans =
-            BTreeMap::from([(ProjectDeviceId::new("actuator").expect("literal is an identifier"), Arc::new(plan))]);
-        let planned = StatusMessage::Planned {
-            plans,
-            cache: ProjectStatusCache::default(),
-            loaded_at: BTreeMap::new(),
-            imported: BTreeSet::new(),
-        };
-        app.editor_mut().await_fixture_status(messages, 1);
-        worker.send(planned).expect("the editor listens");
-        worker.send(StatusMessage::Done(Err("a key is missing".into()))).expect("the editor listens");
+        plan_dimmer(app, plan);
     });
 
     open_settings(&mut harness);
@@ -1285,7 +1288,7 @@ fn a_parameter_is_shown_with_its_octets() {
     assert!(shows_octets(&harness, "4000 02 11 64 08 01 00"));
     assert!(!shows_octets(&harness, "43F0"));
 
-    let row = "43F0h 1 octet Level 3Ch  60";
+    let row = "43F0h 1 octet Level 3Ch  60 00h  0";
     let start = harness.get_by_role_and_label(Role::Row, row).rect().left_center() + egui::vec2(100.0, 0.0);
     harness.drag_at(start);
     harness.drop_at(start);
@@ -1306,7 +1309,7 @@ fn a_row_of_a_table_and_a_step_lead_to_their_octets() {
 
     assert!(is_in_front(&harness, "Memory"));
     harness.get_by_label("08h  8  00001000b");
-    let row = harness.get_by_role_and_label(Role::Row, "4003h 2 octets Address table: 1/0/1 Kitchen light 08 01");
+    let row = harness.get_by_role_and_label(Role::Row, "4003h 2 octets Address table: 1/0/1 Kitchen light 08 01 00 00");
     assert_eq!(row.accesskit_node().toggled(), Some(Toggled::True));
 
     harness.get_by_role_and_label(Role::Tab, "Load procedure").click();

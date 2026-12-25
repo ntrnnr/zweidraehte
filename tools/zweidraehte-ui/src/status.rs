@@ -100,7 +100,12 @@ pub fn summary(session: &Session, device: &ProjectDevice) -> String {
 
 /// When the device was last loaded, by the clock of the user.
 pub fn last_download(session: &Session, id: &ProjectDeviceId) -> Option<String> {
-    let time = DateTime::from_timestamp(session.editor().loaded_at(id)?, 0)?;
+    shown_time(session.editor().loaded_at(id)?)
+}
+
+/// A time in seconds since the Unix epoch, by the clock of the user.
+pub fn shown_time(seconds: i64) -> Option<String> {
+    let time = DateTime::from_timestamp(seconds, 0)?;
 
     Some(time.with_timezone(&Local).format(texts().date_format).to_string())
 }

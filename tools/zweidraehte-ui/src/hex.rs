@@ -7,7 +7,7 @@ use eframe::egui::{
     Align2, Color32, CursorIcon, FontId, Rect, ScrollArea, Sense, StrokeKind, TextStyle, Ui, WidgetInfo, accesskit,
     pos2, vec2,
 };
-use zweidraehte_editor::product::{MemorySegment, Recorded};
+use zweidraehte_editor::product::MemorySegment;
 
 use crate::theme::{Palette, Tint};
 use crate::widgets::scroll_to_row;
@@ -47,7 +47,8 @@ pub struct Hex<'a> {
     pub hidden: &'a [Range<u32>],
     pub marked: Option<Range<usize>>,
     pub cursor: Option<usize>,
-    pub is_compared: bool,
+    /// Which octets are different on the other side, one entry for each.
+    pub differing: &'a [bool],
 }
 
 impl Hex<'_> {
@@ -156,9 +157,7 @@ impl Hex<'_> {
         };
         painter.text(area.center(), Align2::CENTER_CENTER, self.text(offset), font.clone(), colour);
 
-        // What a download changes, where it is known what the device has.
-        let differs = matches!(self.segment.compared(offset), Some(Recorded::Changed | Recorded::Missing));
-        if self.is_compared && differs {
+        if self.differing.get(offset) == Some(&true) {
             painter.hline(area.shrink2(vec2(3.0, 0.0)).x_range(), area.bottom() - 2.0, (2.0, palette.warning));
         }
 

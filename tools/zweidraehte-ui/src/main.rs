@@ -12,6 +12,7 @@ mod app;
 mod catalog;
 mod certificates;
 mod columns;
+mod comparison;
 mod connection;
 mod contents;
 mod data_types;

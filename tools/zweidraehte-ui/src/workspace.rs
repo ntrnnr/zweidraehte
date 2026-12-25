@@ -223,6 +223,18 @@ impl Pane {
         }
     }
 
+    /// Show the memory of the device next to what was read from it.
+    fn show_reading(&mut self, session: &Session) {
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            if let Content::Plan(plan) = &mut tab.content {
+                plan.compare_with_device(session);
+                if plan.is_of_memory() {
+                    self.active_tab = index;
+                }
+            }
+        }
+    }
+
     /// The way to the item from the top of the tree.
     fn path(&self) -> Vec<(Icon, String, Item)> {
         let nodes = path_to(&self.nodes, &self.place.item).unwrap_or_default();
@@ -597,6 +609,7 @@ impl Workspace {
 
         if is_translated {
             self.translate_products();
+            self.operations.translate();
         }
 
         let places: Vec<Item> = self.panes.values().map(|pane| pane.place.item.clone()).collect();
@@ -1789,6 +1802,13 @@ impl Workspace {
                 match self.operations.show(ui, &mut self.session) {
                     Some(ListAction::TakeOver(id)) => self.take_over(id),
                     Some(ListAction::Open(device)) => self.prepare(&Item::Device(device)),
+                    Some(ListAction::Show(device)) => self.open(self.focused, Item::Device(device)),
+                    Some(ListAction::ShowReading(device)) => {
+                        self.open(self.focused, Item::Device(device));
+                        if let Some(pane) = self.panes.get_mut(&self.focused) {
+                            pane.show_reading(&self.session);
+                        }
+                    }
                     None => {}
                 }
             }

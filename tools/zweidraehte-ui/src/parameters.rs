@@ -721,7 +721,7 @@ impl ParameterView {
             };
 
             let unit = control.suffix.map(|suffix| format!(" {}", clean(suffix).trim())).unwrap_or_default();
-            let label = (texts().reset_to)(&(shown_default(&default, control.widget) + &unit));
+            let label = (texts().reset_to)(&(value_text(&default, control.widget) + &unit));
             if reset_button(ui, label, control.is_changed) {
                 actions.push(self.reset(vec![control.id.to_owned()], control.name));
             }
@@ -911,9 +911,9 @@ fn find_in(
     Some(Node { count: (count > 0).then_some(count), children, ..node.clone() })
 }
 
-/// A default as the control of its parameter would show it.
-fn shown_default(default: &ParameterValue, widget: &WidgetType) -> String {
-    match (default, widget) {
+/// A value as the control of its parameter would show it.
+pub fn value_text(value: &ParameterValue, widget: &WidgetType) -> String {
+    match (value, widget) {
         (ParameterValue::Integer(value), WidgetType::Dropdown { options, .. }) => options
             .iter()
             .find(|(option, _)| option == value)

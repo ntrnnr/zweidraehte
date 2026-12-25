@@ -8,8 +8,8 @@
 use std::collections::BTreeSet;
 
 use eframe::egui::{
-    Align, Button, Color32, Frame, Label, Layout, RichText, ScrollArea, Sense, TextStyle, Ui, WidgetInfo, accesskit,
-    vec2,
+    Align, Button, Color32, Frame, Label, Layout, Rect, RichText, ScrollArea, Sense, TextStyle, Ui, Vec2, WidgetInfo,
+    accesskit, vec2,
 };
 use zweidraehte_editor::worker::{
     DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
@@ -18,11 +18,13 @@ use zweidraehte_editor::{Operation, OperationId, OperationState, Prompt, PromptE
 use zweidraehte_project::{AuthoredProject, ProjectDeviceId, format_serial};
 use zweidraehte_proto::address::IndividualAddress;
 
+use crate::comparison::{Comparisons, show_overview};
 use crate::connection::{describe_not_direct, usable_label};
 use crate::contents::{device_label, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
 use crate::icons;
 use crate::language::texts;
+use crate::settings::expert_mode;
 use crate::theme::{Palette, Tint, strong};
 use crate::widgets::small_button;
 
@@ -320,6 +322,7 @@ pub struct OperationsView {
     /// What is being typed for it, and what is wrong with that.
     typed: String,
     problem: Option<String>,
+    comparisons: Comparisons,
     /// The last finished operation that was in sight.
     seen: Option<OperationId>,
 }
@@ -330,6 +333,9 @@ pub enum ListAction {
     TakeOver(OperationId),
     /// The product of this device is needed for that.
     Open(ProjectDeviceId),
+    Show(ProjectDeviceId),
+    /// Show what was read from the device next to the plan of a download.
+    ShowReading(ProjectDeviceId),
 }
 
 /// What there is to say of the operations while the list is hidden.
@@ -377,6 +383,11 @@ impl OperationsView {
         self.asked.is_some()
     }
 
+    /// Have the names of things made anew, in another language.
+    pub fn translate(&mut self) {
+        self.comparisons.clear();
+    }
+
     pub fn overview(&self, session: &Session) -> Overview {
         let is_unseen = |operation: &Operation| Some(operation.id()) > self.seen;
         let has_failed =
@@ -397,6 +408,7 @@ impl OperationsView {
 
         let (finished, open): (Vec<_>, Vec<_>) =
             session.operations().iter().partition(|operation| operation.state() == OperationState::Finished);
+        self.comparisons.retain(session);
         self.seen = finished.last().map(|operation| operation.id()).or(self.seen);
 
         ScrollArea::vertical().id_salt("operations").auto_shrink(false).show(ui, |ui| {
@@ -425,6 +437,9 @@ impl OperationsView {
                 }
                 if group_heading(ui, texts().finished, texts().clear_finished) {
                     deed = Some(Deed::Clear);
+                }
+                if let Some(device) = show_overview(ui, session, &finished) {
+                    deed = Some(Deed::Window(ListAction::Show(device)));
                 }
                 // The last one is what the user is waiting to see.
                 for operation in finished.into_iter().rev() {
@@ -552,6 +567,9 @@ impl OperationsView {
                 show_phases(ui, operation);
                 ui.add(Label::new(RichText::new(reason).color(palette.error)).wrap());
             }
+            Some(Ok(_)) if let Some(comparison) = operation.comparison() => {
+                self.comparisons.show(ui, session, operation, comparison);
+            }
             Some(Ok(summary)) => {
                 let summary = match operation.request() {
                     OperationRequest::Task { task: DeviceTask::Restart, .. } => texts().done,
@@ -572,13 +590,27 @@ impl OperationsView {
         if operation.read_differs()
             && let Some(device) = operation.request().device()
         {
-            // The values go to the parameters that the product shows.
+            // The values go to the parameters that the product shows. Of many
+            // devices that were compared only those in sight are opened.
             let is_open = session.editor().device(device).is_some();
-            if ui.add_enabled(is_open, Button::new(texts().take_over_values)).clicked() {
+            let is_in_sight = ui.is_rect_visible(Rect::from_min_size(ui.cursor().min, Vec2::splat(1.0)));
+            // A parameter that is not shown cannot take a value.
+            let has_values =
+                !is_open || operation.comparison().is_none() || self.comparisons.has_parameters(operation.id());
+            if has_values && ui.add_enabled(is_open, Button::new(texts().take_over_values)).clicked() {
                 *deed = Some(Deed::Window(ListAction::TakeOver(operation.id())));
-            } else if !is_open && session.editor().project().devices.contains_key(device) {
+            } else if !is_open && is_in_sight && session.editor().project().devices.contains_key(device) {
                 deed.get_or_insert(Deed::Window(ListAction::Open(device.clone())));
             }
+        }
+
+        if expert_mode()
+            && operation.comparison().is_some()
+            && let Some(device) = operation.request().device()
+            && session.reading(device).is_some()
+            && ui.button(texts().show_in_memory).clicked()
+        {
+            *deed = Some(Deed::Window(ListAction::ShowReading(device.clone())));
         }
 
         show_interface(ui, session, operation);

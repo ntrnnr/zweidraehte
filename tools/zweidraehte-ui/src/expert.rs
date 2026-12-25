@@ -5,16 +5,18 @@
 //! plan is made on another thread from the project as it is edited, so a
 //! view may show the one before for a moment.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::iter::once;
 use std::ops::Range;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use eframe::egui::{Align, Button, CentralPanel, Frame, Grid, Label, Layout, Panel, RichText, ScrollArea, Ui};
 use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent, TableKind, key_octets};
 use zweidraehte_download::interp::{Rehearsal, Service};
-use zweidraehte_download::{AddressSpace, ImageRange, ResourceLocation};
-use zweidraehte_editor::Session;
+use zweidraehte_download::{AddressSpace, DeviceContents, Image, ImageRange, ResourceLocation};
 use zweidraehte_editor::product::{ComObjectRow, DownloadPlan, MemoryAnnotation, MemorySegment, PlannedPart, Recorded};
+use zweidraehte_editor::{DeviceReading, Session};
 use zweidraehte_project::{LoadedPart, ProjectDeviceId};
 use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_proto::com_object::ComObjectFlags;
@@ -24,6 +26,7 @@ use crate::contents::{name_or, priority_label};
 use crate::hex::{Hex, Owner};
 use crate::icons;
 use crate::language::texts;
+use crate::status::shown_time;
 use crate::table::{Cell, Row, RowAction, Table};
 use crate::theme::{Palette, strong};
 use crate::tree::{Node, TreeState};
@@ -53,9 +56,27 @@ enum Place {
     Program(usize),
 }
 
+/// What the plan is compared with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reference {
+    /// What the project has on record of the last download.
+    LastDownload,
+    /// What the device was found to hold.
+    Device,
+}
+
+/// The octets of the plan next to those of the other side.
+struct Compared {
+    /// Has the other side in its record.
+    segment: MemorySegment,
+    differing: Vec<bool>,
+}
+
 /// Some bits of a segment that belong to one thing.
 struct Region {
     octets: Range<usize>,
+    /// Whether the other side has something else there.
+    differs: bool,
 }
 
 pub struct PlanView {
@@ -64,8 +85,14 @@ pub struct PlanView {
     plan: Option<Arc<DownloadPlan>>,
     part: LoadedPart,
     shows_keys: bool,
+    reading: Option<Arc<DeviceReading>>,
+    /// The choice of the user. [`Self::reference`] is what there is.
+    wanted: Reference,
+    has_only_differences: bool,
 
     // Memory
+    /// One for each segment of the part.
+    compared: Rc<[Compared]>,
     segment: usize,
     places: Vec<Node<Place>>,
     place: Place,
@@ -95,6 +122,10 @@ impl PlanView {
             plan: None,
             part: LoadedPart::Application,
             shows_keys: false,
+            reading: None,
+            wanted: Reference::LastDownload,
+            has_only_differences: false,
+            compared: Rc::new([]),
             segment: 0,
             places: Vec::new(),
             place: Place::Segment(0),
@@ -138,13 +169,40 @@ impl PlanView {
 
     /// Take the plan of the project as it is now, once there is one.
     fn follow(&mut self, session: &Session) {
-        let Some(plan) = session.editor().download_plan(&self.device) else { return };
-        if self.plan.as_ref().is_some_and(|shown| Arc::ptr_eq(shown, plan)) {
+        let is_same = |old: &Option<Arc<DownloadPlan>>, new| old.as_ref().is_some_and(|old| Arc::ptr_eq(old, new));
+        let plan = session.editor().download_plan(&self.device).filter(|plan| !is_same(&self.plan, plan));
+
+        let reading = session.reading(&self.device);
+        let has_other_reading = match (&self.reading, reading) {
+            (Some(old), Some(new)) => !Arc::ptr_eq(old, new),
+            (old, new) => old.is_some() != new.is_some(),
+        };
+        if plan.is_none() && !has_other_reading {
             return;
         }
 
-        self.plan = Some(plan.clone());
+        self.reading = reading.cloned();
+        if let Some(plan) = plan {
+            self.plan = Some(plan.clone());
+        }
         self.arrange(session);
+    }
+
+    /// Compare with what was read from the device.
+    pub fn compare_with_device(&mut self, session: &Session) {
+        self.wanted = Reference::Device;
+        self.follow(session);
+        self.arrange(session);
+    }
+
+    /// What `part` is compared with, if there is anything.
+    fn reference(&self, part: &PlannedPart) -> Option<Reference> {
+        match (self.reading.is_some(), part.is_recorded) {
+            (true, false) => Some(Reference::Device),
+            (false, true) => Some(Reference::LastDownload),
+            (true, true) => Some(self.wanted),
+            (false, false) => None,
+        }
     }
 
     fn planned(&self) -> Option<&PlannedPart> {
@@ -164,7 +222,10 @@ impl PlanView {
         let rows = match self.aspect {
             Aspect::Memory => {
                 self.segment = self.segment.min(part.segments.len().saturating_sub(1));
-                self.places = places(part);
+                let reference = self.reference(part);
+                let reading = self.reading.as_deref().filter(|_| reference == Some(Reference::Device));
+                self.compared = part.segments.iter().map(|segment| compare(segment, reference, reading)).collect();
+                self.places = places(part, &self.compared);
                 self.arrange_segment(part, &names)
             }
             Aspect::Tables => {
@@ -173,9 +234,10 @@ impl PlanView {
                 }
 
                 let table = part.tables.iter().find(|table| table.kind == self.table);
+                let contents = self.reading.as_ref().map(|reading| &reading.contents);
                 table.map_or_else(
                     || Table::new("plan_no_table", Vec::new(), Vec::new()),
-                    |table| table_rows(part, table, &names, self.shows_keys),
+                    |table| table_rows(part, table, &names, self.shows_keys, contents, self.has_only_differences),
                 )
             }
             Aspect::Procedure => step_rows(part),
@@ -192,28 +254,33 @@ impl PlanView {
         self.hidden = Vec::new();
         self.regions = Vec::new();
 
-        let Some(segment) = part.segments.get(self.segment) else {
-            return Table::new("plan_memory", region_columns(), Vec::new());
+        let columns = region_columns(self.reference(part));
+        let compared = Rc::clone(&self.compared);
+        let Some(Compared { segment, differing }) = compared.get(self.segment) else {
+            return Table::new("plan_memory", columns, Vec::new());
         };
         self.owners = vec![Owner::Unknown; segment.data.len()];
         if !self.shows_keys {
             self.hidden = key_octets(&segment.placement, segment.size);
         }
 
-        let (regions, rows) = regions(part, segment, names, &self.hidden);
+        let (regions, mut rows) = regions(part, segment, differing, names, &self.hidden);
         for (owner, region) in &regions {
             for octet in &mut self.owners[region.octets.clone()] {
                 *octet = (*octet).max(*owner);
             }
         }
         self.regions = regions.into_iter().map(|(_, region)| region).collect();
+        if self.has_only_differences {
+            rows.retain(|row| self.regions[row.key].differs);
+        }
 
         // Octets marked in a segment that got shorter are gone.
         let length = segment.data.len();
         self.marked = self.marked.take().filter(|marked| marked.end <= length);
         self.cursor = self.cursor.filter(|cursor| *cursor < length);
 
-        Table::new("plan_memory", region_columns(), rows).sorted_by(1)
+        Table::new("plan_memory", columns, rows).sorted_by(1)
     }
 
     /// Mark `range` in the memory of `part`.
@@ -277,6 +344,8 @@ impl PlanView {
             return None;
         }
 
+        self.show_comparison_bar(ui, session, part);
+
         match self.aspect {
             Aspect::Memory => {
                 self.show_memory(ui, session, part);
@@ -323,6 +392,47 @@ impl PlanView {
         }
     }
 
+    /// What the plan is compared with, where there is anything.
+    fn show_comparison_bar(&mut self, ui: &mut Ui, session: &Session, part: &PlannedPart) {
+        // The record of the last download has no tables.
+        let reference = match self.aspect {
+            Aspect::Memory => self.reference(part),
+            Aspect::Tables => self.reading.is_some().then_some(Reference::Device),
+            Aspect::Procedure => None,
+        };
+        let Some(mut chosen) = reference else { return };
+
+        let palette = Palette::from_ui(ui);
+        let mut only_differences = self.has_only_differences;
+        let read_at = self.reading.as_ref().and_then(|reading| shown_time(reading.read_at)).unwrap_or_default();
+        let label = |reference| match reference {
+            Reference::LastDownload => texts().with_last_download.to_owned(),
+            Reference::Device => (texts().with_device)(&read_at),
+        };
+
+        bar(ui, palette.stripe, |ui| {
+            ui.label(texts().compared_with);
+
+            if self.aspect == Aspect::Memory && self.reading.is_some() && part.is_recorded {
+                for reference in [Reference::LastDownload, Reference::Device] {
+                    ui.selectable_value(&mut chosen, reference, label(reference));
+                }
+            } else {
+                ui.label(label(chosen));
+            }
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                ui.checkbox(&mut only_differences, texts().only_differences);
+            });
+        });
+
+        if Some(chosen) != reference || only_differences != self.has_only_differences {
+            self.wanted = chosen;
+            self.has_only_differences = only_differences;
+            self.arrange(session);
+        }
+    }
+
     fn show_memory(&mut self, ui: &mut Ui, session: &Session, part: &PlannedPart) {
         let palette = Palette::from_ui(ui);
         let widest = ui.available_width() / 2.0;
@@ -352,7 +462,8 @@ impl PlanView {
             None => {}
         }
 
-        let Some(segment) = part.segments.get(self.segment) else {
+        let compared = Rc::clone(&self.compared);
+        let Some(Compared { segment, differing }) = compared.get(self.segment) else {
             ui.centered_and_justified(|ui| ui.weak(texts().nothing_here));
             return;
         };
@@ -373,7 +484,7 @@ impl PlanView {
             });
 
         CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| {
-            bar(ui, palette.stripe, |ui| self.show_octet(ui, part, segment));
+            bar(ui, palette.stripe, |ui| self.show_octet(ui, self.reference(part), segment, differing));
 
             let hex = Hex {
                 segment,
@@ -381,7 +492,7 @@ impl PlanView {
                 hidden: &self.hidden,
                 marked: self.marked.clone(),
                 cursor: self.cursor,
-                is_compared: part.is_recorded,
+                differing,
             };
             let clicked = ui.push_id(self.segment, |ui| hex.show(ui, self.reveal.take())).inner;
 
@@ -400,11 +511,11 @@ impl PlanView {
     }
 
     /// The octet under the cursor in every notation.
-    fn show_octet(&self, ui: &mut Ui, part: &PlannedPart, segment: &MemorySegment) {
+    fn show_octet(&self, ui: &mut Ui, reference: Option<Reference>, segment: &MemorySegment, differing: &[bool]) {
         let palette = Palette::from_ui(ui);
 
         let Some(offset) = self.cursor else {
-            ui.weak(if part.is_recorded { texts().differences_are_underlined } else { texts().choose_octet });
+            ui.weak(if reference.is_some() { texts().differences_are_underlined } else { texts().choose_octet });
             return;
         };
 
@@ -427,15 +538,18 @@ impl PlanView {
             ui.weak(mono(format!("{} {mask:08b}b", texts().written_bits)));
         }
 
-        if part.is_recorded {
-            let recorded = if segment.recorded_mask[offset] == 0 {
+        if let Some(reference) = reference {
+            let other = if segment.recorded_mask[offset] == 0 {
                 texts().not_known.to_owned()
             } else {
                 format!("{:02X}h", segment.recorded[offset])
             };
-            let differs = segment.compared(offset) != Some(Recorded::Same);
-            let colour = if differs { palette.warning } else { palette.text_weak };
-            ui.colored_label(colour, format!("{} {recorded}", texts().last_download));
+            let name = match reference {
+                Reference::LastDownload => texts().last_download,
+                Reference::Device => texts().on_device,
+            };
+            let colour = if differing[offset] { palette.warning } else { palette.text_weak };
+            ui.colored_label(colour, format!("{name} {other}"));
         }
     }
 
@@ -483,8 +597,10 @@ impl PlanView {
             // A double click goes to where the row is.
             ui.push_id(self.rows.id(), |ui| {
                 if let Some(RowAction::Open(&index)) = self.rows.show(ui) {
-                    let row = &table.rows[index];
-                    target = Some(ImageRange::new(table.range.location.offset(i64::from(row.offset)), row.length));
+                    // The project has no octets for a row of the device.
+                    let row = table.rows.get(index);
+                    target =
+                        row.map(|row| ImageRange::new(table.range.location.offset(i64::from(row.offset)), row.length));
                 }
             });
         });
@@ -766,9 +882,9 @@ impl<'a> Names<'a> {
     }
 }
 
-/// The address a connection number of `part` stands for.
-fn connected(part: &PlannedPart, connection: u16) -> Option<GroupAddress> {
-    let table = part.tables.iter().find(|table| table.kind == TableKind::GroupAddresses)?;
+/// The address a connection number stands for in `tables`.
+fn connected(tables: &[PlacedTable], connection: u16) -> Option<GroupAddress> {
+    let table = tables.iter().find(|table| table.kind == TableKind::GroupAddresses)?;
     let mut addresses = table.rows.iter().filter_map(|row| match row.content {
         RowContent::GroupAddress(address) => Some(address),
         _ => None,
@@ -800,8 +916,32 @@ fn within(segment: &MemorySegment, range: &ImageRange) -> Option<Range<usize>> {
     (u64::from(start) < end).then_some(start as usize..end as usize)
 }
 
+/// Put `segment` next to what `reference` has in its place. Without one, nothing
+/// differs.
+///
+/// The device was asked for less than a full download writes, so an octet that
+/// was not read is no difference. An octet that is not on record is one, because
+/// a download writes it.
+fn compare(segment: &MemorySegment, reference: Option<Reference>, reading: Option<&DeviceReading>) -> Compared {
+    let segment = reading.map_or_else(|| segment.clone(), |reading| segment.compared_with(&reading.contents.image));
+
+    let changes_itself = |offset: usize| {
+        let octet = ImageRange::new(segment.placement.with_start(segment.address + offset as u32), 1);
+
+        reading.is_some_and(|reading| reading.contents.own_ranges.iter().any(|range| range.overlaps(&octet)))
+    };
+    let differs = |offset| match segment.compared(offset) {
+        Some(Recorded::Changed) => !changes_itself(offset),
+        Some(Recorded::Missing) => reference == Some(Reference::LastDownload),
+        Some(Recorded::Same) | None => false,
+    };
+    let differing = (0..segment.data.len()).map(|offset| reference.is_some() && differs(offset)).collect();
+
+    Compared { segment, differing }
+}
+
 /// The segments, and in each the parts of the program and the tables.
-fn places(part: &PlannedPart) -> Vec<Node<Place>> {
+fn places(part: &PlannedPart, compared: &[Compared]) -> Vec<Node<Place>> {
     let segments = part.segments.iter().enumerate();
 
     segments
@@ -824,21 +964,34 @@ fn places(part: &PlannedPart) -> Vec<Node<Place>> {
             let mut inside: Vec<_> = programs.chain(tables).collect();
             inside.sort_by_key(|(location, _)| *location);
 
-            Node::new(Place::Segment(index), icons::MEMORY, place_label(&segment.placement))
+            let differing = compared[index].differing.iter().filter(|differs| **differs).count();
+            let label = match differing {
+                0 => place_label(&segment.placement),
+                count => format!("{} · {}", place_label(&segment.placement), (texts().differing_octets)(count)),
+            };
+
+            Node::new(Place::Segment(index), icons::MEMORY, label)
                 .with_count(segment.size as usize)
                 .with_children(inside.into_iter().map(|(_, node)| node).collect())
         })
         .collect()
 }
 
-fn region_columns() -> Vec<Column> {
+fn region_columns(reference: Option<Reference>) -> Vec<Column> {
+    let other = reference.map(|reference| match reference {
+        Reference::LastDownload => texts().with_last_download,
+        Reference::Device => texts().device,
+    });
+
     vec![
         Column::of_icons(),
         Column::new("place", texts().place, 110.0),
         Column::new("bits", texts().bits, 60.0),
         Column::new("length", texts().length, 80.0),
-        Column::new("name", texts().name, 320.0),
+        Column::new("name", texts().name, 240.0),
         Column::new("octets", texts().octets, 160.0),
+        // Only has something in it where it is different.
+        Column::new("other", other.unwrap_or(texts().with_last_download), 160.0),
         Column::new("id", texts().identifier, 220.0).on_demand(),
     ]
 }
@@ -847,6 +1000,7 @@ fn region_columns() -> Vec<Column> {
 fn regions(
     part: &PlannedPart,
     segment: &MemorySegment,
+    differing: &[bool],
     names: &Names<'_>,
     hidden: &[Range<u32>],
 ) -> (Vec<(Owner, Region)>, Vec<Row<usize>>) {
@@ -857,8 +1011,14 @@ fn regions(
         length: String,
         name: String,
         value: String,
+        /// The value of the other side, where that is different.
+        other: Option<String>,
         id: String,
     }
+
+    // The other side as a segment of its own, to be shown the same way.
+    let other =
+        MemorySegment { data: segment.recorded.clone(), mask: segment.recorded_mask.clone(), ..segment.clone() };
 
     let whole = |owner, octets: Range<usize>, name: String, id: String| Found {
         owner,
@@ -866,6 +1026,7 @@ fn regions(
         length: octet_count(octets.len() as u32),
         name,
         value: octet_text(segment, octets.clone(), hidden, 16),
+        other: differing[octets.clone()].contains(&true).then(|| octet_text(&other, octets.clone(), hidden, 16)),
         id,
         octets,
     };
@@ -893,7 +1054,7 @@ fn regions(
         for row in &table.rows {
             let range = ImageRange::new(table.range.location.offset(i64::from(row.offset)), row.length);
             if let Some(octets) = within(segment, &range) {
-                let name = format!("{label}: {}", row_text(part, row, names));
+                let name = format!("{label}: {}", row_text(&part.tables, row, names));
                 found.push(whole(Owner::Table, octets, name, String::new()));
             }
         }
@@ -914,6 +1075,10 @@ fn regions(
             },
             name: names.parameter(&parameter.param_id),
             value: parameter_value(segment, parameter),
+            other: parameter_differs(segment, parameter, differing).then(|| {
+                let is_known = other.mask[start..end].iter().all(|mask| *mask != 0);
+                if is_known { parameter_value(&other, parameter) } else { texts().not_known.to_owned() }
+            }),
             id: parameter.param_id.clone(),
         });
     }
@@ -939,13 +1104,20 @@ fn regions(
                 Cell::numbered(found.octets.len() as u64, &found.length),
                 Cell::text(&found.name),
                 Cell::text(&found.value),
+                Cell::text(found.other.as_deref().unwrap_or_default()),
                 Cell::text(&found.id),
             ],
         }
     });
     let rows = rows.collect();
 
-    (found.into_iter().map(|found| (found.owner, Region { octets: found.octets })).collect(), rows)
+    let regions = found.into_iter().map(|found| {
+        let differs = found.other.is_some();
+
+        (found.owner, Region { octets: found.octets, differs })
+    });
+
+    (regions.collect(), rows)
 }
 
 /// Which bits of its first octet a parameter has, with bit 7 as the highest.
@@ -963,6 +1135,22 @@ fn bits_label(parameter: &MemoryAnnotation) -> String {
         // It goes on in the octets after.
         None => format!("{high}…"),
     }
+}
+
+/// Whether one of the bits of `parameter` is different on the other side. Other
+/// parameters may share its octets.
+fn parameter_differs(segment: &MemorySegment, parameter: &MemoryAnnotation, differing: &[bool]) -> bool {
+    let first = parameter.offset as usize * 8 + usize::from(parameter.bit_offset);
+
+    (first..first + usize::from(parameter.size_bits)).any(|bit| {
+        let (offset, bit) = (bit / 8, 0x80 >> (bit % 8));
+        if differing.get(offset) != Some(&true) {
+            return false;
+        }
+
+        let is_known = segment.recorded_mask[offset] & bit != 0;
+        !is_known || (segment.data[offset] ^ segment.recorded[offset]) & bit != 0
+    })
 }
 
 /// The bits of a parameter as a number, or its octets where it is longer
@@ -1010,8 +1198,8 @@ fn octet_text(segment: &MemorySegment, octets: Range<usize>, hidden: &[Range<u32
 // ================================================================================
 
 /// One row in a line of text.
-fn row_text(part: &PlannedPart, row: &PlacedRow, names: &Names<'_>) -> String {
-    let address = |connection| connected(part, connection).map(|address| address.to_string()).unwrap_or_default();
+fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names<'_>) -> String {
+    let address = |connection| connected(tables, connection).map(|address| address.to_string()).unwrap_or_default();
 
     match row.content {
         RowContent::OwnAddress(_) => texts().own_address.to_owned(),
@@ -1031,7 +1219,163 @@ fn row_text(part: &PlannedPart, row: &PlacedRow, names: &Names<'_>) -> String {
     .to_owned()
 }
 
-fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_keys: bool) -> Table<usize> {
+/// What a row is about, whichever place it has in its table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Subject {
+    Own,
+    Address([u8; 2]),
+    Link { address: Option<[u8; 2]>, object: u16 },
+    Object(u16),
+}
+
+impl Subject {
+    /// `None` for a row that says nothing about the device, or is not compared.
+    fn of(row: &PlacedRow, tables: &[PlacedTable]) -> Option<Self> {
+        Some(match row.content {
+            RowContent::OwnAddress(_) => Self::Own,
+            RowContent::GroupAddress(address) => Self::Address(address.0),
+            RowContent::Association { connection, object, unused: false, .. } => {
+                Self::Link { address: connected(tables, connection).map(|address| address.0), object }
+            }
+            RowContent::Object { number, .. } => Self::Object(number),
+            _ => return None,
+        })
+    }
+}
+
+/// A table of the project next to the same one of the device.
+struct TwoTables<'a> {
+    project: &'a [PlacedTable],
+    device: &'a [PlacedTable],
+    rows: BTreeMap<Subject, &'a PlacedRow>,
+}
+
+impl<'a> TwoTables<'a> {
+    /// `None` where the device was not asked for the table of this `kind`.
+    fn new(kind: TableKind, project: &'a [PlacedTable], device: &'a [PlacedTable]) -> Option<Self> {
+        let table = device.iter().find(|table| table.kind == kind)?;
+        let rows = table.rows.iter().filter_map(|row| Some((Subject::of(row, device)?, row))).collect();
+
+        Some(Self { project, device, rows })
+    }
+
+    /// What the device has instead of `row`. `None` where that is the same.
+    ///
+    /// This agrees with what a comparison reports: it leaves out priorities, and
+    /// objects that do not communicate.
+    fn difference(&self, row: &PlacedRow) -> Option<String> {
+        let subject = Subject::of(row, self.project)?;
+        let Some(other) = self.rows.get(&subject) else {
+            // A device may have fewer objects than the program declares.
+            return (!matches!(subject, Subject::Object(_))).then(|| texts().not_on_device.to_owned());
+        };
+
+        match (row.content, other.content) {
+            (RowContent::OwnAddress(ours), RowContent::OwnAddress(theirs)) => {
+                (ours != theirs).then(|| theirs.to_string())
+            }
+            (RowContent::Association { sending: ours, .. }, RowContent::Association { sending: theirs, .. }) => {
+                (ours != theirs).then(|| role_label(false, theirs).to_owned())
+            }
+            (
+                RowContent::Object { number, flags: ours, size: our_size },
+                RowContent::Object { flags: theirs, size: their_size, .. },
+            ) => {
+                const COMMUNICATION: u8 = 0x04;
+                const PRIORITY: u8 = 0x03;
+
+                if (ours | theirs) & COMMUNICATION == 0 {
+                    return None;
+                }
+
+                let differing = (ours ^ theirs) & !PRIORITY;
+                // Without a link it does not matter whether the object may
+                // communicate.
+                let has_other_flags = match differing {
+                    COMMUNICATION => is_linked(self.project, number) || is_linked(self.device, number),
+                    differing => differing != 0,
+                };
+                let other_size = their_size.filter(|size| our_size.is_some_and(|ours| ours != *size));
+
+                let flags = has_other_flags.then(|| flag_text(theirs));
+                let size = other_size.map(|size| (texts().data_length)(usize::from(size)));
+                let parts: Vec<_> = flags.into_iter().chain(size).collect();
+
+                (!parts.is_empty()).then(|| parts.join(", "))
+            }
+            _ => None,
+        }
+    }
+
+    /// The rows only the device has.
+    fn more(&self, table: &PlacedTable) -> Vec<&'a PlacedRow> {
+        let known: BTreeSet<_> = table.rows.iter().filter_map(|row| Subject::of(row, self.project)).collect();
+
+        self.rows.iter().filter(|(subject, _)| !known.contains(subject)).map(|(_, row)| *row).collect()
+    }
+}
+
+fn is_linked(tables: &[PlacedTable], number: u16) -> bool {
+    tables
+        .iter()
+        .flat_map(|table| &table.rows)
+        .any(|row| matches!(row.content, RowContent::Association { object, unused: false, .. } if object == number))
+}
+
+fn role_label(is_unused: bool, is_sending: bool) -> &'static str {
+    match (is_unused, is_sending) {
+        (true, _) => texts().unused,
+        (_, true) => texts().sending,
+        _ => texts().listening,
+    }
+}
+
+/// The letters of the flags that are set, in the order of the columns.
+fn flag_text(flags: u8) -> String {
+    let flags = ComObjectFlags::from_byte(flags);
+    let set = [
+        flags.communication_enable(),
+        flags.read_enable(),
+        flags.write_enable(),
+        flags.transmission_enable(),
+        flags.update_enable(),
+        flags.read_on_init(),
+    ];
+
+    set.iter().zip(texts().flag_letters).map(|(is_set, letter)| if *is_set { letter } else { "-" }).collect()
+}
+
+/// The octets that `image` has of `range`.
+fn image_text(image: &Image, range: &ImageRange) -> String {
+    let octets = image.covering(range.location, range.size).map(|segment| {
+        let start = (range.location.start() - segment.location().start()) as usize;
+
+        segment.data()[start..start + range.size as usize]
+            .iter()
+            .map(|octet| format!("{octet:02X}"))
+            .collect::<Vec<_>>()
+    });
+
+    octets.unwrap_or_default().join(" ")
+}
+
+/// The rows of `table`. With the `contents` of the device there is a column for
+/// what is different there, and the rows that only the device has follow. Their
+/// keys go on after those of the project.
+fn table_rows(
+    part: &PlannedPart,
+    table: &PlacedTable,
+    names: &Names<'_>,
+    shows_keys: bool,
+    contents: Option<&DeviceContents>,
+    has_only_differences: bool,
+) -> Table<usize> {
+    let two = contents.and_then(|contents| TwoTables::new(table.kind, &part.tables, &contents.tables));
+    let more = two.as_ref().map(|two| two.more(table)).unwrap_or_default();
+    let device_start = contents
+        .and_then(|contents| contents.tables.iter().find(|held| held.kind == table.kind))
+        .map(|held| held.range.location);
+
     let segment = locate(part, &table.range).map(|(index, _)| &part.segments[index]);
     let hidden =
         segment.filter(|_| !shows_keys).map(|segment| key_octets(&segment.placement, segment.size)).unwrap_or_default();
@@ -1074,19 +1418,26 @@ fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_
     };
 
     let mut connections = 0u16;
+    let is_of_project = |index| index < table.rows.len();
     let rows = table
         .rows
         .iter()
+        .chain(more)
         .enumerate()
         .map(|(index, row)| {
-            let location = table.range.location.offset(i64::from(row.offset));
-            let raw = segment
-                .and_then(|segment| {
-                    let octets = within(segment, &ImageRange::new(location, row.length))?;
-
-                    Some(octet_text(segment, octets, &hidden, 24))
-                })
-                .unwrap_or_default();
+            let start = device_start.filter(|_| !is_of_project(index)).unwrap_or(table.range.location);
+            let location = start.offset(i64::from(row.offset));
+            let range = ImageRange::new(location, row.length);
+            let raw = if is_of_project(index) {
+                let octets = segment.and_then(|segment| Some((segment, within(segment, &range)?)));
+                octets.map(|(segment, octets)| octet_text(segment, octets, &hidden, 24)).unwrap_or_default()
+            } else {
+                contents.map(|contents| image_text(&contents.image, &range)).unwrap_or_default()
+            };
+            let tables = match contents.filter(|_| !is_of_project(index)) {
+                Some(contents) => &contents.tables,
+                None => &part.tables,
+            };
             let mut cells = vec![Cell::numbered(location.start(), place_label(&location)), Cell::text(raw)];
 
             let group = |address: Option<GroupAddress>| match address {
@@ -1105,19 +1456,16 @@ fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_
                 RowContent::GroupAddress(address) => {
                     connections += 1;
                     if table.kind == TableKind::GroupAddresses {
-                        cells.push(count(connections));
+                        // The number on the device would be taken for one here.
+                        cells.push(if is_of_project(index) { count(connections) } else { Cell::text("") });
                     }
                     cells.extend(group(Some(address)));
                 }
                 RowContent::Association { connection, object, sending, unused } => {
                     cells.push(count(connection));
-                    cells.extend(group(connected(part, connection)));
+                    cells.extend(group(connected(tables, connection)));
                     cells.extend([count(object), Cell::text(names.object(object))]);
-                    cells.push(Cell::text(match (unused, sending) {
-                        (true, _) => texts().unused,
-                        (_, true) => texts().sending,
-                        _ => texts().listening,
-                    }));
+                    cells.push(Cell::text(role_label(unused, sending)));
                 }
                 RowContent::Object { number, flags, size } => {
                     let flags = ComObjectFlags::from_byte(flags);
@@ -1138,7 +1486,7 @@ fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_
                 }
                 RowContent::GroupKey { connection } => {
                     cells.push(count(connection));
-                    cells.extend(group(connected(part, connection)));
+                    cells.extend(group(connected(tables, connection)));
                 }
                 RowContent::Peer { address, sequence } => {
                     let devices = &names.session.editor().project().devices;
@@ -1155,11 +1503,26 @@ fn table_rows(part: &PlannedPart, table: &PlacedTable, names: &Names<'_>, shows_
                 _ => cells.resize(own_columns.len() + 2, Cell::text("")),
             }
 
-            Row { key: index, cells }
+            let difference = match &two {
+                Some(two) if is_of_project(index) => two.difference(row),
+                Some(_) => Some(texts().only_on_device.to_owned()),
+                None => None,
+            };
+            let differs = difference.is_some();
+            if two.is_some() {
+                cells.insert(1, Cell::text(difference.unwrap_or_default()));
+            }
+
+            (differs, Row { key: index, cells })
         })
+        .filter(|(differs, _)| *differs || two.is_none() || !has_only_differences)
+        .map(|(_, row)| row)
         .collect();
 
-    let columns = [place, octets].into_iter().chain(own_columns).collect();
+    let device = two.as_ref().map(|_| Column::new("device", texts().device, 150.0));
+    // It is what the user looks for, and at the end it would often be out of
+    // sight.
+    let columns = once(place).chain(device).chain(once(octets)).chain(own_columns).collect();
 
     Table::new(id, columns, rows)
 }

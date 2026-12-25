@@ -14,6 +14,8 @@ use zweidraehte_commissioning::{
     Error as ProjectError, ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport, ProjectDeviceReport,
     ProjectTask, ReadParameter,
 };
+use zweidraehte_download::interp::OctetDifference;
+use zweidraehte_download::{Comparison, DeviceContents, Difference, Segment};
 use zweidraehte_editor::worker::{
     Answer, DeviceTask, LoadQuestion, OperationRequest, Phase, ProgrammingOperation, ProgrammingScope, UnloadScope,
     Worker, WorkerMessage, WorkerOutcome,
@@ -427,6 +429,132 @@ fn values_read_from_a_device_go_into_the_project() {
     assert!(harness.state_mut().editor_mut().has_unsaved_edits());
 }
 
+/// A comparison of the dimmer, which holds 42 in place of the level 60 and is
+/// linked with 1/0/9 in place of 1/0/1.
+fn differing_dimmer() -> ProjectBatchReport {
+    let start = ResourceLocation::standard_memory(0x4000);
+    let mut contents = DeviceContents::default();
+    contents.image.merge(Segment::unmasked(start, vec![2, 0x11, 0x64, 0x08, 0x09]));
+    contents.image.merge(Segment::unmasked(start.with_start(0x43F0), vec![42]));
+    contents.tables = vec![PlacedTable {
+        kind: TableKind::GroupAddresses,
+        range: ImageRange::new(start, 5),
+        pointers: Vec::new(),
+        rows: vec![
+            PlacedRow { offset: 1, length: 2, content: RowContent::OwnAddress(IndividualAddress::new(1, 1, 100)) },
+            PlacedRow { offset: 3, length: 2, content: RowContent::GroupAddress(GroupAddress([0x08, 0x09])) },
+        ],
+    }];
+
+    let mut comparison = Comparison::default();
+    comparison.application_program_loaded = Some(true);
+    comparison.parameters_loaded = Some(false);
+    comparison.communication_part_loaded = Some(false);
+    comparison.differences = vec![
+        Difference::ObjectAddresses {
+            object: 0,
+            configured: vec![GroupAddress([0x08, 0x01])],
+            device: vec![GroupAddress([0x08, 0x09])],
+        },
+        Difference::Contents(vec![OctetDifference { location: start.with_start(0x43F0), configured: 60, device: 42 }]),
+    ];
+    comparison.contents = Some(contents);
+
+    let mut report = report_of("actuator", ProjectTask::Compare);
+    report.devices[0].comparison = Some(comparison);
+    report.devices[0].adjusted =
+        Some(vec![ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), true)]);
+
+    report
+}
+
+#[test]
+fn a_comparison_names_what_differs_and_its_values_can_be_taken_over() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Compare with project");
+    bus.finish("not shown", differing_dimmer());
+    harness.run_steps(20);
+
+    assert!(has_text(&harness, "The device differs from the project:"));
+    assert!(has_text(&harness, "Project: 1/0/1\nDevice: 1/0/9"));
+    harness.get_by_label("1 octet differs");
+    assert!(has_text(&harness, "Project: 60\nDevice: 42"));
+    assert!(harness.query_by_label("Show in memory").is_none(), "that is for the expert mode");
+
+    harness.get_by_role_and_label(Role::Button, "Apply these values to the project").click();
+    harness.run_steps(20);
+    assert!(has_text(&harness, "Values applied: 1."));
+
+    // One that has what it should has nothing more to say.
+    let request = OperationRequest::Task { device: id("actuator"), task: DeviceTask::Compare };
+    harness.state_mut().session_mut().enqueue(request).expect("the project is saved");
+    let mut report = report_of("actuator", ProjectTask::Compare);
+    let mut comparison = Comparison::default();
+    comparison.application_program_loaded = Some(true);
+    comparison.parameters_loaded = Some(true);
+    report.devices[0].comparison = Some(comparison);
+    bus.finish("not shown", report);
+    harness.run_steps(20);
+    assert!(has_text(&harness, "The device matches the project."));
+    assert!(has_text(&harness, "Group communication could not be compared."));
+}
+
+#[test]
+fn what_a_device_holds_is_shown_next_to_the_plan() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = planned_dimmer(&project, "Parameters", dimmer_plan());
+    bus.listen_to(harness.state_mut());
+    choose(&mut harness, "Compare with project");
+    bus.finish("not shown", differing_dimmer());
+    harness.run_steps(20);
+
+    harness.get_by_role_and_label(Role::Button, "Show in memory").click();
+    harness.run_steps(20);
+    // The status is calculated anew after each operation.
+    plan_dimmer(harness.state_mut(), dimmer_plan());
+    harness.run_steps(20);
+    assert!(is_in_front(&harness, "Memory"));
+    assert!(has_text(&harness, "Device, read 20"));
+    harness.get_by_role_and_label(Role::Row, "43F0h 1 octet Level 3Ch  60 2Ah  42");
+    // Most of the segment was not read, which is no difference.
+    assert!(has_text(&harness, "4000h · 2 octets differ"));
+
+    harness.get_by_role_and_label(Role::Tab, "Tables").click();
+    harness.run_steps(20);
+    let own = "4001h 11 64 0 1.1.100 Own address";
+    harness.get_by_role_and_label(Role::Row, own);
+    harness.get_by_role_and_label(Role::Row, "4003h Not in the device 08 01 1 1/0/1 Kitchen light");
+    harness.get_by_role_and_label(Role::Row, "4003h Only in the device 08 09 1/0/9");
+
+    harness.get_by_role_and_label(Role::CheckBox, "Only differences").click();
+    harness.run_steps(20);
+    assert!(harness.query_by_role_and_label(Role::Row, own).is_none());
+    harness.get_by_role_and_label(Role::Row, "4003h Only in the device 08 09 1/0/9");
+}
+
+#[test]
+fn of_several_compared_devices_those_that_differ_are_listed() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    for device in ["actuator", "button"] {
+        let request = OperationRequest::Task { device: id(device), task: DeviceTask::Compare };
+        harness.state_mut().session_mut().enqueue(request).expect("the project is saved");
+    }
+
+    bus.finish("not shown", differing_dimmer());
+    harness.run_steps(20);
+    let mut report = report_of("button", ProjectTask::Compare);
+    report.devices[0].comparison = Some(Comparison::default());
+    bus.finish("not shown", report);
+    harness.run_steps(20);
+
+    harness.get_by_role_and_label(Role::Button, "Operations").click();
+    harness.run_steps(20);
+    harness.get_by_label("Compared devices: 2. Differing: 1.");
+}
+
 /// That it ended early was the user's wish, and no failure to look into.
 #[test]
 fn several_devices_can_be_stopped_after_the_present_one() {
@@ -502,4 +630,37 @@ fn the_queue_goes_on_behind_another_page_and_is_not_closed_unasked() {
     harness.get_by_role_and_label(Role::Button, "Close anyway").click();
     harness.run_steps(20);
     assert!(harness.query_by_role_and_label(Role::Tab, "house").is_none());
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn a_comparison_draws_in_both_themes() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+    let project = plain_house();
+
+    for (theme, language, name) in [(Theme::Light, Language::English, "light"), (Theme::Dark, Language::German, "dark")]
+    {
+        let bus = Bus::default();
+        let mut harness = planned_dimmer(&project, "Parameters", dimmer_plan());
+        harness.ctx.set_theme(theme);
+        bus.listen_to(harness.state_mut());
+        choose(&mut harness, "Compare with project");
+        bus.finish("not shown", differing_dimmer());
+        harness.run_steps(20);
+
+        harness.get_by_role_and_label(Role::Button, "Show in memory").click();
+        harness.run_steps(20);
+        plan_dimmer(harness.state_mut(), dimmer_plan());
+        set_language(language);
+        for (tab, what) in [(texts().memory, "memory"), (texts().tables, "tables")] {
+            harness.run_steps(20);
+            harness.get_by_role_and_label(Role::Tab, tab).click();
+            harness.run_steps(20);
+            let picture = harness.render().expect("the adapter draws");
+            picture
+                .save(directory.join(format!("compared-{what}-{name}.png")))
+                .expect("the directory can be written to");
+        }
+        set_language(Language::English);
+    }
 }
