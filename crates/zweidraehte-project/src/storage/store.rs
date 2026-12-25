@@ -12,7 +12,7 @@ use fs4::FileExt;
 use thiserror::Error;
 
 use super::key_store::{KeyMaterialSource, KeyStoreError, ProjectKeyStore, ProjectKeys};
-use crate::keys::{KeyId, KeyKind, KeyMetadata, KeyScope};
+use crate::keys::{KeyId, KeyMetadata};
 use crate::state::{CredentialCommitment, MutableProjectState, ProjectEvent};
 use crate::syntax::{AuthoredProject, ParseError};
 use crate::{ProjectDevice, ProjectDeviceId};
@@ -176,22 +176,21 @@ impl ProjectStore {
         self.state.as_ref()
     }
 
-    /// The devices that were loaded with another key for `net` than the project
-    /// has for it now. They and those with the present key do not understand
-    /// each other.
+    /// The devices that were loaded with another `id`, a group key or the
+    /// backbone key, than the project has now. They and those with the present
+    /// key do not understand each other.
     ///
     /// One that is not in use is left out: nobody waits for it.
-    pub fn devices_with_other_group_key(&self, net: &str) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
-        let id = KeyId { scope: KeyScope::Group(net.to_owned()), kind: KeyKind::GroupKey };
+    pub fn devices_with_other_key(&self, id: &KeyId) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
         let (Some(keys), Some(state)) = (&self.keys, &self.state) else { return Ok(Vec::new()) };
-        let Some(current) = keys.read(&id, None)? else { return Ok(Vec::new()) };
+        let Some(current) = keys.read(id, None)? else { return Ok(Vec::new()) };
 
         // A key that came from a keyring alone was recorded without an epoch.
         let without_epoch = KeyMetadata { epoch: None, ..current.metadata.clone() };
         let current = [&current.metadata, &without_epoch].map(CredentialCommitment::from_metadata);
         let has_other = |device: &&ProjectDevice| {
             let record = state.programming(device.id.as_str());
-            let loaded = record.and_then(|record| record.loaded_credentials.iter().find(|loaded| loaded.id == id));
+            let loaded = record.and_then(|record| record.loaded_credentials.iter().find(|loaded| loaded.id == *id));
 
             loaded.is_some_and(|loaded| !current.iter().flatten().any(|current| current == loaded))
         };
@@ -297,9 +296,9 @@ impl ProjectWriter {
         self.store.keys()
     }
 
-    /// See [`ProjectStore::devices_with_other_group_key`].
-    pub fn devices_with_other_group_key(&self, net: &str) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
-        self.store.devices_with_other_group_key(net)
+    /// See [`ProjectStore::devices_with_other_key`].
+    pub fn devices_with_other_key(&self, id: &KeyId) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
+        self.store.devices_with_other_key(id)
     }
 
     pub fn keys_mut(&mut self) -> Option<ProjectKeys<'_>> {

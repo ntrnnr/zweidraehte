@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use zweidraehte_client::KnxBus;
 use zweidraehte_client::bus::{BusDeviceManagement, BusNetworkConfiguration, SegmentRegistration};
 use zweidraehte_client::security::{Keyring, SecurityStore};
-use zweidraehte_download::path::{CommunicationPath, Domain};
+use zweidraehte_download::path::{CommunicationPath, Domain, PathCoupler};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
     AdjustedParameter, CompareFurther, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
@@ -21,8 +21,9 @@ use zweidraehte_download::{
 use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, KeyStoreError, Medium, ProjectDeviceId, ProjectEvent,
-    ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity, encode_fdsk_label, format_serial,
+    AuthoredProject, CredentialCommitment, KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, KeyStoreError,
+    Medium, ProjectDeviceId, ProjectEvent, ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity, encode_fdsk_label,
+    format_serial,
 };
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_util::secret::SecretBytes;
@@ -34,7 +35,7 @@ use super::revision::FileRevision;
 use super::sequence::ProjectSeqStore;
 use super::{
     BatchSelection, PlannedProjectDevice, ProgrammingBatchPlan, ProgrammingObserver, ProjectBatchFailureStage,
-    ProjectPlanner, ProjectTask,
+    ProjectPlanner, ProjectTask, credential_commitments,
 };
 use zweidraehte_download::path::Interface;
 
@@ -581,6 +582,13 @@ impl ProjectCommissioningSession {
         let serial = planned.serial_number().map(|serial| format_serial(&serial));
         let last_valid_sequence = serial.as_deref().and_then(|serial| self.last_valid_sequence(serial));
         let path = self.queued_path(&planned, inputs, bus, below.map(|below| below.coupler))?;
+        if changes_backbone_key(&planned)
+            && let Some(tool) = ToolInterface::of(bus)
+            && self.inspect(|store| tool.reaches_by_routing(store.authored(), &planned.id, &path))?
+        {
+            return Err(Error::BackboneKeyOverRouting { device: planned.id });
+        }
+
         let images = self.recorded_images(&planned)?;
         let registration = below.and_then(|below| below.registration.as_ref());
 
@@ -1008,6 +1016,80 @@ fn read_parameters(
         .collect()
 }
 
+/// Whether the load writes another backbone key than the device was left with.
+/// One that had none is set up for the first time, and has no other device to
+/// lose.
+// TODO: the first load that secures the routing of a device, which has to come
+// over another way as well where the device follows it before its restart.
+fn changes_backbone_key(planned: &PlannedProjectDevice) -> bool {
+    let is_backbone_key = |credential: &&CredentialCommitment| credential.id.kind == KeyKind::BackboneKey;
+    let credentials = credential_commitments(planned.device().key_material());
+    let next = credentials.iter().find(is_backbone_key);
+    let held = planned.record.iter().flat_map(|record| &record.loaded_credentials).find(is_backbone_key);
+
+    planned.task.loads_application()
+        && planned.options.intersects(DownloadOptions::MEDIUM_CONFIGURATION)
+        && held.zip(next).is_some_and(|(held, next)| held != next)
+}
+
+/// The interface that the tool is connected through, where that is not the device
+/// to be loaded itself.
+struct ToolInterface {
+    /// The tool is a member of the multicast group, with no server between.
+    is_routing: bool,
+    /// Its bus is the KNX/IP line.
+    is_on_ip: bool,
+    serial: Option<[u8; 6]>,
+    /// The address that the tool sends from.
+    address: IndividualAddress,
+}
+
+impl ToolInterface {
+    fn of(bus: &KnxBus) -> Option<Self> {
+        let local = bus.local_interface();
+        if local.is_some_and(|local| local.direct.is_some()) {
+            return None;
+        }
+
+        Some(Self {
+            is_routing: bus.is_routing(),
+            is_on_ip: bus.medium().and_then(project_medium) == Some(Medium::Ip),
+            serial: local.and_then(|local| local.serial),
+            address: bus.assigned_address(),
+        })
+    }
+
+    /// Whether frames to `target`, which pass the couplers of `path`, are sent
+    /// from one device to another over KNXnet/IP routing.
+    fn reaches_by_routing(
+        &self,
+        project: &AuthoredProject,
+        target: &ProjectDeviceId,
+        path: &CommunicationPath,
+    ) -> bool {
+        let passes_ip = |coupler: &PathCoupler| [coupler.primary, coupler.secondary].contains(&Medium::Ip);
+        if self.is_routing || path.couplers.iter().any(passes_ip) {
+            return true;
+        }
+        if !self.is_on_ip {
+            return false;
+        }
+
+        // A server on the IP line passes no coupler, but only what is for itself
+        // stays there. One that the project does not know is let through: should
+        // the load fail, the record still has the old key.
+        let mut devices = project.devices.values().filter(|device| device.active);
+        let server = devices.find(|device| {
+            let tunnels = device.ip.iter().flat_map(|ip| &ip.additional_individual_addresses);
+            let has_address = device.address.iter().chain(tunnels).any(|own| *own == self.address);
+
+            if self.serial.is_some() && device.serial.is_some() { self.serial == device.serial } else { has_address }
+        });
+
+        server.is_some_and(|server| server.id != *target)
+    }
+}
+
 /// The project's name for the medium of the interface's bus. A medium the
 /// client learns to tell apart later is one the project has no name for
 /// yet, and stays unknown.
@@ -1218,6 +1300,60 @@ mod tests {
             state_errors: Vec::new(),
             finalization: Vec::new(),
         }
+    }
+
+    /// Two routers side by side on a KNX/IP line, and an interface that is on it
+    /// as well.
+    #[test]
+    fn a_router_behind_another_one_is_reached_by_routing_and_through_its_own_tunnel_it_is_not() {
+        let device = |name: &str, address: &str, serial: u8, more: &str| {
+            let package = "a".repeat(64);
+            format!(
+                "device {name} {{ product package:\"sha256:{package}\" catalog_item \"router\" address {address} \
+                 serial \"00FA:000000{serial:02X}\" {more} }}\n"
+            )
+        };
+        let project = AuthoredProject::parse(format!(
+            "area 1 bench {{ line 0 main {{ medium ip domain \"224.0.23.12\" project_installation_id 1.0\n\
+             {} }} line 1 first {{ medium tp1\n{} }} line 2 second {{ medium tp1\n{} }} }}",
+            device("server", "1.0.5", 3, ""),
+            device("first", "1.1.0", 1, "routing filter"),
+            device("second", "1.2.0", 2, "routing filter"),
+        ))
+        .expect("project parses");
+
+        let on_ip = |address, serial| ToolInterface { is_routing: false, is_on_ip: true, serial, address };
+        let own = CommunicationPath::direct();
+        let reaches = |tool: &ToolInterface, name, path| tool.reaches_by_routing(&project, &id(name), path);
+        let server = IndividualAddress::new(1, 0, 5);
+
+        // Told by the serial number, or else by the address.
+        assert!(!reaches(&on_ip(server, Some([0, 0xFA, 0, 0, 0, 2])), "second", &own));
+        assert!(reaches(&on_ip(server, Some([0, 0xFA, 0, 0, 0, 1])), "second", &own));
+        assert!(reaches(&on_ip(server, None), "second", &own));
+        assert!(!reaches(&on_ip(server, None), "server", &own));
+        assert!(!reaches(&on_ip(IndividualAddress::new(1, 0, 99), None), "second", &own), "nobody knows the server");
+
+        // A tunnel of the first router ends on the line below it.
+        let below = |address| ToolInterface { is_on_ip: false, ..on_ip(address, None) };
+        let through_first = CommunicationPath {
+            couplers: vec![PathCoupler {
+                address: IndividualAddress::new(1, 1, 0),
+                primary: Medium::Ip,
+                secondary: Medium::Tp1,
+                downwards: false,
+                features: Default::default(),
+                segment_coupler: false,
+                tool_key: None,
+                access_key: None,
+                routing_apdu: None,
+            }],
+        };
+        assert!(reaches(&below(IndividualAddress::new(1, 1, 250)), "second", &through_first));
+        assert!(!reaches(&below(IndividualAddress::new(1, 2, 250)), "second", &own));
+
+        let member = ToolInterface { is_routing: true, ..on_ip(IndividualAddress::new(0, 0, 1), None) };
+        assert!(reaches(&member, "second", &own));
     }
 
     /// The device whose operation failed keeps its report for the state it

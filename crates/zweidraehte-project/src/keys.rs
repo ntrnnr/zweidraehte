@@ -25,29 +25,6 @@ pub enum KeyKind {
 }
 
 impl KeyKind {
-    /// Whether another credential can take the place of a stored one.
-    ///
-    /// A certificate or an access key only says what a device has, so a wrong
-    /// one is put right. An IP Secure password is written by the next load. So
-    /// is a tool key, but the device only takes it from whoever knows the one
-    /// it holds, so the old one stays in the project as [`KeyState::Retired`]
-    /// until then. A group key is in use between devices, which understand each
-    /// other again when all of them are loaded with the new one. The new one is
-    /// another epoch, and the record of each device says which epoch it has.
-    // TODO: changing the backbone key of loaded routers, which needs an order in
-    // which all of them are loaded.
-    pub const fn is_replaceable(self) -> bool {
-        matches!(
-            self,
-            Self::Fdsk
-                | Self::ToolKey
-                | Self::GroupKey
-                | Self::AccessKey
-                | Self::DeviceAuthenticationCode
-                | Self::IpPasswordHash
-        )
-    }
-
     /// Whether a stored one can be forgotten. What saving a project generates
     /// where it is missing would only come back as another one.
     pub const fn is_removable(self) -> bool {

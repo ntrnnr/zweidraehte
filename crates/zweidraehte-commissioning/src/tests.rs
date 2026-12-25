@@ -1108,7 +1108,7 @@ fn a_changed_group_key_stays_open_until_every_device_is_loaded_with_it() {
     // The devices with the old key, and how many old keys there are.
     let open = || {
         let open = session.inspect(|store| {
-            let devices = store.devices_with_other_group_key("lighting").expect("the keys read");
+            let devices = store.devices_with_other_key(&key).expect("the keys read");
             (devices, store.keys().expect("keys").retired(&key).expect("they read").len())
         });
         open.expect("store")

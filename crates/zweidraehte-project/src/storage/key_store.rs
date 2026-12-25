@@ -30,8 +30,8 @@ pub trait KeyMaterialSource {
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError>;
 
     /// The keys that `id` had before its present one, the oldest first, for as
-    /// long as a device may still hold any of them. Only tool keys and group
-    /// keys have some.
+    /// long as a device may still hold any of them. Only tool keys, group keys
+    /// and the backbone key have some.
     fn retired(&self, id: &KeyId) -> Result<Vec<KeyRecord>, KeyStoreError>;
 
     /// What has [`Self::retired`] keys.
@@ -60,10 +60,15 @@ pub trait KeyMaterialStore: KeyMaterialSource {
 pub trait KeyMaterialTransaction {
     fn put(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
-    /// Overwrite a credential with another one, where [`KeyKind::is_replaceable`]
-    /// says that it can be. A tool key and a group key stay as retired ones; see
-    /// [`KeyMaterialSource::retired`]. A group key takes the next epoch, whatever
-    /// the record says.
+    /// Overwrite a credential with another one.
+    ///
+    /// A certificate or an access key only says what a device has, so a wrong
+    /// one is put right. The others are written by the next load. A device takes
+    /// a tool key only from whoever knows the one it holds. A group key or a
+    /// backbone key is in use between devices, which understand each other again
+    /// when all of them are loaded. These three therefore stay as retired ones;
+    /// see [`KeyMaterialSource::retired`]. A group key takes the next epoch,
+    /// whatever the record says.
     fn replace_credential(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
     /// Forget a credential, where [`KeyKind::is_removable`] says that the
@@ -250,7 +255,10 @@ impl KeyFile {
 
                 return Some((keys.epochs.get(&selected.0.to_string())?, Some(selected)));
             }
-            (KeyScope::IpBackbone, KeyKind::BackboneKey) => self.ip_backbone.backbone_key.as_ref(),
+            (KeyScope::IpBackbone, KeyKind::BackboneKey) => match epoch {
+                None => self.ip_backbone.backbone_key.as_ref(),
+                Some(KeyEpoch(number)) => self.ip_backbone.retired_backbone_key.get(&number),
+            },
             (KeyScope::IpInterface(name), KeyKind::DeviceAuthenticationCode) => {
                 interface(name)?.device_authentication_code.as_ref()
             }
@@ -269,6 +277,9 @@ impl KeyFile {
             (KeyScope::Device(name), KeyKind::ToolKey) => {
                 let keys = self.device.get(name).into_iter().flat_map(|keys| &keys.retired_tool_key);
                 keys.map(|(number, key)| (*number, key)).collect()
+            }
+            (KeyScope::IpBackbone, KeyKind::BackboneKey) => {
+                self.ip_backbone.retired_backbone_key.iter().map(|(number, key)| (*number, key)).collect()
             }
             (KeyScope::Group(name), KeyKind::GroupKey) => {
                 let epochs = self.group.get(name).into_iter().flat_map(|keys| &keys.epochs);
@@ -317,6 +328,9 @@ struct GroupKeys {
 #[derive(Debug, Default, Deserialize)]
 struct IpBackboneKeys {
     backbone_key: Option<StoredKey>,
+    /// The keys before that one, numbered as the tool keys are.
+    #[serde(default)]
+    retired_backbone_key: BTreeMap<u32, StoredKey>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -599,9 +613,8 @@ impl<'a> ProjectKeys<'a> {
     /// are a password like any other.
     ///
     /// Another credential in its place is a conflict, unless `replaces` says
-    /// that it is to go. It can only do so where
-    /// [`KeyKind::is_replaceable`] allows it. A group key that replaces another
-    /// one takes the next epoch, and not `epoch`.
+    /// that it is to go. A group key that replaces another one takes the next
+    /// epoch, and not `epoch`.
     pub fn enter(
         &mut self,
         id: KeyId,
@@ -1007,10 +1020,11 @@ impl KeyMaterialSource for ProjectKeyStore {
             }
         }
 
-        if let Some(key) = file.ip_backbone.backbone_key {
-            result.push(
-                decode_record(KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey }, None, key)?.metadata,
-            );
+        let retired = file.ip_backbone.retired_backbone_key.into_iter();
+        let retired = retired.map(|(number, key)| (Some(KeyEpoch(number)), key));
+        for (epoch, key) in file.ip_backbone.backbone_key.map(|key| (None, key)).into_iter().chain(retired) {
+            let id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
+            result.push(decode_record(id, epoch, key)?.metadata);
         }
 
         for (interface, keys) in file.ip_interface {
@@ -1075,8 +1089,10 @@ impl KeyMaterialSource for ProjectKeyStore {
         let is_retired = |key: &StoredKey| key.state == KeyState::Retired;
         let groups = file.group.iter().filter(|(_, keys)| keys.epochs.values().any(is_retired));
         let groups = groups.map(|(name, _)| KeyId { scope: KeyScope::Group(name.clone()), kind: KeyKind::GroupKey });
+        let backbone = (!file.ip_backbone.retired_backbone_key.is_empty())
+            .then_some(KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey });
 
-        Ok(devices.chain(groups).collect())
+        Ok(devices.chain(groups).chain(backbone).collect())
     }
 }
 
@@ -1160,25 +1176,24 @@ impl DocumentTransaction<'_> {
         }
     }
 
-    /// Keep the tool key that `next` is about to replace: the device takes the
-    /// new one only from whoever knows the one it holds.
-    fn retire_tool_key(&mut self, device: &str, next: &KeyRecord) -> Result<(), KeyStoreError> {
+    /// Keep the tool key or backbone key that `next` is about to replace, for the
+    /// devices that hold it.
+    fn retire_numbered(&mut self, next: &KeyRecord) -> Result<(), KeyStoreError> {
         let id = &next.metadata.id;
         let Some(mut current) = read_document_record(self.document, id, None)? else { return Ok(()) };
         if current.value == next.value {
             return Ok(());
         }
 
-        // Several can be there, if the key is changed again before the device
-        // is loaded. One that is taken into use again is not a retired one.
+        // Several can be there, if the key is changed again before the devices
+        // are loaded. One that is taken into use again is not a retired one.
         let mut last = 0;
         let mut again = Vec::new();
-        for (number, key) in
-            &decode_scope(self.document, &id.scope)?.device.remove(device).unwrap_or_default().retired_tool_key
-        {
-            last = *number;
-            if decode_record(id.clone(), None, key.clone())?.value == next.value {
-                again.push(*number);
+        for retired in decode_scope(self.document, &id.scope)?.retired(id)? {
+            let KeyEpoch(number) = retired.metadata.epoch.expect("retired keys are numbered");
+            last = number;
+            if retired.value == next.value {
+                again.push(number);
             }
         }
 
@@ -1186,7 +1201,7 @@ impl DocumentTransaction<'_> {
         current.metadata.epoch = Some(KeyEpoch(last + 1));
         self.write(&current)?;
 
-        let retired = explicit_table(device_key_table_mut(self.document, device, "retired_tool_key")?)?;
+        let retired = retired_table_mut(self.document, id)?;
         for number in again {
             retired.remove(&number.to_string());
         }
@@ -1209,13 +1224,8 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
     }
 
     fn replace_credential(&mut self, record: KeyRecord) -> Result<(), KeyStoreError> {
-        let kind = record.metadata.id.kind;
-        if !kind.is_replaceable() {
-            return Err(KeyStoreError::Malformed(format!("a {} may not be replaced", kind_name(kind))));
-        }
-
-        match (&record.metadata.id.scope, kind) {
-            (KeyScope::Device(device), KeyKind::ToolKey) => self.retire_tool_key(device, &record)?,
+        match (&record.metadata.id.scope, record.metadata.id.kind) {
+            (_, KeyKind::ToolKey | KeyKind::BackboneKey) => self.retire_numbered(&record)?,
             (KeyScope::Group(group), KeyKind::GroupKey) => {
                 let group = group.clone();
 
@@ -1229,13 +1239,12 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
 
     fn forget_retired(&mut self, id: &KeyId) -> Result<(), KeyStoreError> {
         for retired in decode_scope(self.document, &id.scope)?.retired(id)? {
-            match (&id.scope, retired.metadata.epoch) {
-                (KeyScope::Group(_), Some(epoch)) => self.remove(id, epoch)?,
-                (KeyScope::Device(device), _) => {
-                    let keys = &mut explicit_table(&mut self.document["device"])?[device.as_str()];
-                    explicit_table(keys)?.remove("retired_tool_key");
-                }
-                _ => {}
+            let epoch = retired.metadata.epoch.expect("retired keys are numbered");
+
+            if let KeyScope::Group(_) = &id.scope {
+                self.remove(id, epoch)?;
+            } else {
+                retired_table_mut(self.document, id)?.remove(&epoch.0.to_string());
             }
         }
 
@@ -1367,17 +1376,14 @@ fn key_table_mut<'a>(
 ) -> Result<&'a mut Item, KeyStoreError> {
     match (&id.scope, id.kind) {
         (KeyScope::Device(device), KeyKind::Fdsk) => device_key_table_mut(document, device, "fdsk"),
-        (KeyScope::Device(device), KeyKind::ToolKey) => match epoch {
-            None => device_key_table_mut(document, device, "tool_key"),
-            Some(KeyEpoch(number)) => {
-                let retired = explicit_table(device_key_table_mut(document, device, "retired_tool_key")?)?;
-                retired.set_implicit(true);
-                let item = retired.entry(&number.to_string()).or_insert(Item::Table(Table::new()));
-                explicit_table(item)?;
+        // Of these, only the retired ones have a number.
+        (_, KeyKind::ToolKey | KeyKind::BackboneKey) if let Some(KeyEpoch(number)) = epoch => {
+            let item = retired_table_mut(document, id)?.entry(&number.to_string()).or_insert(Item::Table(Table::new()));
+            explicit_table(item)?;
 
-                Ok(item)
-            }
-        },
+            Ok(item)
+        }
+        (KeyScope::Device(device), KeyKind::ToolKey) => device_key_table_mut(document, device, "tool_key"),
         (KeyScope::Device(device), KeyKind::AccessKey) => device_key_table_mut(document, device, "access_key"),
         (KeyScope::SerialNumber(serial), KeyKind::Fdsk) => {
             let certificates = explicit_table(&mut document["certificate"])?;
@@ -1402,13 +1408,7 @@ fn key_table_mut<'a>(
 
             Ok(item)
         }
-        (KeyScope::IpBackbone, KeyKind::BackboneKey) => {
-            let backbone = explicit_table(&mut document["ip_backbone"])?;
-            let item = backbone.entry("backbone_key").or_insert(Item::Table(Table::new()));
-            explicit_table(item)?;
-
-            Ok(item)
-        }
+        (KeyScope::IpBackbone, KeyKind::BackboneKey) => ip_backbone_key_table_mut(document, "backbone_key"),
         (KeyScope::IpInterface(interface), KeyKind::DeviceAuthenticationCode) => {
             ip_interface_key_table_mut(document, interface, "device_authentication_code")
         }
@@ -1425,6 +1425,28 @@ fn key_table_mut<'a>(
         }
         _ => Err(KeyStoreError::Malformed("this key kind is reserved but not implemented".into())),
     }
+}
+
+/// The table with the numbered keys that `id` had before its present one.
+fn retired_table_mut<'a>(document: &'a mut DocumentMut, id: &KeyId) -> Result<&'a mut Table, KeyStoreError> {
+    let retired = match &id.scope {
+        KeyScope::Device(device) => device_key_table_mut(document, device, "retired_tool_key")?,
+        KeyScope::IpBackbone => ip_backbone_key_table_mut(document, "retired_backbone_key")?,
+        _ => return Err(KeyStoreError::Malformed(format!("no retired {} is kept", kind_name(id.kind)))),
+    };
+    let retired = explicit_table(retired)?;
+    // Only the keys in it have a heading.
+    retired.set_implicit(true);
+
+    Ok(retired)
+}
+
+fn ip_backbone_key_table_mut<'a>(document: &'a mut DocumentMut, key: &str) -> Result<&'a mut Item, KeyStoreError> {
+    let backbone = explicit_table(&mut document["ip_backbone"])?;
+    let item = backbone.entry(key).or_insert(Item::Table(Table::new()));
+    explicit_table(item)?;
+
+    Ok(item)
 }
 
 fn ip_interface_key_table_mut<'a>(
@@ -2286,6 +2308,34 @@ mod tests {
         keys.enter(id.clone(), None, &"44".repeat(16), KeyOrigin::Manual, true).expect("a key can be changed");
         keys.replace_device("button").expect("another device takes its place");
         assert!(keys.retired(&id).expect("they read").is_empty(), "it never held them");
+    }
+
+    #[test]
+    fn a_replaced_backbone_key_is_kept_until_every_router_has_the_new_one() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        let mut store = ProjectKeyStore::create(&path, "state").expect("store is made");
+        let id = KeyId { scope: KeyScope::IpBackbone, kind: KeyKind::BackboneKey };
+        let mut keys = ProjectKeys::new(&mut store);
+        let retired = |keys: &ProjectKeys<'_>| -> Vec<u8> {
+            keys.retired(&id).expect("they read").iter().map(|key| key.value.as_slice()[0]).collect()
+        };
+
+        for digits in ["11", "22", "33", "11"] {
+            keys.enter(id.clone(), None, &digits.repeat(16), KeyOrigin::Manual, true).expect("a key can be changed");
+        }
+        assert_eq!(retired(&keys), [0x22, 0x33], "the first one is in use again");
+        assert_eq!(keys.replaced().expect("they read"), std::slice::from_ref(&id));
+        assert_eq!(keys.list().expect("they read").len(), 3);
+
+        // What was written reads the same.
+        let mut store = ProjectKeyStore::open(&path).expect("the file is there");
+        let mut keys = ProjectKeys::new(&mut store);
+        assert_eq!(retired(&keys), [0x22, 0x33]);
+
+        assert!(keys.forget_retired(std::slice::from_ref(&id)).expect("they can go"));
+        assert!(!fs::read_to_string(&path).expect("the file is there").contains("retired"));
+        assert_eq!(keys.read(&id, None).expect("it reads").expect("it is there").value.as_slice()[0], 0x11);
     }
 
     #[test]

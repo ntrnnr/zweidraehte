@@ -389,6 +389,42 @@ fn new_group_keys_name_everybody_who_needs_them() {
     assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), []);
 }
 
+/// The backbone key is one for the project, and only those that route securely
+/// have it.
+#[test]
+fn a_new_backbone_key_is_for_the_devices_that_route_securely() {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let path = directory.path().join("project.knx");
+    let device = |name: &str, address: &str, ip: &str| {
+        let package = "a".repeat(64);
+        format!(
+            "device {name} {{ product package:\"sha256:{package}\" catalog_item \"router\" address {address} \
+             data_secure enabled {ip} }}\n"
+        )
+    };
+    let ip = "ip_assignment dhcp multicast_ttl 16 friendly_name \"Router\" \
+              ip_device_management plain ip_tunnelling plain";
+    let source = format!(
+        "area 1 bench {{ line 0 main {{ medium ip domain \"224.0.23.12\" project_installation_id 1.0 \
+         ip_routing secure\n{} }} line 1 first {{ medium tp1\n{} }} }}",
+        device("router", "1.0.1", ip),
+        device("button", "1.1.1", ""),
+    );
+    fs::write(&path, source).expect("project is written");
+    let mut editor = ProjectEditor::open(path).expect("project opens");
+    let key = EditableKey::BackboneKey;
+    editor.persist_key(&key, &"0A".repeat(16)).expect("it is a key");
+
+    let holders = editor.backbone_key_holders().expect("the project reads");
+    assert_eq!((holders.devices, holders.unprogrammed), (vec![], vec![id("router")]));
+
+    // Nobody was loaded with the one before, so nobody has to follow.
+    editor.replace_key(&key, &"0B".repeat(16)).expect("it can be changed");
+    assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), []);
+    let stored = editor.stored_keys(&[key]).expect("the keys read").remove(0).expect("it is there");
+    assert_eq!(stored.text.as_str(), Ok("0B".repeat(16).as_str()));
+}
+
 #[test]
 fn keys_go_into_a_keyring_and_come_back() {
     let (directory, mut editor) = bench();

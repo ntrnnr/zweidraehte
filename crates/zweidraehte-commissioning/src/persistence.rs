@@ -135,7 +135,7 @@ fn forget_replaced_keys(
 
     for id in store.keys().map(|keys| keys.replaced()).transpose()?.unwrap_or_default() {
         let is_open = match &id.scope {
-            KeyScope::Group(net) => !store.devices_with_other_group_key(net)?.is_empty(),
+            KeyScope::Group(_) | KeyScope::IpBackbone => !store.devices_with_other_key(&id)?.is_empty(),
             KeyScope::Device(owner) if owner == device => {
                 let current = store.keys().map(|keys| keys.read(&id, None)).transpose()?.flatten();
                 let current = current.map(|key| LoadedKeyRecord::Key { fingerprint: key.metadata.fingerprint });

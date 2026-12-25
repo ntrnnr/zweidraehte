@@ -4,9 +4,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
 use zweidraehte_project::{
-    KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, KeyStoreError, NetId, ProjectDevice,
-    ProjectDeviceId, ProjectKeys, ProjectStore, SpelledCredential, parse_access_key, parse_fdsk, parse_key16,
-    parse_password,
+    IpServiceSecurity, KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, KeyStoreError,
+    NetId, ProjectDevice, ProjectDeviceId, ProjectKeys, ProjectStore, SpelledCredential, parse_access_key, parse_fdsk,
+    parse_key16, parse_password,
 };
 
 use crate::project::ProjectEditor;
@@ -62,11 +62,6 @@ impl EditableKey {
 
     fn epoch(&self) -> Option<KeyEpoch> {
         if let Self::GroupKey { epoch, .. } = self { Some(*epoch) } else { None }
-    }
-
-    /// Whether a stored one can be changed; see [`KeyKind::is_replaceable`].
-    pub fn is_replaceable(&self) -> bool {
-        self.id().kind.is_replaceable()
     }
 
     /// Whether a stored one can be taken away; see [`KeyKind::is_removable`].
@@ -161,10 +156,11 @@ fn masked_record(metadata: &KeyMetadata) -> String {
     )
 }
 
-/// Who has the keys of some nets; see [`ProjectEditor::group_key_holders`].
+/// Who has the keys of some nets, or the backbone key; see
+/// [`ProjectEditor::group_key_holders`] and [`ProjectEditor::backbone_key_holders`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
-pub struct GroupKeyHolders {
+pub struct KeyHolders {
     /// The devices of the project that are to be loaded.
     pub devices: Vec<ProjectDeviceId>,
     /// Those that were not loaded yet at the address they have now. They get the
@@ -175,6 +171,16 @@ pub struct GroupKeyHolders {
     /// The devices with a connection that a program on a computer uses these
     /// nets through. It is the program that has the keys, from a keyring.
     pub interfaces: BTreeSet<ProjectDeviceId>,
+}
+
+impl KeyHolders {
+    fn add(&mut self, device: &ProjectDevice, is_at_its_address: bool) {
+        let devices = if is_at_its_address { &mut self.devices } else { &mut self.unprogrammed };
+
+        if !devices.contains(&device.id) {
+            devices.push(device.id.clone());
+        }
+    }
 }
 
 /// A certificate of the project, and the device it is for.
@@ -229,8 +235,8 @@ impl ProjectEditor {
 
         match target {
             EditableKey::DeviceToolKey(device) => Ok(vec![device.clone()]),
-            EditableKey::GroupKey { net, .. } => {
-                Ok(ProjectStore::open(self.path())?.devices_with_other_group_key(net.as_str())?)
+            EditableKey::GroupKey { .. } | EditableKey::BackboneKey => {
+                Ok(ProjectStore::open(self.path())?.devices_with_other_key(&target.id())?)
             }
             _ => Ok(Vec::new()),
         }
@@ -239,16 +245,10 @@ impl ProjectEditor {
     /// Who has the keys of `nets`, or gets them with its next load. The devices
     /// of one net follow each other, so that loading them in this order
     /// interrupts each net only for a short time.
-    pub fn group_key_holders(&self, nets: &BTreeSet<NetId>) -> Result<GroupKeyHolders> {
+    pub fn group_key_holders(&self, nets: &BTreeSet<NetId>) -> Result<KeyHolders> {
         let project = self.project();
-        let store = ProjectStore::open(self.path())?;
-        let is_at_its_address = |device: &ProjectDevice| {
-            let record = store.state().and_then(|state| state.programming(device.id.as_str()));
-            let loaded = record.filter(|record| record.individual_address_loaded);
-
-            loaded.is_some_and(|record| record.individual_address == device.address.map(|address| address.0))
-        };
-        let mut holders = GroupKeyHolders::default();
+        let is_at_its_address = self.devices_at_their_address()?;
+        let mut holders = KeyHolders::default();
 
         for net in nets {
             let is_linked = |device: &&ProjectDevice| {
@@ -257,13 +257,7 @@ impl ProjectEditor {
                 links.any(|link| link.net == *net)
             };
             for device in project.devices.values().filter(|device| device.is_on_bus()).filter(is_linked) {
-                let devices = match is_at_its_address(device) {
-                    true => &mut holders.devices,
-                    false => &mut holders.unprogrammed,
-                };
-                if !devices.contains(&device.id) {
-                    devices.push(device.id.clone());
-                }
+                holders.add(device, is_at_its_address.contains(&device.id));
             }
 
             // Nothing in the project loads these. They need the key by hand, or
@@ -278,6 +272,38 @@ impl ProjectEditor {
         }
 
         Ok(holders)
+    }
+
+    /// Who has the backbone key, or gets it with its next load: the devices that
+    /// take part in secure routing. The project has one key for all its KNX/IP
+    /// lines.
+    pub fn backbone_key_holders(&self) -> Result<KeyHolders> {
+        let is_at_its_address = self.devices_at_their_address()?;
+        let mut holders = KeyHolders::default();
+
+        let routes_securely = |device: &&ProjectDevice| {
+            let security = device.ip.as_ref().and_then(|ip| ip.security.as_ref());
+            security.is_some_and(|security| security.routing == IpServiceSecurity::Secure)
+        };
+        for device in self.project().devices.values().filter(|device| device.is_on_bus()).filter(routes_securely) {
+            holders.add(device, is_at_its_address.contains(&device.id));
+        }
+
+        Ok(holders)
+    }
+
+    /// The devices that were loaded at the address that the project has for
+    /// them now.
+    fn devices_at_their_address(&self) -> Result<BTreeSet<ProjectDeviceId>> {
+        let store = ProjectStore::open(self.path())?;
+        let is_there = |device: &&ProjectDevice| {
+            let record = store.state().and_then(|state| state.programming(device.id.as_str()));
+            let loaded = record.filter(|record| record.individual_address_loaded);
+
+            loaded.is_some_and(|record| record.individual_address == device.address.map(|address| address.0))
+        };
+
+        Ok(self.project().devices.values().filter(is_there).map(|device| device.id.clone()).collect())
     }
 
     /// Replace the group keys of `nets` with new random ones, all or none. The
@@ -353,13 +379,12 @@ impl ProjectEditor {
         self.store_key(target, input, false)
     }
 
-    /// [`Self::persist_key`] in place of the one that is stored, where that
-    /// can be: see [`EditableKey::is_replaceable`].
+    /// [`Self::persist_key`] in place of the one that is stored.
     ///
     /// A tool key is only changed in the project by this. The device gets it
     /// with its next load, and until then the project keeps the one before. It is
-    /// the same with a group key and all of its devices. See
-    /// [`Self::devices_with_other_key`].
+    /// the same with a group key or the backbone key, and all devices that have
+    /// it. See [`Self::devices_with_other_key`].
     pub fn replace_key(&mut self, target: &EditableKey, input: &str) -> Result<()> {
         self.store_key(target, input, true)
     }

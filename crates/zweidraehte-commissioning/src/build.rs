@@ -289,10 +289,10 @@ fn loaded_parts(options: DownloadOptions) -> Vec<LoadedPart> {
 /// partial one that leaves parameters and group communication current also
 /// makes the whole application current. A failed load forgets the digests
 /// of every part it touched, since the device may hold anything there now.
-/// It also keeps the group keys it carried for the group communication it
-/// touched, since the device may hold them already. Where the device had
-/// another key for the same group address, that one stays on record: until a
-/// load completes, it may have either, and is not done with the change.
+/// It also keeps the group keys, or the backbone key, that it carried for such
+/// a part, since the device may hold them already. Where the device had another
+/// key in the same place, that one stays on record: until a load completes, it
+/// may have either, and is not done with the change.
 pub(crate) fn record_load(
     record: &mut DeviceProgrammingRecord,
     address: IndividualAddress,
@@ -310,20 +310,6 @@ pub(crate) fn record_load(
         };
     }
 
-    let writes_group_keys =
-        options.intersects(DownloadOptions::GROUP_COMMUNICATION | DownloadOptions::FULL_APPLICATION);
-
-    if !completed && writes_group_keys {
-        for exposed in credentials.iter().filter(|credential| credential.id.kind == KeyKind::GroupKey) {
-            if record.loaded_credentials.iter().all(|old| old.id != exposed.id) {
-                record.loaded_credentials.push(exposed.clone());
-            }
-        }
-
-        // Commitments stay ordered by key, as every record keeps them.
-        record.loaded_credentials.sort_by(|a, b| a.id.cmp(&b.id));
-    }
-
     if completed && options.intersects(DownloadOptions::APPLICATION) {
         let current = |part| record.loaded_builds.get(&part) == digests.get(&part);
 
@@ -333,18 +319,41 @@ pub(crate) fn record_load(
         {
             record.loaded_builds.insert(LoadedPart::Application, *application);
         }
+    }
 
-        // Parameters alone leave the group keys in the device as they are, which
-        // need not be those of the project any more.
-        let is_group_key = |credential: &CredentialCommitment| credential.id.kind == KeyKind::GroupKey;
-        let kept: Vec<_> = record.loaded_credentials.drain(..).filter(is_group_key).collect();
+    // A part that was not loaded leaves its keys in the device as they are,
+    // which need not be those of the project any more.
+    let parts = loaded_parts(options);
+    let is_written = |credential: &CredentialCommitment| match part_of(credential.id.kind) {
+        Some(part) => parts.contains(&part),
+        None => completed && options.intersects(DownloadOptions::APPLICATION),
+    };
+    let written = credentials.into_iter().filter(is_written);
 
-        record.loaded_credentials = if writes_group_keys {
-            credentials
-        } else {
-            credentials.into_iter().filter(|credential| !is_group_key(credential)).chain(kept).collect()
-        };
-        record.loaded_credentials.sort_by(|a, b| a.id.cmp(&b.id));
+    if completed {
+        let left = record.loaded_credentials.drain(..).filter(|old| !is_written(old)).collect::<Vec<_>>();
+        record.loaded_credentials = written.chain(left).collect();
+    } else {
+        for exposed in written {
+            if record.loaded_credentials.iter().all(|old| old.id != exposed.id) {
+                record.loaded_credentials.push(exposed);
+            }
+        }
+    }
+
+    // Commitments stay ordered by key, as every record keeps them.
+    record.loaded_credentials.sort_by(|a, b| a.id.cmp(&b.id));
+}
+
+/// The part of a load that writes the keys of `kind`. The other keys belong to
+/// the device and not to what is loaded into it.
+fn part_of(kind: KeyKind) -> Option<LoadedPart> {
+    match kind {
+        KeyKind::GroupKey => Some(LoadedPart::GroupCommunication),
+        KeyKind::BackboneKey | KeyKind::DeviceAuthenticationCode | KeyKind::IpPasswordHash => {
+            Some(LoadedPart::MediumConfiguration)
+        }
+        KeyKind::Fdsk | KeyKind::ToolKey | KeyKind::AccessKey | KeyKind::TunnellingKey => None,
     }
 }
 
@@ -378,11 +387,13 @@ pub(crate) fn record_import(
         record.loaded_builds.insert(part, if is_known { *digest } else { DeviceProgrammingRecord::UNKNOWN_BUILD });
     }
 
-    // Without its last group communication the device may still have older
-    // keys, which nobody knows here.
-    if record.communication_part_loaded {
-        record.loaded_credentials = credentials;
-    }
+    // Without the last load of a part the device may still have older keys in
+    // it, which nobody knows here.
+    let is_known = |credential: &CredentialCommitment| match part_of(credential.id.kind) {
+        Some(LoadedPart::MediumConfiguration) => record.medium_config_loaded,
+        _ => record.communication_part_loaded,
+    };
+    record.loaded_credentials = credentials.into_iter().filter(is_known).collect();
 }
 
 /// Update `record` after an unload with `options`: the unloaded parts are
@@ -393,11 +404,12 @@ pub(crate) fn record_unload(record: &mut DeviceProgrammingRecord, options: Downl
             record.loaded_builds.remove(&part);
         }
 
-        record.loaded_credentials.clear();
+        record.loaded_credentials.retain(|old| part_of(old.id.kind) == Some(LoadedPart::MediumConfiguration));
     }
 
     if options.intersects(DownloadOptions::NETWORK_CONFIGURATION) {
         record.loaded_builds.remove(&LoadedPart::MediumConfiguration);
+        record.loaded_credentials.retain(|old| part_of(old.id.kind) != Some(LoadedPart::MediumConfiguration));
         record.individual_address = None;
     }
 }
@@ -510,6 +522,33 @@ mod tests {
 
         record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, true, &digests(1, 1, 1), carried);
         assert!(record.loaded_credentials.contains(&light), "now it has the new one");
+    }
+
+    #[test]
+    fn a_backbone_key_is_on_record_with_the_load_that_writes_it() {
+        use zweidraehte_project::{KeyId, KeyScope};
+
+        let key = |value| CredentialCommitment {
+            id: KeyId { kind: KeyKind::BackboneKey, scope: KeyScope::IpBackbone },
+            epoch: None,
+            commitment: [value; 32],
+        };
+        let mut record = loaded();
+        let mut load = |options, completed, value| {
+            record_load(&mut record, ADDRESS, options, completed, &digests(1, 2, 3), vec![key(value)]);
+            record.loaded_credentials.clone()
+        };
+
+        assert_eq!(load(DownloadOptions::MEDIUM_CONFIGURATION, true, 1), [key(1)]);
+        assert_eq!(load(DownloadOptions::GROUP_COMMUNICATION, true, 2), [key(1)], "that part has no such key");
+        assert_eq!(load(DownloadOptions::MEDIUM_CONFIGURATION, false, 2), [key(1)], "it may still have the old one");
+        assert_eq!(load(DownloadOptions::APPLICATION, true, 2), [key(2)]);
+
+        // An unloaded application leaves the settings of the network.
+        record_unload(&mut record, DownloadOptions::APPLICATION);
+        assert_eq!(record.loaded_credentials, [key(2)]);
+        record_unload(&mut record, DownloadOptions::NETWORK_CONFIGURATION);
+        assert_eq!(record.loaded_credentials, []);
     }
 
     #[test]

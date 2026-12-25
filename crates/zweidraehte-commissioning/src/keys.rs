@@ -331,6 +331,9 @@ impl<'a> KeyResolver<'a> {
                     .map(|key| SecretBytes::new(key.as_slice()))
             })
             .flatten();
+        // It may be from before a change, as with group keys.
+        let is_old = imported_backbone != backbone_key && is_retired(source, &backbone_id, imported_backbone.as_ref())?;
+        let imported_backbone = imported_backbone.filter(|_| !is_old);
         merge_imported_secret(&mut backbone_key, imported_backbone, backbone_id, provenance, "IP Secure backbone key")?;
 
         if routing_secure && backbone_key.is_none() {

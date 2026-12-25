@@ -1637,7 +1637,9 @@ impl Form {
             if key.is_removable() && small_button(ui, icons::DELETE, &(texts().remove_named)(label)).clicked() {
                 wanted = Some(Request::RemoveKey(key.clone()));
             }
-            if key.is_replaceable() && small_button(ui, icons::ENTER, &(texts().replace_named)(label)).clicked() {
+            if *key != EditableKey::BackboneKey
+                && small_button(ui, icons::ENTER, &(texts().replace_named)(label)).clicked()
+            {
                 wanted = Some(Request::EnterKey { key: key.clone(), replaces: true });
             }
             if small_button(ui, icons::COPY, &(texts().copy_named)(label)).clicked()

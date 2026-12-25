@@ -117,6 +117,14 @@ pub enum Error {
         source: Box<Error>,
     },
 
+    /// `device` is reached over KNXnet/IP routing and would get another key for
+    /// it. Nothing was written.
+    #[error(
+        "`{device}` cannot be given the new backbone key over KNXnet/IP routing: it uses the key at once, and would \
+         no longer understand the rest of the download. Connect to `{device}` itself, or to its KNX line"
+    )]
+    BackboneKeyOverRouting { device: ProjectDeviceId },
+
     #[error("the shared project store lock is poisoned")]
     ProjectStorePoisoned,
 
