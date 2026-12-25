@@ -30,9 +30,9 @@ use crate::dialog::{Question, Reason, ask};
 use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::files::FilePicker;
-use crate::group_keys::{Consequences, secured_nets};
 use crate::home::project_name;
 use crate::icons::{self, Icon};
+use crate::key_change::{Consequences, secured_nets};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
 use crate::navigation::{History, Item, Place, View};
@@ -1014,14 +1014,23 @@ impl Workspace {
         if let Some((device, serial)) = serial {
             self.edit(&device, Change::Text(TextField::SerialNumber, serial), None);
         }
-        if let Some(net) = form.replaced_group_key() {
-            self.offer_group_key(net.clone());
+        if let Some(key) = form.replaced_key() {
+            self.offer_new_key(key);
         }
     }
 
-    /// Offer to program the devices that need the new key of `net`.
-    fn offer_group_key(&mut self, net: NetId) {
-        match Consequences::of(&self.session, &BTreeSet::from([net])) {
+    /// Offer to program the devices that share `key`, which is a new one.
+    fn offer_new_key(&mut self, key: &EditableKey) {
+        let consequences = match key {
+            EditableKey::GroupKey { net, .. } => {
+                Consequences::of_group_keys(&self.session, &BTreeSet::from([net.clone()]))
+            }
+            EditableKey::BackboneKey => Consequences::of_backbone_key(&self.session),
+            // No other key is shared by devices.
+            _ => return,
+        };
+
+        match consequences {
             Ok(mut consequences) => {
                 if let Some(command) = consequences.command.take() {
                     self.dialog = Some(Dialog::Operate { command, question: consequences.after() });
@@ -1037,7 +1046,7 @@ impl Workspace {
             return;
         }
 
-        match Consequences::of(&self.session, &nets) {
+        match Consequences::of_group_keys(&self.session, &nets) {
             Ok(consequences) => {
                 let question = consequences.before(nets.len());
                 self.dialog = Some(Dialog::RenewGroupKeys { nets, question });
@@ -1056,7 +1065,7 @@ impl Workspace {
 
         // What has to be programmed is found out first: once the keys are
         // replaced, an error would leave them there with nothing to follow.
-        let renewed = Consequences::of(&self.session, nets).and_then(|consequences| {
+        let renewed = Consequences::of_group_keys(&self.session, nets).and_then(|consequences| {
             let editor = self.session.editor_mut();
             editor.renew_group_keys(nets).map_err(|error| error_message(&error))?;
 

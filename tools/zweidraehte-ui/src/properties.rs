@@ -32,10 +32,10 @@ use crate::contents::{
 use crate::data_types::{self, Chosen, DataTypePicker};
 use crate::details;
 use crate::functions;
-use crate::group_keys::secured_nets;
 use crate::home::project_name;
 use crate::icons;
 use crate::interfaces;
+use crate::key_change::secured_nets;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::network::{self, IpField, IpService, LineField};
@@ -1637,9 +1637,7 @@ impl Form {
             if key.is_removable() && small_button(ui, icons::DELETE, &(texts().remove_named)(label)).clicked() {
                 wanted = Some(Request::RemoveKey(key.clone()));
             }
-            if *key != EditableKey::BackboneKey
-                && small_button(ui, icons::ENTER, &(texts().replace_named)(label)).clicked()
-            {
+            if small_button(ui, icons::ENTER, &(texts().replace_named)(label)).clicked() {
                 wanted = Some(Request::EnterKey { key: key.clone(), replaces: true });
             }
             if small_button(ui, icons::COPY, &(texts().copy_named)(label)).clicked()

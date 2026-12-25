@@ -1,12 +1,14 @@
-//! New keys for group addresses that are in use, and what has to follow.
+//! New keys in place of those that several devices share, and what has to follow.
 //!
-//! A device has one key for each group address. It cannot understand the old and
-//! the new one at a time, so a change cuts it off from the others until all of
-//! them are programmed. Whoever asks for new keys is told that beforehand, and
-//! who else has to get them, and the devices are programmed right away.
+//! A device has one key for each group address, and one for secure routing. It
+//! cannot understand the old and the new one at a time, so a change cuts it off
+//! from the others until all of them are programmed. Whoever wants new keys is
+//! told that, and who else has to get them, and the devices can be programmed
+//! right away.
 
 use std::collections::BTreeSet;
 
+use zweidraehte_editor::keys::KeyHolders;
 use zweidraehte_editor::worker::ProgrammingOperation;
 use zweidraehte_editor::{Session, error_message};
 use zweidraehte_project::{NetId, NetSecurityPolicy, ProjectDeviceId};
@@ -39,7 +41,7 @@ pub fn is_secured(session: &Session, net: &NetId) -> bool {
     )
 }
 
-/// What new keys for some group addresses lead to.
+/// What new keys lead to.
 pub struct Consequences {
     /// Programs the devices that can be programmed. `None` without one.
     pub command: Option<Command>,
@@ -47,10 +49,21 @@ pub struct Consequences {
 }
 
 impl Consequences {
-    pub fn of(session: &Session, nets: &BTreeSet<NetId>) -> Result<Self, String> {
-        let project = session.editor().project();
+    pub fn of_group_keys(session: &Session, nets: &BTreeSet<NetId>) -> Result<Self, String> {
         let holders = session.editor().group_key_holders(nets).map_err(|error| error_message(&error))?;
 
+        Ok(Self::of(session, holders, None))
+    }
+
+    pub fn of_backbone_key(session: &Session) -> Result<Self, String> {
+        let holders = session.editor().backbone_key_holders().map_err(|error| error_message(&error))?;
+
+        Ok(Self::of(session, holders, Some(texts().backbone_key_needs_own_way)))
+    }
+
+    /// `condition` is what the programming needs, where it needs anything.
+    fn of(session: &Session, holders: KeyHolders, condition: Option<&str>) -> Self {
+        let project = session.editor().project();
         let devices = |ids: &mut dyn Iterator<Item = &ProjectDeviceId>| -> Vec<String> {
             ids.map(|id| label_of_device(project, id)).collect()
         };
@@ -66,15 +79,16 @@ impl Consequences {
             (texts().new_keys_by_hand, senders.collect()),
         ];
         let reasons = reasons.into_iter().filter(|(_, list)| !list.is_empty());
-        let reasons = reasons.map(|(text, list)| Reason { text: text.to_owned(), list }).collect();
+        let condition = condition.filter(|_| !holders.devices.is_empty()).map(|text| (text, Vec::new()));
+        let reasons = reasons.chain(condition).map(|(text, list)| Reason { text: text.to_owned(), list }).collect();
 
         let program = Task::Program(ProgrammingOperation::Partial);
         let command = (!holders.devices.is_empty()).then_some(Command::Devices(program, holders.devices));
 
-        Ok(Self { command, reasons })
+        Self { command, reasons }
     }
 
-    /// The question before `count` keys are replaced with random ones.
+    /// The question before `count` group keys are replaced with random ones.
     pub fn before(self, count: usize) -> Question {
         let yes = if self.command.is_some() { texts().replace_and_program } else { texts().replace };
         let first = Reason { text: (texts().makes_new_group_keys)(count), list: Vec::new() };

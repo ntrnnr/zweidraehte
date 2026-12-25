@@ -538,6 +538,7 @@ pub const TEXTS: Texts = Texts {
     replaces_password: "The device keeps its existing password until it is programmed again. This cannot be undone.",
     replaces_tool_key: "The device keeps its existing key until it is programmed again. The existing key is then deleted, so an older copy of the project can no longer access the device.",
     replaces_group_key: "Devices with the previous key and devices with the new key cannot communicate with each other. All devices linked to this group address have to be programmed.",
+    replaces_backbone_key: "Devices with the previous key and devices with the new key cannot communicate with each other over secure routing. All devices that use secure routing have to be programmed. Software that uses it requires a newly exported keyring.",
     replaces_group_keys: "Replace group keys?",
     makes_new_group_keys: |count| match count {
         1 => "A new random key will be generated for one group address.".to_owned(),
@@ -547,6 +548,7 @@ pub const TEXTS: Texts = Texts {
     new_keys_wait: "The following devices have not been programmed with their current individual address. They will receive the new keys only when they are programmed:",
     new_keys_by_keyring: "Software that uses the interfaces of the following devices requires a newly exported keyring:",
     new_keys_by_hand: "The new keys must be entered separately for the following external senders:",
+    backbone_key_needs_own_way: "The key cannot be transferred over KNXnet/IP routing. Each device must be reachable through its own tunnel, by a direct IP connection or from its KNX line. Otherwise it is not programmed and keeps the previous key.",
     replace_and_program: "Replace and program",
     replaced_group_keys: |count| match count {
         1 => "One group key has been replaced.".to_owned(),

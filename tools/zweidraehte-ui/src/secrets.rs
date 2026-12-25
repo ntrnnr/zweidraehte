@@ -13,15 +13,15 @@ use zweidraehte_editor::keyring::KeyringImportSummary;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::{Session, error_message};
 use zweidraehte_project::{
-    IpServiceSecurity, KeyEpoch, Medium, NetId, ProjectDevice, ProjectDeviceId, SpelledCredential, format_serial,
-    parse_fdsk, parse_password, random_key,
+    IpServiceSecurity, KeyEpoch, Medium, ProjectDevice, ProjectDeviceId, SpelledCredential, format_serial, parse_fdsk,
+    parse_password, random_key,
 };
 
 use crate::certificates;
 use crate::contents::{label_of, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
-use crate::group_keys;
 use crate::icons;
+use crate::key_change::is_secured;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::operations::label_of_devices;
@@ -71,9 +71,7 @@ impl StoredKeys {
             Err(error) => self.problem = Some(error_message(&error)),
         }
 
-        let can_be_pending =
-            |key: &&EditableKey| matches!(key, EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. });
-        self.pending = self.keys.iter().map(|(key, _)| key).find(can_be_pending).and_then(|key| {
+        self.pending = self.keys.iter().map(|(key, _)| key).find(|key| is_only_for_tools(key)).and_then(|key| {
             // If the file cannot be read, that is said above.
             let devices = session.editor().devices_with_other_key(key).unwrap_or_default();
             (!devices.is_empty()).then(|| (key.clone(), devices))
@@ -86,8 +84,8 @@ impl StoredKeys {
         let (_, devices) = self.pending.as_ref().filter(|(pending, _)| pending == key)?;
 
         Some(match key {
-            EditableKey::GroupKey { .. } => (texts().still_have_previous)(&label_of_devices(session, devices)),
-            _ => texts().written_on_download.to_owned(),
+            EditableKey::DeviceToolKey(_) => texts().written_on_download.to_owned(),
+            _ => (texts().still_have_previous)(&label_of_devices(session, devices)),
         })
     }
 
@@ -133,7 +131,7 @@ pub fn keys_of(session: &Session, item: &Item) -> Vec<KeyRow> {
             // The present key is always the one that is meant, whatever the epoch.
             let key = EditableKey::GroupKey { net: id.clone(), epoch: KeyEpoch(1) };
 
-            vec![KeyRow::new(key, texts().group_key, group_keys::is_secured(session, id), texts().made_on_save)]
+            vec![KeyRow::new(key, texts().group_key, is_secured(session, id), texts().made_on_save)]
         }
 
         Item::Device(id) => project.devices.get(id).map(|device| keys_of_device(session, device)).unwrap_or_default(),
@@ -176,6 +174,12 @@ fn keys_of_device(session: &Session, device: &ProjectDevice) -> Vec<KeyRow> {
 // ================================================================================
 // Entering a key
 // ================================================================================
+
+/// Whether nobody ever types `key` into anything but a tool. Such a key can be
+/// made up, and a device gets it with a load.
+fn is_only_for_tools(key: &EditableKey) -> bool {
+    matches!(key, EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. } | EditableKey::BackboneKey)
+}
 
 /// The dialog for one key.
 pub struct KeyForm {
@@ -240,8 +244,9 @@ impl KeyForm {
             EditableKey::AccessKey(_) => texts().replaces_access_key,
             EditableKey::DeviceToolKey(_) => texts().replaces_tool_key,
             EditableKey::GroupKey { .. } => texts().replaces_group_key,
+            EditableKey::BackboneKey => texts().replaces_backbone_key,
             EditableKey::AuthenticationCode(_) | EditableKey::IpPassword { .. } => texts().replaces_password,
-            _ => texts().replaces_certificate,
+            EditableKey::DeviceFdsk(_) | EditableKey::Certificate(_) => texts().replaces_certificate,
         };
 
         self.replaces.then_some(warning)
@@ -268,9 +273,7 @@ impl KeyForm {
                 input.request_focus();
             }
 
-            // Nobody has to think of a key that only tools ever use.
-            let can_generate = matches!(self.key, EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. });
-            if can_generate && ui.button(format!("{}  {}", icons::KEY, texts().generate)).clicked() {
+            if is_only_for_tools(&self.key) && ui.button(format!("{}  {}", icons::KEY, texts().generate)).clicked() {
                 match random_key() {
                     Ok(key) => self.text = key.iter().map(|octet| format!("{octet:02X}")).collect(),
                     Err(error) => self.problem = Some(error.to_string()),
@@ -307,12 +310,9 @@ impl KeyForm {
         self.problem.is_none()
     }
 
-    /// The group address whose key this one replaces, if it is one of those.
-    pub fn replaced_group_key(&self) -> Option<&NetId> {
-        match &self.key {
-            EditableKey::GroupKey { net, .. } => self.replaces.then_some(net),
-            _ => None,
-        }
+    /// The key, if it takes the place of another.
+    pub fn replaced_key(&self) -> Option<&EditableKey> {
+        self.replaces.then_some(&self.key)
     }
 
     /// The device that gets its serial number from the certificate, and that

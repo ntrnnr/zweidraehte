@@ -538,6 +538,7 @@ pub const TEXTS: Texts = Texts {
     replaces_password: "Das Gerät behält sein bisheriges Passwort, bis es erneut programmiert wird. Dies kann nicht rückgängig gemacht werden.",
     replaces_tool_key: "Das Gerät behält seinen bisherigen Schlüssel, bis es erneut programmiert wird. Danach wird der bisherige Schlüssel gelöscht. Mit einer älteren Kopie des Projekts ist das Gerät dann nicht mehr erreichbar.",
     replaces_group_key: "Geräte mit dem bisherigen und Geräte mit dem neuen Schlüssel können nicht miteinander kommunizieren. Alle Geräte, die mit dieser Gruppenadresse verknüpft sind, müssen programmiert werden.",
+    replaces_backbone_key: "Geräte mit dem bisherigen und Geräte mit dem neuen Schlüssel können über gesichertes Routing nicht miteinander kommunizieren. Alle Geräte, die gesichertes Routing verwenden, müssen programmiert werden. Software, die es verwendet, benötigt einen neu exportierten Schlüsselbund.",
     replaces_group_keys: "Gruppenschlüssel ersetzen?",
     makes_new_group_keys: |count| match count {
         1 => "Für eine Gruppenadresse wird ein neuer zufälliger Schlüssel erzeugt.".to_owned(),
@@ -547,6 +548,7 @@ pub const TEXTS: Texts = Texts {
     new_keys_wait: "Die folgenden Geräte wurden noch nicht mit ihrer aktuellen physikalischen Adresse programmiert. Sie erhalten die neuen Schlüssel erst beim Programmieren:",
     new_keys_by_keyring: "Software, die die Schnittstellen der folgenden Geräte verwendet, benötigt einen neu exportierten Schlüsselbund:",
     new_keys_by_hand: "Für die folgenden externen Sender müssen die neuen Schlüssel separat eingetragen werden:",
+    backbone_key_needs_own_way: "Der Schlüssel kann nicht über KNXnet/IP-Routing übertragen werden. Jedes Gerät muss über seinen eigenen Tunnel, eine direkte IP-Verbindung oder von seiner KNX-Linie aus erreichbar sein. Andernfalls wird es nicht programmiert und behält den bisherigen Schlüssel.",
     replace_and_program: "Ersetzen und programmieren",
     replaced_group_keys: |count| match count {
         1 => "Ein Gruppenschlüssel wurde ersetzt.".to_owned(),

@@ -33,7 +33,10 @@ use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::{IpAssignment, KeyEpoch, LoadedPart, Medium, NetId, NetSecurityPolicy, ProjectDeviceId};
+use zweidraehte_project::{
+    CredentialCommitment, DeviceProgrammingRecord, IpAssignment, KeyEpoch, KeyKind, KeyMaterialSource, LoadedPart,
+    Medium, NetId, NetSecurityPolicy, ProjectDeviceId, ProjectEvent, ProjectStore,
+};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
@@ -2304,6 +2307,56 @@ fn a_line_routes_securely_only_if_its_routers_can() {
     choose(&mut harness, "Routing", "Secured");
     harness.get_by_label("Backbone key");
     assert!(source_of(&mut harness).contains("ip_routing secure"));
+}
+
+/// The router that has the previous key is named, and is programmed only once
+/// that is wanted.
+#[test]
+fn a_backbone_key_is_replaced_and_its_routers_are_offered_for_programming() {
+    let project = networked_house();
+    let mut harness = ip_device(&project);
+    show_section(&mut harness, "IP");
+    choose(&mut harness, "IP address assignment", "Automatic (DHCP)");
+    harness.state_mut().editor_mut().set_data_secure(&actuator(), "", true).expect("the product has it");
+    show_topology(&mut harness);
+    select(&mut harness, "1 house");
+    select(&mut harness, "1.0 backbone");
+    show_section(&mut harness, "Security");
+    choose(&mut harness, "Routing", "Secured");
+    harness.state_mut().editor_mut().save(None).expect("the save makes the keys");
+
+    // As a load leaves it.
+    let store = ProjectStore::open(&project.path).expect("the project opens");
+    let keys = store.keys().expect("it has keys").list().expect("they read").into_iter();
+    let backbone_key = keys.filter(|key| key.id.kind == KeyKind::BackboneKey);
+    let record = DeviceProgrammingRecord {
+        individual_address_loaded: true,
+        individual_address: Some([0x10, 100]),
+        loaded_credentials: backbone_key.filter_map(|key| CredentialCommitment::from_metadata(&key)).collect(),
+        ..Default::default()
+    };
+    assert_eq!(record.loaded_credentials.len(), 1);
+    let mut writer = store.into_writer().expect("nobody else writes");
+    writer.begin_mutation().expect("the state can be written");
+    let event = ProjectEvent::RecordProgrammingState { device: "actuator".into(), record };
+    writer.record(event).expect("it is recorded");
+    drop(writer);
+
+    select(&mut harness, "1.3 attic");
+    select(&mut harness, "1.0 backbone");
+    show_section(&mut harness, "Security");
+    assert!(!has_text(&harness, "Still using the previous key"));
+    press(&mut harness, "Replace: Backbone key");
+    assert!(has_text(&harness, "over secure routing"));
+    harness.get_by_role_and_label(Role::Button, &format!("{}  Generate", icons::KEY)).click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Replace").click();
+    harness.run();
+
+    assert!(has_text(&harness, "Transfer the new key?"));
+    assert!(has_text(&harness, "Each device must be reachable through its own tunnel"));
+    press(&mut harness, "Cancel");
+    assert!(has_text(&harness, "Still using the previous key: 1.0.100 Actuator"));
 }
 
 #[test]

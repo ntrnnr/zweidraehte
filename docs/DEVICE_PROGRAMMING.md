@@ -1745,8 +1745,6 @@ part of undo.
   files or in a pasted image. No device has to be there for them. The table
   "Device certificates" of the project lists all, with the device of each.
 - Certificates, BCU keys, authentication codes and passwords can be replaced.
-  The backbone key cannot, since the routers that have it could no longer
-  understand each other.
 - A tool key can be replaced with one that is typed or generated. The device is
   then shown as one to be programmed, and gets the new key with its next
   download, whatever else that loads. Until then `keys.toml` has the old key
@@ -1760,6 +1758,16 @@ part of undo.
   the new keys in another way: devices that were not programmed at their present
   address yet, software that uses an interface, and external senders. The group
   address names the devices that still have the previous key.
+- The backbone key can be replaced by one that is typed or generated. A question
+  then names the devices with secured routing and offers to program them, and the
+  line names those that still have the previous key. Such a device uses the new
+  key as soon as it is written, and not only after its restart, so it cannot be
+  given the key over KNXnet/IP routing: the rest of the download would no longer
+  reach it. A download that would try is refused before it writes anything. Each
+  router has to be reached through its own tunnel, by direct IP, or from its KNX
+  line. Until the last one has the new key, `keys.toml` has the old one under
+  `retired_backbone_key`. A keyring that was exported before the change no longer
+  fits for secure routing.
 - The project has buttons that import and export a keyring (`.knxkeys`). They
   need a saved project.
 
