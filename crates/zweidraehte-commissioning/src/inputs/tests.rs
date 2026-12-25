@@ -315,7 +315,7 @@ fn bcu1_and_unknown_masks_keep_serial_metadata_without_selecting_serial_manageme
 }
 
 #[test]
-fn missing_credentials_and_tool_key_generation_are_typed() {
+fn a_tool_key_is_generated_whether_or_not_the_certificate_is_known() {
     let (_directory, mut inputs) =
         secure_inputs(BatchSelection::Selected, ProjectTask::Load(DownloadOptions::INDIVIDUAL_ADDRESS));
 
@@ -323,8 +323,13 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
 
     inputs.keyring = Some(Keyring::new("fixture".into(), "test".into(), "test".into()));
 
-    assert!(matches!(inputs.plan(), Err(Error::ProjectSetup(ProjectSetupRequirement::ManagementCredential { device }))
-        if device == ProjectDeviceId::new("receiver").expect("literal is an identifier")));
+    let generation = ProjectSetupRequirement::GenerateToolKey {
+        device: ProjectDeviceId::new("receiver").expect("literal is an identifier"),
+    };
+
+    // The load asks for the certificate once it has the serial number.
+    let plan = inputs.plan().expect("the device is planned without its certificate");
+    assert!(inputs.requirements(&plan).contains(&generation));
 
     inputs.keyring = Some(
         inputs
@@ -335,9 +340,7 @@ fn missing_credentials_and_tool_key_generation_are_typed() {
     );
     let plan = inputs.plan().expect("FDSK permits initial commissioning");
 
-    assert!(inputs.requirements(&plan).contains(&ProjectSetupRequirement::GenerateToolKey {
-        device: ProjectDeviceId::new("receiver").expect("literal is an identifier")
-    }));
+    assert!(inputs.requirements(&plan).contains(&generation));
 }
 
 /// An installation that imported a project has seen every device's package.

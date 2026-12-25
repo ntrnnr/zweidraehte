@@ -2795,6 +2795,20 @@ fn load_without_an_fdsk(
     state: DeviceProgrammingState,
     callbacks: &mut impl LoadCallbacks,
 ) -> LoadOutcome {
+    let keys = ResolvedKeyMaterial::default().with_serial_number(SERIAL);
+
+    load_under_the_tool_key(keys, options, network, target, state, callbacks)
+}
+
+/// The same with what `keys` say of the device besides its tool key.
+fn load_under_the_tool_key(
+    keys: ResolvedKeyMaterial,
+    options: DownloadOptions,
+    network: &mut impl NetworkConfiguration,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+    callbacks: &mut impl LoadCallbacks,
+) -> LoadOutcome {
     let catalog = catalog("", "");
     let product = ProductData::from_mtxml_str(
         &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
@@ -2803,10 +2817,8 @@ fn load_without_an_fdsk(
     .bind_master_data(Arc::clone(&catalog))
     .expect("fixture document binds");
 
-    let keys = ResolvedKeyMaterial::default()
-        .with_serial_number(SERIAL)
-        .with_tool_key(TOOL_KEY)
-        .with_application_security(SecurityConfig::new(Vec::new(), Vec::new(), Vec::new()));
+    let keys =
+        keys.with_tool_key(TOOL_KEY).with_application_security(SecurityConfig::new(Vec::new(), Vec::new(), Vec::new()));
     let configured = Device::new(
         &product,
         InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
@@ -2924,6 +2936,38 @@ fn a_new_device_without_a_certificate_on_file_is_addressed_under_the_one_the_cal
     // The address session ran under the FDSK and left the project's key.
     assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
     assert!(target.calls.contains(&"tool key 70".to_owned()), "{:?}", target.calls);
+}
+
+/// A project knows a device by its tool key alone where it was planned, but
+/// never loaded. The device says its serial number, found by its programming
+/// button or at its address, and that finds the certificate.
+#[test]
+fn a_device_whose_serial_number_is_unknown_is_secured_by_the_number_it_reports() {
+    let application = DownloadOptions::APPLICATION;
+
+    for options in [application, application | DownloadOptions::INDIVIDUAL_ADDRESS] {
+        let mut network = Network {
+            programming: vec![FACTORY],
+            programming_serial: Some(SERIAL),
+            sync_keys: vec![FDSK],
+            ..Default::default()
+        };
+        let mut target = secure_target(false, Some(FDSK));
+        let mut holder = Certified::holding(Some(FDSK), true);
+        let outcome = load_under_the_tool_key(
+            ResolvedKeyMaterial::default(),
+            options,
+            &mut network,
+            &mut target,
+            Default::default(),
+            &mut holder,
+        );
+        outcome.result.expect("the secured download completes");
+
+        assert_eq!(holder.asked, [SERIAL]);
+        assert_eq!(outcome.state.serial_number, Some(SERIAL));
+        assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+    }
 }
 
 #[test]

@@ -83,12 +83,8 @@ impl<'a> KeyResolver<'a> {
         let Self { source, keyring } = *self;
         let intent = device.security_intent();
 
-        let (material, keyring_device) =
+        let (mut material, keyring_device) =
             self.management_keys(intent.serial_number, device.individual_address(), device_id)?;
-        if data_secure_enabled && material.serial_number().is_none() {
-            return Err(ProjectSetupRequirement::DeviceSerial { device: device_id.clone() }.into());
-        }
-
         let mut provenance = material.provenance().to_vec();
 
         let mut resolved_groups = BTreeMap::new();
@@ -179,8 +175,18 @@ impl<'a> KeyResolver<'a> {
 
         let ip_secure_management =
             device.topology().ip.as_ref().is_some_and(|configuration| configuration.security.is_some());
-        if (data_secure_enabled || ip_secure_management) && material.tool_key().is_none() && material.fdsk().is_none() {
-            return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
+        if material.tool_key().is_none() {
+            if !data_secure_enabled && ip_secure_management && material.fdsk().is_none() {
+                return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
+            }
+
+            // A device to be secured that nothing is known of yet, neither its
+            // serial number nor its certificate, says its serial number itself.
+            // The load then takes the certificate that the project has for
+            // that number, or asks for it. The key it installs is made here.
+            if data_secure_enabled || ip_secure.is_some() {
+                material = material.requiring_tool_key_generation();
+            }
         }
 
         let mut material = material.with_secured_groups(resolved_groups).with_provenance(provenance);
@@ -601,8 +607,10 @@ mod tests {
             KeyResolver::new(source).material(&device(&configuration()), &button, &net_ids(), &[], true)
         };
 
-        // The one there is belongs to another device.
-        assert!(resolve(&source).is_err());
+        // The one there is belongs to another device. The load asks for its own.
+        let resolved = resolve(&source).expect("the load can ask for the certificate");
+        assert_eq!(resolved.fdsk(), None);
+        assert!(resolved.needs_tool_key_generation());
 
         let serial = KeyScope::SerialNumber([0, 0xFA, 0, 0, 0, 1]);
         source.add(serial, KeyKind::Fdsk, [0x77; 16], KeyOrigin::DeviceLabel);
@@ -612,6 +620,25 @@ mod tests {
 
         source.add(KeyScope::Device("button".into()), KeyKind::Fdsk, FDSK, KeyOrigin::DeviceLabel);
         assert_eq!(resolve(&source).expect("its own comes first").fdsk(), Some(&FDSK));
+    }
+
+    /// As a project has it that planned the device, but never loaded it.
+    #[test]
+    fn a_secured_device_can_be_planned_without_its_serial_number() {
+        let button = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let mut configuration = configuration();
+        configuration.security.serial_number = None;
+
+        let mut source = project_source();
+        source.0.retain(|record| record.metadata.id.kind != KeyKind::Fdsk);
+        source.add(KeyScope::Device("button".into()), KeyKind::ToolKey, [0x22; 16], KeyOrigin::Imported);
+
+        let resolved = KeyResolver::new(&source)
+            .material(&device(&configuration), &button, &net_ids(), &[], true)
+            .expect("the device says its serial number itself");
+        assert_eq!(resolved.serial_number(), None);
+        assert!(!resolved.needs_tool_key_generation());
+        assert!(resolved.application_security().is_some());
     }
 
     #[test]

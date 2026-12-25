@@ -51,7 +51,7 @@ pub enum ProjectSetupRequirement {
     InitializeProject,
     #[error("project keys/state require explicit recovery before programming")]
     RecoverProject,
-    #[error("Data Secure device `{device}` needs a serial from project.knx, its FDSK label, or the ETS keyring")]
+    #[error("the serial number of Data Secure device `{device}` is unknown")]
     DeviceSerial { device: ProjectDeviceId },
     #[error("secure programming of `{device}` requires a tool key or FDSK")]
     ManagementCredential { device: ProjectDeviceId },

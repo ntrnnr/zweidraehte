@@ -869,13 +869,16 @@ fn a_device_access_key_wins_over_the_projects_and_a_granted_key_is_kept() {
     // So is a certificate the operator supplied: the device answered
     // under its FDSK, which the project then holds for it.
     let fdsk = [0xF0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 0x0F];
-    session.persist_supplied_fdsk(&id, &fdsk).expect("kept");
+    let own_serial = [0, 0xFA, 0, 0, 0, 1];
+    session.persist_supplied_fdsk(&id, Some(own_serial), &fdsk).expect("kept");
     session
         .inspect(|store| {
             let keys = store.keys().expect("initialized keys");
             let id = KeyId { scope: KeyScope::Device("receiver".into()), kind: KeyKind::Fdsk };
 
-            assert_eq!(keys.read(&id, None).expect("key reads").expect("key exists").value.as_slice(), fdsk);
+            let kept = keys.read(&id, None).expect("key reads").expect("key exists");
+            assert_eq!(kept.value.as_slice(), fdsk);
+            assert_eq!(kept.embedded_serial, Some(own_serial), "it is kept as the label spells it");
         })
         .expect("store");
 
@@ -935,7 +938,7 @@ fn a_replacement_is_recorded_with_its_new_tool_key_and_its_own_certificate() {
     let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
 
     // The project holds the predecessor's certificate.
-    session.persist_supplied_fdsk(&id, &[0x11; 16]).expect("the old certificate is kept");
+    session.persist_supplied_fdsk(&id, None, &[0x11; 16]).expect("the old certificate is kept");
 
     let journal = session.inspect(|store| store.state().cloned()).expect("store").expect("initialized state");
     let plan = ProjectPlanner::new(&fixture.project, &fixture.products)
@@ -958,7 +961,7 @@ fn a_replacement_is_recorded_with_its_new_tool_key_and_its_own_certificate() {
     persistence::record_outcome(&session.store, &plan.devices()[0], &outcome).expect("journaled");
 
     // Its certificate replaces the predecessor's.
-    session.persist_supplied_fdsk(&id, &[0x66; 16]).expect("the new certificate is kept");
+    session.persist_supplied_fdsk(&id, None, &[0x66; 16]).expect("the new certificate is kept");
 
     let tool_key = KeyId { scope: KeyScope::Device(id.to_string()), kind: KeyKind::ToolKey };
     let fdsk = KeyId { scope: KeyScope::Device(id.to_string()), kind: KeyKind::Fdsk };

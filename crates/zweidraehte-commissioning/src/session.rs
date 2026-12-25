@@ -22,7 +22,7 @@ use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
     KeyId, KeyKind, KeyMaterialSource, KeyOrigin, KeyScope, KeyStoreError, Medium, ProjectDeviceId, ProjectEvent,
-    ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity, format_serial,
+    ProjectKeys, ProjectStore, ProjectWriter, SenderIdentity, encode_fdsk_label, format_serial,
 };
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_util::secret::SecretBytes;
@@ -549,7 +549,7 @@ impl ProjectCommissioningSession {
         }
 
         if let Some(fdsk) = outcome.supplied_fdsk.as_ref().and_then(|fdsk| fdsk.key16_ref().ok()) {
-            self.persist_supplied_fdsk(id, fdsk)?;
+            self.persist_supplied_fdsk(id, outcome.state.serial_number, fdsk)?;
         }
 
         self.persist_coupler_lengths(&outcome.coupler_lengths)?;
@@ -593,20 +593,23 @@ impl ProjectCommissioningSession {
         Ok(keys.read(&id, None)?.map(|record| record.value.key16()).transpose().map_err(KeyStoreError::from)?)
     }
 
-    /// Store the operator-supplied FDSK after the device authenticates with it. The
-    /// same key can be used after a future factory reset.
-    pub(super) fn persist_supplied_fdsk(&self, device: &ProjectDeviceId, fdsk: &[u8; 16]) -> Result<()> {
-        use std::fmt::Write as _;
-
+    /// Store the FDSK that the device `serial` authenticated with, which the
+    /// operator or a certificate of the project supplied. The same key can be used
+    /// after a future factory reset. It is written as the label of the device
+    /// spells it, so that the two can be compared.
+    pub(super) fn persist_supplied_fdsk(
+        &self,
+        device: &ProjectDeviceId,
+        serial: Option<[u8; 6]>,
+        fdsk: &[u8; 16],
+    ) -> Result<()> {
         let mut store = self.store.lock().map_err(|_| Error::ProjectStorePoisoned)?;
         let mut keys = store.keys_mut().ok_or(zweidraehte_project::ProjectStoreError::NotInitialized)?;
 
-        // The key store takes a key as it is written down.
-        let mut written = String::with_capacity(32);
-
-        for octet in fdsk {
-            write!(written, "{octet:02X}").expect("writing to a string cannot fail");
-        }
+        let written = match serial {
+            Some(serial) => encode_fdsk_label(serial, *fdsk),
+            None => fdsk.iter().map(|octet| format!("{octet:02X}")).collect(),
+        };
 
         Ok(keys.put_device_fdsk(device.as_str(), &written, KeyOrigin::Manual)?)
     }
