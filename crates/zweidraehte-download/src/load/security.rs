@@ -36,7 +36,7 @@ use super::record::Record;
 use super::task::TaskRequest;
 use super::{LoadCallbacks, LoadError, LoadWarning, Replacement};
 use crate::access::{AccessError, AccessErrorKind, Credential, DeviceManagement, ObjectSelector, ToolAccess};
-use crate::provider::Device;
+use crate::provider::{Device, ResolvedKeyMaterial};
 use crate::state::DeviceProgrammingState;
 
 /// The security interface object and its mode function property.
@@ -148,7 +148,7 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
         }
 
         let project = &self.request.device.keys;
-        let secure = project.application_security().is_some() || project.ip_secure().is_some();
+        let secure = to_be_secured(project);
 
         let identified = self.identify(secure).await?;
 
@@ -425,7 +425,8 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
     ///
     /// - Without a key that worked, a device whose mode is off is plain and
     ///   any recorded key is forgotten.
-    /// - A project without a tool key switches the mode off: the FDSK becomes
+    /// - A project that does not secure the device, or has no tool key for it,
+    ///   switches the mode off: the FDSK becomes
     ///   the tool key again and a factory reset (erase code 7) erases what the
     ///   secured device held.
     /// - Otherwise the mode goes on, the project's tool key is written and the
@@ -445,7 +446,7 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
         // A device found by its serial number that the project does not secure
         // has its mode read first: the mode decides whether its FDSK is worth
         // trying, and a failed read is ignored.
-        let wanted = project.application_security().is_some() || project.ip_secure().is_some();
+        let wanted = to_be_secured(project);
 
         if found_by_serial && !wanted {
             let _ = self.mode().await;
@@ -464,7 +465,9 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
             return Ok(Credential::Plain);
         }
 
-        let Some(wanted) = keys.tool_key else {
+        // A project can hold a tool key of a device it does not secure, from a
+        // time when it did.
+        let Some(wanted) = keys.tool_key.filter(|_| wanted) else {
             if self.mode().await? {
                 if ip_secure_capable(self.request.device) {
                     self.disable_ip_security(keys.fdsk).await;
@@ -681,6 +684,12 @@ pub(super) fn key_candidates(state: &DeviceProgrammingState, keys: DeviceKeys) -
     }
 
     candidates
+}
+
+/// Whether the project has the device run in security mode. The keys it holds
+/// for the device do not say so: it keeps them when security is turned off.
+pub(super) fn to_be_secured(keys: &ResolvedKeyMaterial) -> bool {
+    keys.application_security().is_some() || keys.ip_secure().is_some()
 }
 
 /// Whether the device's product supports Data Secure at all.

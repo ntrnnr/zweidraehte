@@ -20,7 +20,7 @@ use super::address_session::AddressSession;
 use super::link::{self, DeviceLink};
 use super::network::{Addressing, Broadcasts};
 use super::record::Record;
-use super::security::{self, DeviceKeys, Reconciled, Security};
+use super::security::{self, DeviceKeys, Reconciled, Security, to_be_secured};
 use super::target::Access;
 use super::task::{self, DeviceTask, TaskRequest};
 use super::{AddressLoad, ApduRestriction, LoadCallbacks, LoadError, LoadStage, LoadWarning, differential, partial};
@@ -335,7 +335,7 @@ impl<'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '
     async fn address(&mut self, check_address: bool) -> Result<Option<AddressSession>, LoadError> {
         self.callbacks.progress(LoadStage::Addressing);
 
-        // A device the project holds a tool key for is secured by the
+        // A device that the project secures is given its tool key by the
         // address session, in frames longer than a standard one. An
         // interface that cannot send them ends the load before the device
         // is looked for, and before anybody is asked to press its button.
@@ -346,7 +346,8 @@ impl<'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Loading<'_, '
         // where the connection of an application download needs just that
         // much. Tools draw the line so, and the load follows them.
         let interface = self.link.interface_apdu();
-        if self.request.device.keys.tool_key().is_some() && interface <= link::SECURED_FRAME_APDU {
+        let keys = &self.request.device.keys;
+        if to_be_secured(keys) && keys.tool_key().is_some() && interface <= link::SECURED_FRAME_APDU {
             return Err(LoadError::InsufficientApduLength {
                 available: interface,
                 required: link::SECURED_FRAME_APDU,

@@ -180,6 +180,10 @@ impl<'a> KeyResolver<'a> {
                 return Err(ProjectSetupRequirement::ManagementCredential { device: device_id.clone() }.into());
             }
 
+            // Only a device that is to be secured gets a tool key. One that
+            // supports Data Secure and is to run without it is loaded in
+            // plaintext, even if the project has its certificate.
+            //
             // A device to be secured that nothing is known of yet, neither its
             // serial number nor its certificate, says its serial number itself.
             // The load then takes the certificate that the project has for
@@ -254,7 +258,6 @@ impl<'a> KeyResolver<'a> {
             "tool key",
         )?;
 
-        let generate = tool_key.is_none() && fdsk.is_some();
         let mut material =
             ResolvedKeyMaterial::default().with_management_secrets(fdsk, tool_key).with_provenance(provenance);
 
@@ -262,7 +265,7 @@ impl<'a> KeyResolver<'a> {
             material = material.with_serial_number(serial);
         }
 
-        Ok((if generate { material.requiring_tool_key_generation() } else { material }, keyring_device))
+        Ok((material, keyring_device))
     }
 
     /// The access key the load task tries for `device`: its own, else the
@@ -1073,6 +1076,28 @@ mod tests {
             .expect_err("automatic key protection rejects disabled application");
 
         assert!(error.to_string().contains("automatic policy secures net `switch`"));
+    }
+
+    /// A certificate alone does not make a device secured: it gets a tool key
+    /// only if the project turns Data Secure on for it.
+    #[test]
+    fn only_a_device_to_be_secured_needs_a_tool_key() {
+        let button = ProjectDeviceId::new("button").expect("literal is an identifier");
+        let mut source = TestSource::default();
+        source.add(KeyScope::Device("button".into()), KeyKind::Fdsk, [0x33; 16], KeyOrigin::Manual);
+
+        for enabled in [true, false] {
+            let mut configuration = configuration();
+            configuration.security.data_secure_enabled = enabled;
+            configuration.security.net_security.clear();
+
+            let resolved = KeyResolver::new(&source)
+                .material(&device(&configuration), &button, &net_ids(), &[], enabled)
+                .expect("the certificate is enough");
+
+            assert!(resolved.fdsk().is_some());
+            assert_eq!(resolved.needs_tool_key_generation(), enabled);
+        }
     }
 
     #[test]

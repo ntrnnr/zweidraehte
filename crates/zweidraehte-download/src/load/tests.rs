@@ -2698,6 +2698,51 @@ fn a_device_switched_off_while_loading_its_address_is_downloaded_plainly() {
     assert_eq!(outcome.state.loaded_key, LoadedKey::None);
 }
 
+/// A project keeps the tool key of a device when security is turned off for it.
+/// The key does not make the address session secure the device again, whether it
+/// is secured or not.
+#[test]
+fn a_tool_key_alone_does_not_secure_a_device_while_loading_its_address() {
+    let catalog = catalog("", "");
+    let mut configured = secure_device(&catalog, false);
+    configured.keys = ResolvedKeyMaterial::default().with_serial_number(SERIAL).with_fdsk(FDSK).with_tool_key(TOOL_KEY);
+
+    for (on, held) in [(true, TOOL_KEY), (false, FDSK)] {
+        let mut target = secure_target(on, Some(held));
+        // An interface of short frames is enough for a device that is not
+        // secured.
+        target.interface_apdu = if on { 254 } else { 15 };
+
+        let mut network =
+            Network { serials: HashMap::from([(SERIAL, TARGET)]), sync_keys: vec![held], ..Default::default() };
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION
+                | DownloadOptions::INDIVIDUAL_ADDRESS
+                | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+            local_address: None,
+        };
+        let outcome = block_on(load_device(
+            &mut target,
+            &mut network,
+            request,
+            DeviceProgrammingState::default(),
+            &mut NoCallbacks,
+        ));
+        outcome.result.expect("the plain download completes");
+
+        assert!(!target.calls.iter().any(|call| call == "mode on"));
+        assert!(!target.security_on);
+        assert_eq!(download_credential(&target), "credential plain");
+        assert_eq!(outcome.state.loaded_key, LoadedKey::None);
+    }
+}
+
 #[test]
 fn a_device_known_to_send_beyond_the_default_keeps_its_sequence_number() {
     let mut target = secure_target(false, Some(FDSK));
