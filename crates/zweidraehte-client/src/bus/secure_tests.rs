@@ -2478,6 +2478,53 @@ async fn connectionless_session_synchronizes_and_authenticates_type_addressed_se
     assert_eq!(store.load_device_seq(&SERIAL), 101);
 }
 
+/// A load that switches the security of a device off resets it over the
+/// connectionless session that found its key.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_master_reset_needs_no_transport_connection() {
+    use zweidraehte_download::access::{Credential, DeviceManagement};
+    use zweidraehte_proto::messages::apdu::restart::{EraseCode, RestartParsed, RestartResponse};
+
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let device = tokio::spawn(async move {
+        mock.recv().await;
+        mock.indicate(&descriptor_response([0x07, 0xB0]));
+
+        let mut channel = answer_connectionless_sync(&mut mock, TOOL_KEY, 100, 50).await;
+        let request = mock.recv().await;
+        let (plain, _) = channel.unwrap(&request).expect("the reset is wrapped under the tool key");
+
+        let mut expected = plain.clone();
+        RestartParsed::write_master_reset(&mut expected, EraseCode::from(7), 0);
+        assert_eq!(plain, expected);
+        assert_eq!(KnxMessageBuffer::from_buffer(plain.as_slice()).get_tpci(), Some(Tpci::DataIndividual));
+
+        let answer = frames::build_individual_frame(
+            device_ia(),
+            client_ia(),
+            Tpci::DataIndividual,
+            ApciCode::Restart,
+            RestartResponse::MSG_LEN,
+            |buf| RestartResponse::write(buf, 0, 20),
+        );
+        let (wrapped, _) = channel.wrap(u16::from_be_bytes(device_ia().0), &answer);
+        mock.indicate(&wrapped);
+
+        mock
+    });
+
+    let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, device_ia());
+    access.connect(true, &Credential::secure(TOOL_KEY, Some(SERIAL))).await.expect("the device answers");
+    access.synchronize().await.expect("the device holds the key");
+
+    // The device announces its process time in seconds.
+    assert_eq!(access.master_reset(7, 0).await.expect("the device is reset"), 20);
+
+    drop(device.await.expect("mock device runs to completion"));
+}
+
 /// The coupler's answer to a descriptor read, `T_Data_Individual`.
 #[cfg(feature = "download")]
 fn descriptor_response(descriptor: [u8; 2]) -> Vec<u8> {

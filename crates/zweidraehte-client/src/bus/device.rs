@@ -52,6 +52,18 @@ pub struct RestartAck {
     pub process_time: Duration,
 }
 
+impl RestartAck {
+    /// What the answer to a master reset says, on a connection or without one.
+    pub(crate) fn from_response(response: &[u8]) -> Result<Self> {
+        let (error, seconds) = RestartResponse::parse(response).ok_or(Error::Parse("A_Restart_Response malformed"))?;
+        if error != RestartError::NoError {
+            return Err(Error::RestartRefused(error));
+        }
+
+        Ok(Self { process_time: Duration::from_secs(u64::from(seconds)) })
+    }
+}
+
 /// A device memory address space, and the service family that reaches it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -818,13 +830,7 @@ impl DeviceConnection {
             )
             .await?;
 
-        let (error, process_time_100ms) =
-            RestartResponse::parse(&buf).ok_or(Error::Parse("A_Restart_Response malformed"))?;
-        if error != RestartError::NoError {
-            return Err(Error::RestartRefused(error));
-        }
-
-        Ok(RestartAck { process_time: Duration::from_millis(u64::from(process_time_100ms) * 100) })
+        RestartAck::from_response(&buf)
     }
 
     /// Close the transport connection (`DMP_Disconnect_RCo`).

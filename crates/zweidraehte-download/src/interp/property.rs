@@ -8,6 +8,7 @@ use zweidraehte_ets_files::schema::{
 use super::{Descriptor, ExecutionErrorKind, Failure, Outcome, ProcedureRun, Target};
 use crate::access::{AccessErrorKind, DeviceManagement, ObjectSelector};
 use crate::location::{PROPERTY_COUNT_START, ResourceLocation};
+use zweidraehte_proto::messages::apdu::property_ext::PropertyReturnCode;
 use zweidraehte_proto::pdt::PropertyDataType;
 
 /// The type an object of no known type reports.
@@ -635,7 +636,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
         if reply.first().is_some_and(|code| *code != 0) {
             return Err(Failure::new(
                 ExecutionErrorKind::Access(AccessErrorKind::ControlFailed),
-                format!("function PID {pid} returned {:02X}", reply[0]),
+                format!("function PID {pid} returned {:02X} ({})", reply[0], PropertyReturnCode::from(reply[0])),
             ));
         }
 

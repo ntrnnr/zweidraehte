@@ -920,8 +920,14 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
     async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
         self.keep_registered().await;
-        let acknowledgement =
-            self.connection()?.master_reset(EraseCode::from(erase_code), channel).await.map_err(access_error)?;
+
+        let erase_code = EraseCode::from(erase_code);
+        let acknowledgement = if self.is_connectionless() {
+            self.bus.network_management().master_reset(self.address, erase_code, channel).await
+        } else {
+            self.connection()?.master_reset(erase_code, channel).await
+        }
+        .map_err(access_error)?;
 
         Ok(u16::try_from(acknowledgement.process_time.as_secs()).unwrap_or(u16::MAX))
     }

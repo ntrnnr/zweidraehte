@@ -14,12 +14,14 @@ use zweidraehte_proto::messages::apdu::function_property::FunctionPropertyHeader
 use zweidraehte_proto::messages::apdu::network_parameter::{NetworkParameterInfoReport, NetworkParameterRead};
 use zweidraehte_proto::messages::apdu::property::{PropertyValueHeader, PropertyValueResponse};
 use zweidraehte_proto::messages::apdu::property_ext::{FunctionPropertyExtRequest, PropertyExtValueRequest};
+use zweidraehte_proto::messages::apdu::restart::{EraseCode, RestartParsed};
 use zweidraehte_proto::messages::apdu::system_network_parameter::{
     SystemNetworkParameterRead, SystemNetworkParameterResponse,
 };
 use zweidraehte_proto::messages::knx::{ApciCode, KnxMessageBuffer, Tpci, offsets};
 use zweidraehte_proto::pid;
 
+use crate::bus::device::RestartAck;
 use crate::bus::driver::{self, BusCommand, Commands, LinkCredential};
 use crate::bus::frames;
 use crate::bus::management::{self, FunctionPropertyResult, PropertyAddress, ResponseMatcher};
@@ -744,6 +746,26 @@ impl<'bus> NetworkManagement<'bus> {
     /// are plain.
     pub async fn close_session(&self) -> Result<()> {
         driver::request(self.cmd_tx, |tx| BusCommand::ConnectionlessClose { tx }).await
+    }
+
+    /// Master reset with an erase code without a transport connection
+    /// (DM_Restart_RCl, 03/05/02 §3.7.2). Returns the process time the device
+    /// announced; wait that long before reaching it again.
+    pub async fn master_reset(
+        &self,
+        addr: IndividualAddress,
+        erase_code: EraseCode,
+        channel: u8,
+    ) -> Result<RestartAck> {
+        // The answer has no `ApciCode`, so only its sender is matched and its
+        // shape is checked here.
+        let answer = self
+            .unconnected(addr, ApciCode::Restart, RestartParsed::MASTER_MIN_MSG_LEN, |buf| {
+                RestartParsed::write_master_reset(buf, erase_code, channel)
+            })
+            .await?;
+
+        RestartAck::from_response(&answer)
     }
 
     // ========================================================================

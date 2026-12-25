@@ -907,13 +907,13 @@ impl<'a, D: StackDefinition> ApplicationLayer<'a, D> {
         &mut self,
         ind: &KnxMessageBuffer<Buffer<'static>>,
         error: RestartError,
-        process_time_100ms: u16,
+        process_time_seconds: u16,
     ) {
         use zweidraehte_proto::messages::apdu::restart::RestartResponse;
 
-        debug!("AL sending Restart_Response: error={}, process_time={}ms", error, process_time_100ms as u32 * 100);
+        debug!("AL sending Restart_Response: error={}, process_time={}s", error, process_time_seconds);
         self.lctx.respond(ind, ApciCode::Restart, RestartResponse::MSG_LEN, |buf| {
-            RestartResponse::write(buf, error.into(), process_time_100ms);
+            RestartResponse::write(buf, error.into(), process_time_seconds);
         });
     }
 }

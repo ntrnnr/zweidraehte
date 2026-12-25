@@ -161,8 +161,9 @@ impl RestartResponse {
 
     /// Parse a restart response (client side).
     ///
-    /// Returns the error code and the process time in 100 ms units — the
-    /// time the device says it needs before it is reachable again.
+    /// Returns the error code and the process time in seconds (03/05/02
+    /// §3.7.1.2.2), the time the device says it needs before it is reachable
+    /// again.
     /// Returns `None` if the buffer is too short or APCI byte 1 is not the
     /// A_Restart_Response encoding (0xA1).
     pub fn parse(buf: &[u8]) -> Option<(RestartError, u16)> {
@@ -182,11 +183,11 @@ impl RestartResponse {
     /// The caller should have called `with_application(ApciCode::Restart)`
     /// first, which sets the APCI high bits in byte 0. This writer then
     /// overrides byte 1 (MSG_APCI+1) with 0xA1 for the response variant.
-    pub fn write(buf: &mut [u8], error: u8, process_time_100ms: u16) {
+    pub fn write(buf: &mut [u8], error: u8, process_time_seconds: u16) {
         buf[offsets::MSG_APCI + 1] = 0xA1;
         buf[offsets::MSG_APCI + 2] = error;
-        buf[offsets::MSG_APCI + 3] = (process_time_100ms >> 8) as u8;
-        buf[offsets::MSG_APCI + 4] = process_time_100ms as u8;
+        buf[offsets::MSG_APCI + 3] = (process_time_seconds >> 8) as u8;
+        buf[offsets::MSG_APCI + 4] = process_time_seconds as u8;
     }
 }
 
