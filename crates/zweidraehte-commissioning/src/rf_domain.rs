@@ -64,7 +64,13 @@ impl RfDomains {
     ///
     /// Omit devices whose product data is unavailable. The caller loads the products
     /// needed for the selected domains ([`super::product_scope`]).
-    pub(crate) fn of(project: &AuthoredProject, products: &BTreeMap<ProjectDeviceId, ProjectProduct>) -> Result<Self> {
+    ///
+    /// The second answer has the devices whose product could not be evaluated. The
+    /// tables of their domain would be wrong without them.
+    pub(crate) fn of(
+        project: &AuthoredProject,
+        products: &BTreeMap<ProjectDeviceId, ProjectProduct>,
+    ) -> (Self, BTreeMap<ProjectDeviceId, Error>) {
         let mut devices: Vec<_> = project.devices.values().filter(|device| device.is_on_bus()).collect();
 
         // The order the project declares its devices in: areas, lines and
@@ -73,16 +79,22 @@ impl RfDomains {
         devices.sort_by_key(|device| device.span.start);
 
         let mut members = Vec::new();
+        let mut unread = BTreeMap::new();
         for device in devices {
             let Some(domain) = project.rf_domain_of(device) else { continue };
             let Some(product) = products.get(&device.id) else { continue };
 
             let rf = product.product().hardware_rf().unwrap_or_default();
-            let objects = product.active_objects(project, device)?;
-            members.push((device.id.clone(), PlacedDevice::new(project, device).rf_member(domain, rf, &objects)?));
+            let member = product
+                .active_objects(project, device)
+                .and_then(|objects| PlacedDevice::new(project, device).rf_member(domain, rf, &objects));
+            match member {
+                Ok(member) => members.push((device.id.clone(), member)),
+                Err(error) => _ = unread.insert(device.id.clone(), error),
+            }
         }
 
-        Ok(Self { members })
+        (Self { members }, unread)
     }
 
     fn get(&self, id: &ProjectDeviceId) -> Option<&RfMember> {
@@ -588,7 +600,10 @@ pub fn allocate_rf_ack_slots(
         }
     }
 
-    let members = RfDomains::of(project, products)?;
+    let (members, unread) = RfDomains::of(project, products);
+    if let Some(error) = unread.into_values().next() {
+        return Err(error);
+    }
 
     let mut domains: BTreeMap<[u8; 6], Vec<Holder<'_>>> = BTreeMap::new();
 
@@ -812,10 +827,17 @@ mod tests {
         (project, products)
     }
 
+    fn every_device(project: &AuthoredProject, products: &BTreeMap<ProjectDeviceId, ProjectProduct>) -> RfDomains {
+        let (domains, unread) = RfDomains::of(project, products);
+        assert!(unread.is_empty(), "{unread:?}");
+
+        domains
+    }
+
     fn tables(id: &str) -> RfMultiTables {
         let (project, products) = domain();
         let id = ProjectDeviceId::new(id).expect("literal is an identifier");
-        let domains = RfDomains::of(&project, &products).expect("every device evaluates");
+        let domains = every_device(&project, &products);
         domains.tables(&project, &project.devices[&id], &products[&id]).expect("the tables build")
     }
 
@@ -983,7 +1005,7 @@ mod tests {
             .map(|id| (ProjectDeviceId::new(id).expect("literal is an identifier"), fast.clone()))
             .into_iter()
             .collect();
-        let domains = RfDomains::of(&project, &products).expect("every device evaluates");
+        let domains = every_device(&project, &products);
         let findings = |id: &str| domains.slot_findings(&ProjectDeviceId::new(id).expect("literal is an identifier"));
 
         assert_eq!(findings("x"), [

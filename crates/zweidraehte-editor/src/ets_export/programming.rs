@@ -12,21 +12,50 @@ use zweidraehte_ets_files::installation::EtsProgramming;
 use zweidraehte_project::{DeviceProgrammingStatus, ProjectDevice, ProjectDeviceId};
 
 use super::Export;
+use super::report::ExportNote;
 use crate::Result;
 use crate::ets_rest::{CHECKSUMS, DeviceRemains, IMAGE, description};
 
 pub(super) type Statuses = BTreeMap<ProjectDeviceId, DeviceProgrammingStatus>;
 
-/// Compare every device of the project with its last download.
-pub(super) fn statuses(project: &Path, master_data: Option<&Path>) -> Result<Statuses> {
+/// Compare every device of the project with its last download. The second map has
+/// the reasons of those that cannot be compared.
+pub(super) fn statuses(
+    project: &Path,
+    master_data: Option<&Path>,
+) -> Result<(Statuses, BTreeMap<ProjectDeviceId, String>)> {
     let mut request = ProjectStatusRequest::new(project);
     request.master_data = master_data;
     let inputs = ProjectStatusCache::default().load(request, || Ok(None), |_, _, _| {})?;
 
-    Ok(inputs.snapshot()?.view().statuses.clone())
+    let snapshot = inputs.snapshot()?;
+    let view = snapshot.view();
+
+    Ok((view.statuses.clone(), view.unbuildable.clone()))
 }
 
 impl Export<'_> {
+    /// Take what [`statuses`] says. A device that was loaded and cannot be
+    /// compared is exported as one that was not, which the report says. One
+    /// that was never loaded loses nothing by that.
+    pub(super) fn take_statuses(&mut self, statuses: Statuses, unbuildable: BTreeMap<ProjectDeviceId, String>) {
+        for (id, reason) in unbuildable {
+            let record = self.store.state().and_then(|state| state.programming(id.as_str()));
+            let is_loaded = record.is_some_and(|record| {
+                // This one goes by the project, see [`Self::programming`].
+                let remains = self.remains.devices.get(id.as_str());
+                let is_as_in_ets = record.is_imported && remains.is_some_and(|device| device.unbuilt.is_some());
+
+                record.application_program_loaded && !is_as_in_ets
+            });
+            if is_loaded {
+                self.report.notes.push(ExportNote::DeviceNotCompared { device: id, reason });
+            }
+        }
+
+        self.statuses = statuses;
+    }
+
     pub(super) fn programming(&self, device: &ProjectDevice, remains: &DeviceRemains) -> EtsProgramming {
         let id = device.id.as_str();
         let mut result = EtsProgramming::default();

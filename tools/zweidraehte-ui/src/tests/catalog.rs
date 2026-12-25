@@ -138,6 +138,28 @@ fn devices(harness: &mut Harness<'_, App>) -> Vec<String> {
     devices
 }
 
+/// A project whose store has the good package and one that is cut off.
+#[test]
+fn a_broken_package_is_named_and_hides_no_other() {
+    let project = house(0);
+    let file = write_package(&project, "lamps.knxprod", 1);
+    let mut harness = window(Theme::Light, Some(&project));
+    import(&mut harness, vec![file]);
+
+    let store = harness.state_mut().editor_mut().project().package_store_directory().expect("it has a directory");
+    let broken = store.join(format!("sha256-{}", "ab".repeat(32)));
+    fs::create_dir(&broken).expect("the store is there");
+    fs::write(broken.join("source.knxprod"), b"cut off").expect("the directory can be written to");
+
+    let mut harness = window(Theme::Light, Some(&project));
+    wait(&mut harness);
+    assert!(has_text(&harness, "Some product packages could not be read."));
+    assert!(has_text(&harness, "sha256-abababababab…"));
+
+    show_catalog(&mut harness);
+    assert!(has_text(&harness, "Lamp works"));
+}
+
 #[test]
 fn imported_products_are_listed_by_manufacturer_and_section() {
     let project = house(0);

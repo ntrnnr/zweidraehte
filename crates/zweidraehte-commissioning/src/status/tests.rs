@@ -220,18 +220,22 @@ fn same_state_identity_and_version_do_not_hide_changed_observations() {
     assert_ne!(snapshot(&first).revision(), snapshot(&second).revision());
 }
 
-#[test]
-fn a_missing_group_key_leaves_only_its_own_devices_unknown() {
-    let fixture = secure_fixture();
-    // One device that has nothing to do with the secured net.
+/// `project` with one more device that has nothing to do with the secured net.
+fn with_bystander(project: &AuthoredProject) -> AuthoredProject {
     let bystander = r#"device bystander {
             product package:"sha256:0000000000000000000000000000000000000000000000000000000000000000"
             catalog_item "switch"
             address 1.1.12
         }
         device sender {"#;
-    let source = fixture.project.source().replace("device sender {", bystander);
-    let project = AuthoredProject::parse(source).expect("source");
+
+    AuthoredProject::parse(project.source().replace("device sender {", bystander)).expect("source")
+}
+
+#[test]
+fn a_missing_group_key_leaves_only_its_own_devices_unknown() {
+    let fixture = secure_fixture();
+    let project = with_bystander(&fixture.project);
     let product = fixture.products.values().next().expect("the fixture has products").clone();
     let products: BTreeMap<_, _> = project.devices.keys().map(|id| (id.clone(), product.clone())).collect();
     let keyring = Keyring::new("bench".into(), "test".into(), "test".into());
@@ -252,4 +256,57 @@ fn a_missing_group_key_leaves_only_its_own_devices_unknown() {
     let receiver = ProjectDeviceId::new("receiver").expect("literal is an identifier");
     let plan = planner.plan(&[receiver], BatchSelection::Selected, crate::ProjectTask::Update);
     assert!(plan.is_err_and(|error| error.to_string().contains("`lighting`")));
+}
+
+/// The receiver has to know who sends on the secured net. The bystander does
+/// not.
+#[test]
+fn a_missing_product_leaves_only_those_unknown_that_depend_on_it() {
+    let fixture = secure_fixture();
+    let project = with_bystander(&fixture.project);
+    let id = |name: &str| ProjectDeviceId::new(name).expect("literal is an identifier");
+    let product = fixture.products.values().next().expect("the fixture has products").clone();
+    let products = BTreeMap::from([(id("receiver"), product.clone()), (id("bystander"), product)]);
+    let unavailable = BTreeMap::from([(id("sender"), "the archive is cut off".to_owned())]);
+
+    let planner = ProjectPlanner::new(&project, &products)
+        .with_keyring(&fixture.keyring)
+        .with_master_data(&fixture.catalogs)
+        .with_unavailable(&unavailable);
+    let scope = project.devices.keys().cloned().collect();
+    let snapshot = planner.programming_snapshot_for(&scope).expect("the others have a status");
+    let view = snapshot.view();
+
+    assert_eq!(view.statuses.len(), 3);
+    assert!(view.unbuildable["sender"].contains("the archive is cut off"), "{}", view.unbuildable["sender"]);
+    assert!(view.unbuildable["receiver"].contains("`sender`"), "{}", view.unbuildable["receiver"]);
+    assert!(!view.unbuildable.contains_key("bystander"), "{:?}", view.unbuildable);
+
+    // A plan needs all of them, and says what is wrong and not who else has to
+    // suffer from it.
+    let plan = |name| planner.plan(&[id(name)], BatchSelection::Selected, crate::ProjectTask::Update);
+    assert!(plan("receiver").is_err_and(|error| error.to_string().contains("the archive is cut off")));
+    plan("bystander").expect("nothing is missing for this one");
+}
+
+/// Nothing is said of the packages in the project, since there are none.
+#[test]
+fn a_status_is_calculated_without_the_packages() {
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+    let catalog = directory.path().join("knx_master.xml");
+    std::fs::write(&catalog, fixture.catalog.source_xml()).expect("master data");
+
+    let mut status = ProjectStatusRequest::new(&path);
+    status.master_data = Some(&catalog);
+    let inputs = ProjectStatusCache::default().load(status, || Ok(None), |_, _, _| {}).expect("the project is there");
+    let snapshot = inputs.snapshot().expect("each device has a status");
+
+    assert!(inputs.products().is_empty());
+    for id in ["receiver", "sender"] {
+        let reason = &snapshot.view().unbuildable[id];
+        assert!(reason.contains("could not be loaded"), "{reason}");
+    }
 }

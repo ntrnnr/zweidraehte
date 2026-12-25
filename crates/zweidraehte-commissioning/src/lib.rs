@@ -51,7 +51,8 @@ use zweidraehte_proto::address::GroupAddress;
 use zweidraehte_util::secret::SecretBytes;
 
 mod error;
-pub use error::{Error, Result};
+pub use error::{Error, Result, error_message};
+use product::UnavailableProducts;
 
 mod build;
 mod configuration;
@@ -525,6 +526,7 @@ pub struct ProjectPlanner<'a> {
     keys: Option<&'a dyn KeyMaterialSource>,
     keyring: Option<&'a Keyring>,
     master_data: Option<&'a ProjectMasterData>,
+    unavailable: Option<&'a UnavailableProducts>,
 }
 
 impl<'a> ProjectPlanner<'a> {
@@ -548,7 +550,7 @@ impl<'a> ProjectPlanner<'a> {
     /// }
     /// ```
     pub fn new(project: &'a AuthoredProject, products: &'a BTreeMap<ProjectDeviceId, ProjectProduct>) -> Self {
-        Self { project, state: None, products, keys: None, keyring: None, master_data: None }
+        Self { project, state: None, products, keys: None, keyring: None, master_data: None, unavailable: None }
     }
 
     /// The planner for a project store's durable state and keys, as every
@@ -591,6 +593,12 @@ impl<'a> ProjectPlanner<'a> {
         self.master_data = Some(master_data);
         self
     }
+
+    /// Why some of the products are missing, for the devices that need them.
+    pub(crate) fn with_unavailable(mut self, unavailable: &'a UnavailableProducts) -> Self {
+        self.unavailable = Some(unavailable);
+        self
+    }
 }
 
 impl ProjectPlanner<'_> {
@@ -625,7 +633,7 @@ impl ProjectPlanner<'_> {
                 view.impact.affected.insert(id.clone(), status);
             }
             view.statuses.insert(id.clone(), status);
-            view.unbuildable.insert(id, error.to_string());
+            view.unbuildable.insert(id, error_message(&error));
         }
 
         Ok(view)
@@ -709,7 +717,10 @@ impl Evaluation {
     /// All devices, or the first reason. Nothing is programmed while a device
     /// that belongs to the operation is not understood.
     fn complete(self) -> Result<BTreeMap<ProjectDeviceId, PlannedProjectDevice>> {
-        self.failed.into_values().next().map_or(Ok(self.devices), Err)
+        // A device that depends on another one only names it.
+        let failure = self.failed.into_values().min_by_key(|error| matches!(error, Error::DependsOnProduct { .. }));
+
+        failure.map_or(Ok(self.devices), Err)
     }
 }
 
@@ -719,11 +730,12 @@ impl ProjectPlanner<'_> {
     /// topology used for its preview.
     ///
     /// What a device lacks for itself, such as a group key, is its own failure.
-    /// A product that cannot be evaluated fails the whole snapshot: the security
-    /// tables of other devices are derived from it, and without it they would
-    /// come out wrong and not unknown.
+    /// A product that is missing or cannot be evaluated is also one of the
+    /// devices whose tables are derived from it: those that share a secured net
+    /// or an open medium's domain with it, as [`product_scope`] has them.
+    /// Without it their tables would come out wrong and not unknown.
     fn evaluate(&self, included: &BTreeSet<ProjectDeviceId>, task: ProjectTask) -> Result<Evaluation> {
-        let Self { project, state, products, keys, keyring, master_data } = *self;
+        let Self { project, state, products, keys, keyring, master_data, unavailable } = *self;
         project.validate_download().map_err(|error| {
             Error::InvalidProject(ErrorDetail::new(
                 error.diagnostics().iter().map(|diagnostic| diagnostic.message.as_str()).collect::<Vec<_>>().join("; "),
@@ -736,29 +748,56 @@ impl ProjectPlanner<'_> {
             project.devices.get(id).is_some_and(|device| device.medium == Some(zweidraehte_project::Medium::Rf))
         };
 
-        let rf_domains = if included.iter().any(on_rf) {
-            rf_domain::RfDomains::of(project, products)?
-        } else {
-            rf_domain::RfDomains::default()
-        };
+        let (rf_domains, unread) =
+            if included.iter().any(on_rf) { rf_domain::RfDomains::of(project, products) } else { Default::default() };
 
         let mut resolved = BTreeMap::new();
         let mut addresses = BTreeMap::new();
         let mut failed = BTreeMap::new();
+        // The devices of which it is not known what others need of them.
+        let mut unevaluated: BTreeMap<_, _> = unread.into_iter().filter(|(id, _)| included.contains(id)).collect();
         for id in included {
             let Some(address) = project.devices[id].address else {
                 failed.insert(id.clone(), Error::NoAddress(id.clone()));
                 continue;
             };
             addresses.insert(id.clone(), address);
+            if unevaluated.contains_key(id) {
+                continue;
+            }
 
-            let product = products.get(id).ok_or_else(|| Error::MissingProduct(id.clone()))?;
             let device = &project.devices[id];
-            let repeater = PlacedDevice::new(project, device).pl_repeater_in_domain(products);
-            let mut evaluated = product.evaluate(project, device, repeater, &rf_domains)?;
-            evaluated.warnings.extend(rf_domains.slot_findings(id));
-            resolved.insert(id.clone(), evaluated);
+            let evaluated = match products.get(id) {
+                Some(product) => {
+                    let repeater = PlacedDevice::new(project, device).pl_repeater_in_domain(products);
+                    product.evaluate(project, device, repeater, &rf_domains)
+                }
+                None => Err(match unavailable.and_then(|unavailable| unavailable.get(id)) {
+                    Some(reason) => {
+                        Error::ProductUnavailable { device: id.clone(), reason: ErrorDetail::new(reason.as_str()) }
+                    }
+                    None => Error::MissingProduct(id.clone()),
+                }),
+            };
+            match evaluated {
+                Ok(mut evaluated) => {
+                    evaluated.warnings.extend(rf_domains.slot_findings(id));
+                    resolved.insert(id.clone(), evaluated);
+                }
+                Err(error) => _ = unevaluated.insert(id.clone(), error),
+            }
         }
+
+        // The relation goes both ways, so who depends on a device is in the
+        // scope of that device. One that is not on the bus sends nothing.
+        let mut dependent = BTreeMap::new();
+        for other in unevaluated.keys().filter(|id| project.devices[*id].is_on_bus()) {
+            let scope = product_scope(project, std::slice::from_ref(other), BatchSelection::Selected, task);
+            for id in scope.into_iter().filter(|id| resolved.contains_key(id)) {
+                dependent.entry(id).or_insert_with(|| other.clone());
+            }
+        }
+        failed.extend(unevaluated);
 
         let empty = EmptyKeyMaterialSource;
 
@@ -905,6 +944,12 @@ impl ProjectPlanner<'_> {
 
         let mut devices = BTreeMap::new();
         for (id, lowered) in resolved {
+            // It stays a sender for those that do not depend on the other one.
+            if let Some(other) = dependent.remove(&id) {
+                failed.insert(id.clone(), Error::DependsOnProduct { device: id, other });
+                continue;
+            }
+
             match evaluate_device(id.clone(), lowered) {
                 Ok(device) => {
                     devices.insert(id, device);

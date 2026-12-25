@@ -1,7 +1,7 @@
 //! Shared acquisition for read-only inspection and explicit programming setup.
 
 use super::ProjectTask;
-use super::product::ProductCache;
+use super::product::{ProductCache, UnavailableProducts};
 use super::revision::FileRevision;
 use super::{
     BatchSelection, ProgrammingBatchPlan, ProjectCommissioningSession, ProjectMasterData, ProjectPlanner,
@@ -73,7 +73,20 @@ pub enum ProjectSetupRequirement {
 #[derive(Debug)]
 pub(super) struct ProductInputs {
     pub products: BTreeMap<ProjectDeviceId, ProjectProduct>,
+    /// The devices in scope without a product, with
+    /// [`ProductAcquisition::Available`].
+    pub unavailable: UnavailableProducts,
     pub master_data: ProjectMasterData,
+}
+
+/// The devices whose products a request needs, and what becomes of it where
+/// one of them does not load.
+#[derive(Clone, Copy)]
+pub(super) enum ProductAcquisition<'a> {
+    /// It fails. Nothing is programmed on half the facts.
+    Complete(&'a BTreeSet<ProjectDeviceId>),
+    /// It goes on with the others.
+    Available(&'a BTreeSet<ProjectDeviceId>),
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,13 +108,16 @@ impl ProjectResourceCache {
     pub(super) fn load(
         &mut self,
         project: &AuthoredProject,
-        scope: &BTreeSet<ProjectDeviceId>,
+        wanted: ProductAcquisition<'_>,
         master_data: Option<&Path>,
         acquisition: CatalogAcquisition,
         files: &mut FileRevision,
         progress: impl FnMut(&ProjectDeviceId, usize, usize),
     ) -> Result<ProductInputs> {
-        let mut products = self.products.load(project, scope, progress)?;
+        let (mut products, unavailable) = match wanted {
+            ProductAcquisition::Complete(scope) => (self.products.load(project, scope, progress)?, BTreeMap::new()),
+            ProductAcquisition::Available(scope) => self.products.load_available(project, scope, progress),
+        };
         products.extend(self.coupler_products(project, &products));
 
         // An installation that imported this project has seen every device's
@@ -111,7 +127,7 @@ impl ProjectResourceCache {
         let others = if needs_catalog { self.other_products(project, &products) } else { Vec::new() };
         let master_data = self.master_data(&products, &others, master_data, acquisition, files)?;
 
-        Ok(ProductInputs { products, master_data })
+        Ok(ProductInputs { products, unavailable, master_data })
     }
 
     /// The products of the project's couplers outside `products`.
@@ -264,7 +280,7 @@ impl ProjectOperationInputs {
                 let scope = super::product_scope(store.authored(), request.selected, request.selection, request.task);
                 let resources = ProjectResourceCache::default().load(
                     store.authored(),
-                    &scope,
+                    ProductAcquisition::Complete(&scope),
                     request.sources.master_data,
                     CatalogAcquisition::Automatic,
                     files,

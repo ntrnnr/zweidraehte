@@ -242,6 +242,9 @@ fn describe(note: &ExportNote) -> Described {
         }
         ExportNote::PasswordUnknown { device } => (LOST, texts.export_password_unknown, device.to_string()),
         ExportNote::ProgrammingUnknown { reason } => (LOST, texts.programming_unknown, reason.clone()),
+        ExportNote::DeviceNotCompared { device, reason } => {
+            (LOST, texts.export_device_not_compared, format!("{device}: {reason}"))
+        }
         ExportNote::FileSkipped { path, .. } => (LOST, texts.export_file_skipped, path.clone()),
         ExportNote::NoSuchSetting { owner, setting } => {
             let text = match setting {

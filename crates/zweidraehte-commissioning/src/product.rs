@@ -3,7 +3,7 @@
 use super::product_configuration;
 use super::rf_domain::RfDomains;
 use crate::ErrorDetail;
-use crate::error::{Error, Result};
+use crate::error::{Error, Result, error_message};
 use crate::{MaterializedDevice, Unkeyed};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -157,7 +157,33 @@ impl ProductCache {
 
         Ok(products)
     }
+
+    /// Load the products of `ids` as far as they load. The second map has the
+    /// reason of each device without one.
+    pub(super) fn load_available(
+        &mut self,
+        project: &AuthoredProject,
+        ids: &BTreeSet<ProjectDeviceId>,
+        mut progress: impl FnMut(&ProjectDeviceId, usize, usize),
+    ) -> (BTreeMap<ProjectDeviceId, ProjectProduct>, UnavailableProducts) {
+        let mut products = BTreeMap::new();
+        let mut unavailable = BTreeMap::new();
+
+        for (index, id) in ids.iter().enumerate() {
+            progress(id, index, ids.len());
+
+            match self.load(project, [id], |_, _, _| {}) {
+                Ok(product) => products.extend(product),
+                Err(error) => _ = unavailable.insert(id.clone(), error_message(&error)),
+            }
+        }
+
+        (products, unavailable)
+    }
 }
+
+/// Devices whose package did not load, each with the reason.
+pub(super) type UnavailableProducts = BTreeMap<ProjectDeviceId, String>;
 
 impl ProjectProduct {
     /// Load products for every active device in the project.

@@ -21,7 +21,7 @@ use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, 
 use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
-use crate::catalog::import_report;
+use crate::catalog::{import_report, unreadable_report};
 use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
 use crate::connection::Interfaces;
 use crate::contents::{self, Content, Entry, Tab, by_address, linked_nets, segments};
@@ -423,6 +423,8 @@ pub struct Workspace {
     /// What came of the last edit or save, until it is dismissed or the next
     /// one is made.
     message: Option<Message>,
+    /// The names of the product packages that were said to be unreadable.
+    unreadable_packages: Vec<String>,
     dialog: Option<Dialog>,
     /// The project was changed on disk while it has edits here, and the user
     /// has not said yet which of them to keep.
@@ -494,6 +496,7 @@ impl Workspace {
             products: FilePicker::default(),
             certificate_images: FilePicker::default(),
             last_line: None,
+            unreadable_packages: Vec::new(),
             message: has_lost_keys.then(|| Message::Problem(texts().keys_are_lost.to_owned())),
             dialog: None,
             is_changed_outside: false,
@@ -563,6 +566,19 @@ impl Workspace {
 
         if self.session.is_loading_products() {
             ui.ctx().request_repaint_after(PRODUCT_POLL);
+        } else if has_news {
+            // Said once, and again only if it is others.
+            let unreadable = self.session.unreadable_packages();
+            let names: Vec<_> = unreadable.iter().map(|package| package.name.clone()).collect();
+            if names.iter().any(|name| !self.unreadable_packages.contains(name)) {
+                let report = unreadable_report(&self.session, &unreadable);
+                // It must not take the place of what is not read yet.
+                self.message = Some(Message::Problem(match self.message.take() {
+                    Some(Message::Problem(text) | Message::Notice(text)) => format!("{text}\n{report}"),
+                    None => report,
+                }));
+            }
+            self.unreadable_packages = names;
         }
 
         let revision = self.session.editor().revision();

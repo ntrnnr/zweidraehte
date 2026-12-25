@@ -14,6 +14,7 @@ use std::fs::{self, File};
 use std::io::{BufReader, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -368,9 +369,20 @@ pub struct PackageCatalogManufacturer {
 }
 
 /// Read-only catalogue derived from all untouched packages in a store.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default)]
 pub struct PackageCatalogIndex {
     pub manufacturers: Vec<PackageCatalogManufacturer>,
+    /// The packages of the store whose products are not among them.
+    pub unreadable: Vec<UnreadablePackage>,
+}
+
+/// A package that is in a store and cannot be used.
+/// Exhaustive by design: it is a report.
+#[derive(Debug, Clone)]
+pub struct UnreadablePackage {
+    /// The directory in the store, named after the digest of the package.
+    pub name: String,
+    pub error: Arc<PackageStoreError>,
 }
 
 impl PackageCatalogIndex {
@@ -511,15 +523,16 @@ impl PackageStore {
         })
     }
 
-    pub fn packages(&self) -> Result<Vec<StoredPackage>, PackageStoreError> {
-        self.package_digests()?.into_iter().map(|digest| self.open(digest)).collect()
-    }
-
+    /// The products of all packages. A package that cannot be read is named in
+    /// [`PackageCatalogIndex::unreadable`], and does not keep the products of
+    /// the others from being listed. It fails only without the store itself.
     pub fn catalog_index(&self) -> Result<PackageCatalogIndex, PackageStoreError> {
         let mut index = PackageCatalogIndex::default();
-        for digest in self.package_digests()? {
-            let package = self.open(digest)?;
-            merge_package_catalog(&mut index, package.catalog);
+        for name in self.package_names()? {
+            match PackageDigest::from_str(&name).map_err(Into::into).and_then(|digest| self.open(digest)) {
+                Ok(package) => merge_package_catalog(&mut index, package.catalog),
+                Err(error) => index.unreadable.push(UnreadablePackage { name, error: Arc::new(error) }),
+            }
         }
         index.manufacturers.sort_by(|left, right| left.id.cmp(&right.id));
         Ok(index)
@@ -550,13 +563,14 @@ impl PackageStore {
         }
     }
 
-    fn package_digests(&self) -> Result<Vec<PackageDigest>, PackageStoreError> {
+    /// The entries that are named like packages, in order.
+    fn package_names(&self) -> Result<Vec<String>, PackageStoreError> {
         match fs::symlink_metadata(&self.root) {
             Ok(metadata) => require_plain_directory(&self.root, &metadata)?,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(source) => return Err(PackageStoreError::ReadStore { path: self.root.clone(), source }),
         }
-        let mut digests = Vec::new();
+        let mut names = Vec::new();
         for entry in fs::read_dir(&self.root)
             .map_err(|source| PackageStoreError::ReadStore { path: self.root.clone(), source })?
         {
@@ -564,14 +578,11 @@ impl PackageStore {
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             if name.starts_with(DIGEST_DIRECTORY_PREFIX) {
-                let metadata = fs::symlink_metadata(entry.path())
-                    .map_err(|source| PackageStoreError::ReadStore { path: entry.path(), source })?;
-                require_plain_directory(&entry.path(), &metadata)?;
-                digests.push(PackageDigest::from_str(name)?);
+                names.push(name.to_owned());
             }
         }
-        digests.sort_unstable();
-        Ok(digests)
+        names.sort_unstable();
+        Ok(names)
     }
 }
 
@@ -3934,6 +3945,34 @@ mod index_tests {
             imported.package.materialize_baggages_from_document(&leaf, &document).expect("cache reopens"),
             Some(root)
         );
+    }
+
+    /// Whatever is wrong with one package, the products of the others are there.
+    #[test]
+    fn a_broken_package_is_named_beside_the_products_of_the_others() {
+        let (_temporary, store) = store();
+        let packages: Vec<_> = ["M-00FA_CI-kept", "M-00FA_CI-broken"]
+            .into_iter()
+            .map(|item| {
+                let bytes = archive(vec![
+                    (format!("{MANUFACTURER}/{AP1}.xml"), application(AP1, false, None).into_bytes()),
+                    (format!("{MANUFACTURER}/Hardware.xml"), hardware("", "", true).into_bytes()),
+                    (format!("{MANUFACTURER}/Catalog.xml"), catalog(item).into_bytes()),
+                ]);
+                store.import_bytes(&bytes).expect("package imports").package
+            })
+            .collect();
+        fs::write(packages[1].directory().join(PACKAGE_INDEX), b"{").expect("the index is cut off");
+        fs::create_dir(store.root.join("sha256-short")).expect("a directory that is no package");
+
+        let index = store.catalog_index().expect("the store can be read");
+        let items: Vec<_> = index.leaves().map(|leaf| leaf.selector.catalog_item_id.as_str()).collect();
+        assert_eq!(items, ["M-00FA_CI-kept"]);
+
+        let names: Vec<_> = index.unreadable.iter().map(|package| package.name.clone()).collect();
+        assert!(names.contains(&packages[1].digest().directory_name()), "{names:?}");
+        assert!(names.contains(&"sha256-short".to_owned()), "{names:?}");
+        assert_eq!(names.len(), 2);
     }
 
     #[test]

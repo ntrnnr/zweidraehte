@@ -39,7 +39,11 @@ fn secure_inputs(selection: BatchSelection, task: ProjectTask) -> (tempfile::Tem
     // by ETS-files. Filesystem acquisition itself is exercised independently.
     let inputs = ProjectOperationInputs {
         store,
-        resources: ProductInputs { products: fixture.products, master_data: fixture.catalogs },
+        resources: ProductInputs {
+            products: fixture.products,
+            unavailable: BTreeMap::new(),
+            master_data: fixture.catalogs,
+        },
         keyring: Some(fixture.keyring),
         selected,
         selection,

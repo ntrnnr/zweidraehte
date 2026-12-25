@@ -1,6 +1,6 @@
 //! Management access depends on identity and credentials, not desired images.
 
-use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
+use super::inputs::{CatalogAcquisition, ProductAcquisition, ProductInputs, ProjectResourceCache};
 use super::keys::KeyResolver;
 use super::revision::FileRevision;
 use super::{
@@ -417,7 +417,7 @@ fn management_inputs(
                 let scope = targets.iter().map(|target| target.id.clone()).collect();
                 let resources = ProjectResourceCache::default().load(
                     project,
-                    &scope,
+                    ProductAcquisition::Complete(&scope),
                     master_data,
                     CatalogAcquisition::SuppliedOnly,
                     files,

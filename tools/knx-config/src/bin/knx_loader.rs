@@ -1249,7 +1249,8 @@ fn print_status(store: &ProjectStore, master_data: Option<&Path>, security: &Sec
             continue;
         }
 
-        let supports_data_secure = products[id].product().supports_data_secure();
+        // The status below says why there is no product.
+        let supports_data_secure = products.get(id).map(|product| product.product().supports_data_secure());
         let programming = view.statuses[id];
         let status = if programming.is_complete() {
             "current".to_string()
@@ -1260,10 +1261,11 @@ fn print_status(store: &ProjectStore, master_data: Option<&Path>, security: &Sec
             .state()
             .is_some_and(|state| state.inconsistent_devices.iter().any(|candidate| candidate == id.as_str()));
         let data_secure = match (supports_data_secure, desired.data_secure.is_enabled()) {
-            (false, false) => "unsupported",
-            (false, true) => "invalid: enabled but unsupported",
-            (true, false) => "supported, disabled",
-            (true, true) => "supported, enabled",
+            (None, _) => "not evaluated",
+            (Some(false), false) => "unsupported",
+            (Some(false), true) => "invalid: enabled but unsupported",
+            (Some(true), false) => "supported, disabled",
+            (Some(true), true) => "supported, enabled",
         };
         println!("{id}: {status}, Data Secure {data_secure}{}", if inconsistent { ", inconsistent batch" } else { "" });
         if let Some(reason) = view.unbuildable.get(id) {

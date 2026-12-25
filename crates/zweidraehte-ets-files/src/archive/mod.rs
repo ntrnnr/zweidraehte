@@ -21,7 +21,7 @@ pub use package_store::{
     ApplicationLabel, ImportedPackage, PackageArchive, PackageCatalogIndex, PackageCatalogLeaf,
     PackageCatalogManufacturer, PackageCatalogOnlyReason, PackageCatalogSection, PackageCatalogSelector, PackageDigest,
     PackageDigestError, PackageImportNotice, PackageInstantiation, PackageInstantiationBlock, PackageProgramBinding,
-    PackageRegistration, PackageRegistrationStatus, PackageStore, PackageStoreError, StoredPackage,
+    PackageRegistration, PackageRegistrationStatus, PackageStore, PackageStoreError, StoredPackage, UnreadablePackage,
 };
 pub use product_loader::{
     LoadedProgram, ProductLoadError, ProgramSelection, load_program, resolve_loose_application_program_pairing,

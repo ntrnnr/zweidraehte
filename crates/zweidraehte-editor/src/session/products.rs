@@ -37,6 +37,18 @@ pub struct ProductLabel {
     pub mask_version: String,
 }
 
+/// A package of the project whose products cannot be used.
+/// Exhaustive by design: it is a report.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadablePackage {
+    /// The directory in the package store.
+    pub name: String,
+    /// An English error text.
+    pub reason: String,
+    /// The devices that have a product of it.
+    pub devices: Vec<ProjectDeviceId>,
+}
+
 /// How far a device is on its way to being open.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -208,9 +220,34 @@ impl Session {
         self.products.packages.get(&package)?.as_ref().ok()?.get(&selector.catalog_item_id)
     }
 
-    /// The packages that could not be read, with the reasons.
-    pub fn unreadable_packages(&self) -> impl Iterator<Item = (&ProjectPackageId, &str)> {
-        self.products.packages.iter().filter_map(|(id, result)| Some((id, result.as_ref().err()?.as_str())))
+    /// The packages that could not be read, and those that devices need and
+    /// that are missing. Not everything is known while
+    /// [`Self::is_loading_products`].
+    pub fn unreadable_packages(&self) -> Vec<UnreadablePackage> {
+        let name = |id: &ProjectPackageId| PackageDigest::from_bytes(*id.as_bytes()).directory_name();
+        let mut found: BTreeMap<_, _> = self
+            .products
+            .packages
+            .iter()
+            .filter_map(|(id, result)| Some((name(id), result.as_ref().err()?.clone())))
+            .collect();
+        for package in self.catalog.index().into_iter().flat_map(|index| &index.unreadable) {
+            found.entry(package.name.clone()).or_insert_with(|| error_message(&*package.error));
+        }
+
+        let devices = &self.editor.project().devices;
+        let uses = |device: &ProjectDevice, package: &str| {
+            let ProductReference::Package { package: id, .. } = &device.product;
+            name(id) == package
+        };
+
+        found
+            .into_iter()
+            .map(|(name, reason)| {
+                let users = devices.values().filter(|device| uses(device, &name)).map(|device| device.id.clone());
+                UnreadablePackage { devices: users.collect(), name, reason }
+            })
+            .collect()
     }
 
     /// Open `id` once its product is loaded, which happens on another
@@ -394,7 +431,7 @@ mod tests {
         assert!(session.is_loading_products());
         wait(&mut session);
 
-        assert_eq!(session.unreadable_packages().count(), 2);
+        assert_eq!(session.unreadable_packages().len(), 2);
         assert_eq!(session.product_label(&session.editor().project().devices["relay"]), None);
 
         session.load_product_labels();

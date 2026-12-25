@@ -91,7 +91,7 @@ pub fn export_ets_project(
 
     let mut export = Export::new(&store, &packages, &index, remains)?;
     match programming::statuses(project, master_data) {
-        Ok(statuses) => export.statuses = statuses,
+        Ok((statuses, unbuildable)) => export.take_statuses(statuses, unbuildable),
         Err(error) => export.report.notes.push(ExportNote::ProgrammingUnknown { reason: error_message(&error) }),
     }
     let installation = export.installation()?;

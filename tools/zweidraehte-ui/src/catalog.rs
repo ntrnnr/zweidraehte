@@ -6,7 +6,7 @@
 //! package that it was made of.
 
 use zweidraehte_editor::catalog::{is_coupler, media};
-use zweidraehte_editor::{CatalogLoad, PackageImport, Session};
+use zweidraehte_editor::{CatalogLoad, PackageImport, Session, UnreadablePackage};
 use zweidraehte_ets_files::archive::{
     PackageCatalogIndex, PackageCatalogLeaf, PackageCatalogManufacturer, PackageCatalogSection, PackageCatalogSelector,
     PackageInstantiation, PackageInstantiationBlock, PackageRegistrationStatus,
@@ -17,6 +17,7 @@ use crate::contents::{Content, Tab, medium_label};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::operations::label_of_devices;
 use crate::picker::Line;
 use crate::properties::{Properties, Section};
 use crate::table::{Cell, Row, Table};
@@ -268,6 +269,25 @@ pub fn lines(
 // ================================================================================
 // Importing
 // ================================================================================
+
+/// Which packages cannot be used, why, and which devices are without their
+/// product for it.
+pub fn unreadable_report(session: &Session, packages: &[UnreadablePackage]) -> String {
+    let mut lines = vec![texts().packages_not_read.to_owned()];
+
+    for UnreadablePackage { name, reason, devices } in packages {
+        // Enough of the digest to find the directory. Most reasons have all of
+        // its path.
+        let short: String = name.chars().take(19).collect();
+        lines.push(format!("{short}…: {reason}"));
+
+        if !devices.is_empty() {
+            lines.push((texts().package_used_by)(&label_of_devices(session, devices)));
+        }
+    }
+
+    lines.join("\n")
+}
 
 /// What came of importing files, and whether something went wrong.
 pub fn import_report(imports: &[PackageImport]) -> (String, bool) {

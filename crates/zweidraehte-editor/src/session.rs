@@ -32,7 +32,7 @@ mod products;
 mod tests;
 
 pub use catalog::{CatalogLoad, ImportedProducts, PackageImport};
-pub use products::{DeviceLoad, ProductLabel};
+pub use products::{DeviceLoad, ProductLabel, UnreadablePackage};
 
 use catalog::Catalog;
 use products::Products;

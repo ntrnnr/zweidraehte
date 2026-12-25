@@ -19,7 +19,7 @@ use crate::catalog::CatalogProduct;
 use crate::{Error, error_message};
 
 /// What is known of the packages of a project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 #[non_exhaustive]
 pub enum CatalogLoad<'a> {
     Reading,

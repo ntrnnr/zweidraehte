@@ -229,6 +229,7 @@ mod tests {
     #[test]
     fn explicit_master_data_replaces_store_names_and_clears_unknown_ids() {
         let mut catalog = PackageCatalogIndex {
+            unreadable: Vec::new(),
             manufacturers: vec![
                 PackageCatalogManufacturer {
                     id: "M-0083".into(),

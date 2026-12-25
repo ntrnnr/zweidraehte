@@ -72,6 +72,7 @@ pub const TEXTS: Texts = Texts {
     export_password_unknown: "KNX/IP passwords of which only the hash is known",
     export_file_skipped: "Files whose names cannot be signed",
     programming_unknown: "The programming status could not be determined. All devices are marked as not programmed.",
+    export_device_not_compared: "Devices without a known programming status; they are marked as not programmed",
     export_inactive_device: "Inactive devices, which ETS does not support; they are exported as regular devices",
     export_routing: "Couplers that do not use their filter table, a setting that ETS does not support",
     export_max_apdu: "Manually set telegram lengths, which ETS does not support",
@@ -761,6 +762,8 @@ pub const TEXTS: Texts = Texts {
         format!("Values applied: {taken}. Not visible in the configuration: {unshown}. Not readable: {unread}.")
     },
     catalog_not_read: |reason| format!("The products could not be loaded: {reason}"),
+    packages_not_read: "Some product packages could not be read. Their products are not available.",
+    package_used_by: |devices| format!("Used by: {devices}"),
     imported_products: |count, file| match count {
         1 => format!("Imported 1 product from {file}"),
         _ => format!("Imported {count} products from {file}"),

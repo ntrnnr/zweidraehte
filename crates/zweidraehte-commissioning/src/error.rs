@@ -34,6 +34,15 @@ pub enum Error {
     #[error("no product loaded for `{0}`")]
     MissingProduct(ProjectDeviceId),
 
+    /// The package of `device` is missing or cannot be read.
+    #[error("the product of `{device}` could not be loaded: {reason}")]
+    ProductUnavailable { device: ProjectDeviceId, reason: ErrorDetail },
+
+    /// `device` cannot be built without knowing what `other` sends, or how it
+    /// takes part in their common domain. The reason is with `other`.
+    #[error("`{device}` depends on `{other}`, whose product could not be evaluated")]
+    DependsOnProduct { device: ProjectDeviceId, other: ProjectDeviceId },
+
     #[error("project has no net `{0}`")]
     UnknownNet(NetId),
 
@@ -187,14 +196,61 @@ mod cli {
     }
 }
 
+/// A typed failure as one line for the operator.
+///
+/// `Display` alone omits the nested I/O and XML causes the libraries
+/// keep as sources. Others quote their source, which is then not repeated.
+pub fn error_message(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
+
+    while let Some(cause) = source {
+        let text = cause.to_string();
+
+        if !message.ends_with(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+
+        source = cause.source();
+    }
+
+    message
+}
+
 #[cfg(test)]
 mod tests {
-    use super::Error;
+    use super::{Error, error_message};
     use std::error::Error as _;
     use std::io;
+    use zweidraehte_ets_files::MasterDataError;
     use zweidraehte_ets_files::archive::ProductLoadError;
     use zweidraehte_ets_files::product::ProductError;
     use zweidraehte_ets_files::runtime::configuration::ConfigurationError;
+
+    #[test]
+    fn catalog_error_display_includes_the_source_path_and_io_cause() {
+        let error = Error::from(MasterDataError::Io {
+            path: "knx_master.xml".into(),
+            source: std::io::Error::new(std::io::ErrorKind::NotFound, "fixture file is missing"),
+        });
+
+        assert_eq!(
+            error_message(&error),
+            "cannot load Master Data: cannot read ETS master data from knx_master.xml: fixture file is missing"
+        );
+    }
+
+    #[test]
+    fn a_cause_that_the_error_quotes_already_is_said_once() {
+        #[derive(Debug, thiserror::Error)]
+        #[error("project I/O failed: {0}")]
+        struct Quoting(#[from] std::io::Error);
+
+        let error = Quoting(std::io::Error::other("the disk is gone"));
+
+        assert_eq!(error_message(&error), "project I/O failed: the disk is gone");
+    }
 
     #[test]
     fn product_error_adapters_preserve_messages_and_typed_causes() {

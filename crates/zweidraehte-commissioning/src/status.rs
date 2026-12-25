@@ -4,7 +4,7 @@
 //! Content checks bracket acquisition and evaluation; changes return an explicit
 //! error instead of attaching a stable-looking revision to mixed file contents.
 
-use super::inputs::{CatalogAcquisition, ProductInputs, ProjectResourceCache};
+use super::inputs::{CatalogAcquisition, ProductAcquisition, ProductInputs, ProjectResourceCache};
 use super::revision::FileRevision;
 use super::{BatchSelection, DeviceBuilds, ProgrammingView, ProjectMasterData, ProjectPlanner, ProjectProduct};
 use crate::ErrorDetail;
@@ -164,7 +164,7 @@ impl ProjectStatusCache {
                 );
                 let resources = self.resources.load(
                     &authored,
-                    &product_scope,
+                    ProductAcquisition::Available(&product_scope),
                     request.master_data,
                     CatalogAcquisition::Automatic,
                     files,
@@ -185,6 +185,8 @@ impl ProjectStatusInputs {
     pub fn store(&self) -> &ProjectStore {
         &self.store
     }
+    /// Without those whose package did not load. The status of these devices
+    /// says why.
     pub fn products(&self) -> &BTreeMap<ProjectDeviceId, ProjectProduct> {
         &self.resources.products
     }
@@ -194,6 +196,7 @@ impl ProjectStatusInputs {
     pub fn planner(&self) -> ProjectPlanner<'_> {
         ProjectPlanner::for_store(&self.authored, &self.store, &self.resources.products, self.keyring.as_ref())
             .with_master_data(&self.resources.master_data)
+            .with_unavailable(&self.resources.unavailable)
     }
 
     pub fn snapshot(&self) -> Result<ProgrammingSnapshot> {
@@ -310,6 +313,11 @@ impl ProjectPlanner<'_> {
 
             let catalog = self.master_data.cloned().unwrap_or_default().for_product(product.product())?;
             hash.part(&catalog.fingerprint());
+        }
+
+        for (id, reason) in self.unavailable.into_iter().flatten() {
+            hash.part(id.as_str().as_bytes());
+            hash.part(reason.as_bytes());
         }
 
         if let Some(keys) = self.keys {

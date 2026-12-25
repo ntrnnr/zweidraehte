@@ -145,6 +145,7 @@ pub struct Texts {
     pub export_file_skipped: &'static str,
     /// In the report of an import or an export.
     pub programming_unknown: &'static str,
+    pub export_device_not_compared: &'static str,
     pub export_inactive_device: &'static str,
     pub export_routing: &'static str,
     pub export_max_apdu: &'static str,
@@ -783,6 +784,9 @@ pub struct Texts {
     pub does_not_answer: fn(&str, &str) -> String,
     pub took_over: fn(usize, usize, usize) -> String,
     pub catalog_not_read: fn(&str) -> String,
+    pub packages_not_read: &'static str,
+    /// The names of the devices, separated by commas.
+    pub package_used_by: fn(&str) -> String,
     /// How many, and the name of the file.
     pub imported_products: fn(usize, &str) -> String,
     pub imported_before: fn(usize, &str) -> String,

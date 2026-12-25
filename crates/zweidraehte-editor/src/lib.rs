@@ -32,12 +32,13 @@ pub mod topology;
 pub mod worker;
 
 pub use document::{DeviceSettings, PreparedProduct, ProductDocument};
-pub use error::{Error, Result, error_message};
+pub use error::{Error, Result};
 pub use operation::{Operation, OperationId, OperationState, Prompt, PromptError};
 pub use product::{ObjectFlag, ProductEditor, ProductView};
 pub use project::{ProjectEditor, StatusInputs, StatusPoll};
 pub use session::{
     CatalogLoad, DeviceLoad, ImportedProducts, OperationPoll, PackageImport, ProductLabel, Session, SessionSettings,
-    TakenOver,
+    TakenOver, UnreadablePackage,
 };
 pub use zweidraehte_commissioning::dpt_bits;
+pub use zweidraehte_commissioning::error_message;
