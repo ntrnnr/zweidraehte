@@ -30,6 +30,7 @@ use crate::dialog::{Question, Reason, ask};
 use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::files::FilePicker;
+use crate::group_keys::{Consequences, secured_nets};
 use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::language::{Language, language, texts};
@@ -312,6 +313,10 @@ enum Dialog {
     EnterKey(KeyForm),
     RemoveKey {
         key: EditableKey,
+        question: Question,
+    },
+    RenewGroupKeys {
+        nets: BTreeSet<NetId>,
         question: Question,
     },
     Keyring(KeyringForm),
@@ -925,14 +930,17 @@ impl Workspace {
         if let Request::Edit(change) = request {
             return self.edit_each(items, change);
         }
-        // A dialog is only offered for one item.
-        let [item] = items.as_slice() else { return };
         if !self.finish_typing() {
             return;
         }
+        if request == Request::RenewGroupKeys {
+            return self.ask_about_group_keys(&items);
+        }
+        // The other dialogs are only offered for one item.
+        let [item] = items.as_slice() else { return };
 
         match request {
-            Request::Edit(_) => {}
+            Request::Edit(_) | Request::RenewGroupKeys => {}
             Request::Add(addition) => self.change(self.focused, Action::Add(addition)),
             Request::FixAddress => self.dialog = Some(Dialog::FixAddress(AddressForm::new(item.clone()))),
             Request::EnterKey { key, replaces } => {
@@ -1005,6 +1013,61 @@ impl Workspace {
         self.message = None;
         if let Some((device, serial)) = serial {
             self.edit(&device, Change::Text(TextField::SerialNumber, serial), None);
+        }
+        if let Some(net) = form.replaced_group_key() {
+            self.offer_group_key(net.clone());
+        }
+    }
+
+    /// Offer to program the devices that need the new key of `net`.
+    fn offer_group_key(&mut self, net: NetId) {
+        match Consequences::of(&self.session, &BTreeSet::from([net])) {
+            Ok(mut consequences) => {
+                if let Some(command) = consequences.command.take() {
+                    self.dialog = Some(Dialog::Operate { command, question: consequences.after() });
+                }
+            }
+            Err(problem) => self.message = Some(Message::Problem(problem)),
+        }
+    }
+
+    fn ask_about_group_keys(&mut self, items: &[Item]) {
+        let nets = secured_nets(&self.session, items);
+        if nets.is_empty() {
+            return;
+        }
+
+        match Consequences::of(&self.session, &nets) {
+            Ok(consequences) => {
+                let question = consequences.before(nets.len());
+                self.dialog = Some(Dialog::RenewGroupKeys { nets, question });
+            }
+            Err(problem) => self.message = Some(Message::Problem(problem)),
+        }
+    }
+
+    /// Give `nets` new keys, and program the devices that have the old ones.
+    fn renew_group_keys(&mut self, nets: &BTreeSet<NetId>) {
+        // The keys belong to the project as it is on disk. Saving it may ask for
+        // something itself, and nothing is replaced then.
+        if !self.save() {
+            return;
+        }
+
+        // What has to be programmed is found out first: once the keys are
+        // replaced, an error would leave them there with nothing to follow.
+        let renewed = Consequences::of(&self.session, nets).and_then(|consequences| {
+            let editor = self.session.editor_mut();
+            editor.renew_group_keys(nets).map_err(|error| error_message(&error))?;
+
+            Ok(consequences.command)
+        });
+
+        self.keys_changed();
+        match renewed {
+            Ok(Some(command)) => self.enqueue(command.requests(None)),
+            Ok(None) => self.message = Some(Message::Notice((texts().replaced_group_keys)(nets.len()))),
+            Err(problem) => self.message = Some(Message::Problem(problem)),
         }
     }
 
@@ -1168,6 +1231,12 @@ impl Workspace {
                 Some(true) => self.remove_key(&key),
                 Some(false) => {}
                 None => self.dialog = Some(Dialog::RemoveKey { key, question }),
+            },
+
+            Some(Dialog::RenewGroupKeys { nets, question }) => match ask(ui, &question) {
+                Some(true) => self.renew_group_keys(&nets),
+                Some(false) => {}
+                None => self.dialog = Some(Dialog::RenewGroupKeys { nets, question }),
             },
 
             Some(Dialog::Keyring(mut form)) => match form.show(ui) {

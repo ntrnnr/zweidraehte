@@ -1745,14 +1745,21 @@ part of undo.
   files or in a pasted image. No device has to be there for them. The table
   "Device certificates" of the project lists all, with the device of each.
 - Certificates, BCU keys, authentication codes and passwords can be replaced.
-  Group keys and the backbone key cannot, since the devices that have one could
-  no longer understand each other.
+  The backbone key cannot, since the routers that have it could no longer
+  understand each other.
 - A tool key can be replaced with one that is typed or generated. The device is
   then shown as one to be programmed, and gets the new key with its next
   download, whatever else that loads. Until then `keys.toml` has the old key
   under `retired_tool_key`, and the download gets into the device with it. The
   old key is deleted as soon as the device has the new one, so that a copy of
   the project from before the change can no longer reach the device.
+- A group key can be replaced as well, by one that is typed or generated.
+  "Replace and program" gives new random keys to a group address, to several that
+  are selected, to a group, or to the whole project. A question names the devices
+  that are then programmed, one group address after the other, and those that need
+  the new keys in another way: devices that were not programmed at their present
+  address yet, software that uses an interface, and external senders. The group
+  address names the devices that still have the previous key.
 - The project has buttons that import and export a keyring (`.knxkeys`). They
   need a saved project.
 

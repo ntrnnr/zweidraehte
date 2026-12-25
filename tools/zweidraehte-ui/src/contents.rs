@@ -157,6 +157,13 @@ pub fn range_of(address: GroupAddress) -> GroupRange {
     GroupRange::new(address.main_group(), Some(address.middle_group())).expect("an address has valid groups")
 }
 
+/// Whether `address` is in `range`, or in a middle group of it.
+pub fn range_holds(range: GroupRange, address: GroupAddress) -> bool {
+    let of_address = range_of(address);
+
+    of_address == range || (range.middle().is_none() && of_address.main() == range.main())
+}
+
 /// The nets by address, each with its identifier.
 fn nets_by_address(project: &AuthoredProject) -> Vec<&Net> {
     let mut nets: Vec<&Net> = project.nets.values().collect();

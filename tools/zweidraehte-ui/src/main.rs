@@ -23,6 +23,7 @@ mod expert;
 mod exporting;
 mod files;
 mod functions;
+mod group_keys;
 mod hex;
 mod highlight;
 mod home;

@@ -32,6 +32,7 @@ use crate::contents::{
 use crate::data_types::{self, Chosen, DataTypePicker};
 use crate::details;
 use crate::functions;
+use crate::group_keys::secured_nets;
 use crate::home::project_name;
 use crate::icons;
 use crate::interfaces;
@@ -223,6 +224,15 @@ pub enum Request {
     RemoveKey(EditableKey),
     Keyring(KeyringUse),
     AddCertificates,
+    /// Give the secured group addresses among the items new random keys.
+    RenewGroupKeys,
+}
+
+impl Request {
+    /// Whether it can be about several items at once.
+    pub fn is_for_several(&self) -> bool {
+        matches!(self, Self::Edit(_) | Self::RenewGroupKeys)
+    }
 }
 
 /// Something that is on or off.
@@ -268,8 +278,8 @@ pub enum Value {
         stored: Option<SecretBytes>,
         /// What to say while there is none.
         missing: &'static str,
-        /// Whether the device still has another one, which this one replaces.
-        is_pending: bool,
+        /// Who still has another one, which this one replaces.
+        pending: Option<String>,
     },
     /// Buttons with an icon and a name.
     Buttons(Vec<(&'static str, &'static str, Request)>),
@@ -361,10 +371,21 @@ impl Properties {
                 return properties;
             }
 
-            let is_pending = keys.is_pending(&row.key);
-            let value = Value::Key { key: row.key, stored, missing: row.missing, is_pending };
+            let pending = keys.pending_note(session, &row.key);
+            let value = Value::Key { key: row.key, stored, missing: row.missing, pending };
             properties.push(Section::Security, row.label, value)
         })
+    }
+
+    /// The button for new group keys, where `item` is or has a secured group
+    /// address.
+    fn group_keys(self, session: &Session, item: &Item) -> Self {
+        if secured_nets(session, std::slice::from_ref(item)).is_empty() {
+            return self;
+        }
+
+        let renew = (icons::KEY, texts().replace_and_program, Request::RenewGroupKeys);
+        self.push(Section::Security, texts().group_keys, Value::Buttons(vec![renew]))
     }
 
     /// The name goes first. Without one the identifier stands in for it.
@@ -478,7 +499,17 @@ impl Value {
                 Self::Switches(both.collect())
             }
 
-            // Keys and buttons are about one item.
+            // So are most buttons.
+            (Self::Buttons(mut buttons), Self::Buttons(others)) => {
+                buttons.retain(|button| button.2.is_for_several() && others.contains(button));
+                if buttons.is_empty() {
+                    return None;
+                }
+
+                Self::Buttons(buttons)
+            }
+
+            // Keys are about one item.
             _ => return None,
         })
     }
@@ -524,6 +555,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                     texts().as_in_product,
                 )
                 .keys(session, item, keys)
+                .group_keys(session, item)
                 .push(
                     Security,
                     texts().certificates,
@@ -618,6 +650,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .shown(Settings, texts().address, range.to_string())
                 .push(Settings, texts().special_function, Value::Switches(vec![switch]))
                 .shown(Settings, texts().also_unfiltered, by_group(by_main_group))
+                .group_keys(session, item)
                 .description_and_comment(&labels)
         }
 
@@ -656,6 +689,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
                 .choice(Security, texts().security, policies.into(), security_label(net.security))
                 .shown(Security, texts().currently, currently)
                 .keys(session, item, keys)
+                .group_keys(session, item)
                 .completion(net.labels.completion)
                 .description_and_comment(&net.labels)
                 .shown(Information, texts().identifier, id.as_str())
@@ -1544,13 +1578,13 @@ impl Form {
                             }
                         }
                     }
-                    Value::Key { key, stored, missing, is_pending } => {
+                    Value::Key { key, stored, missing, pending } => {
                         match stored {
                             Some(stored) => show_secret(ui, &property.label, &stored, self.is_revealed(&key)),
                             None => _ = ui.weak(missing),
                         }
-                        if is_pending {
-                            ui.weak(texts().written_on_download);
+                        if let Some(pending) = pending {
+                            ui.weak(pending);
                         }
                     }
                     Value::Buttons(buttons) => {

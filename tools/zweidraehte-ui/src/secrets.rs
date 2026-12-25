@@ -13,16 +13,18 @@ use zweidraehte_editor::keyring::KeyringImportSummary;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::{Session, error_message};
 use zweidraehte_project::{
-    IpServiceSecurity, KeyEpoch, Medium, NetSecurityPolicy, ProjectDevice, SpelledCredential, format_serial,
+    IpServiceSecurity, KeyEpoch, Medium, NetId, ProjectDevice, ProjectDeviceId, SpelledCredential, format_serial,
     parse_fdsk, parse_password, random_key,
 };
 
 use crate::certificates;
 use crate::contents::{label_of, name_or};
 use crate::dialog::{self, Choice, Heading, Question, Reason, field};
+use crate::group_keys;
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::operations::label_of_devices;
 use crate::theme::Palette;
 
 /// The user of a device that programs it.
@@ -40,8 +42,8 @@ pub struct StoredKeys {
     /// The item and the revision of the project they were read for.
     of: Option<(Item, u64)>,
     keys: Vec<(EditableKey, SpelledCredential)>,
-    /// Whether the tool key was changed and the device does not have it yet.
-    has_replaced_tool_key: bool,
+    /// A key that was changed, and the devices that do not have it yet.
+    pending: Option<(EditableKey, Vec<ProjectDeviceId>)>,
     /// Why they cannot be read. That is not the same as having none.
     problem: Option<String>,
 }
@@ -69,17 +71,24 @@ impl StoredKeys {
             Err(error) => self.problem = Some(error_message(&error)),
         }
 
-        if let Item::Device(id) = item {
+        let can_be_pending =
+            |key: &&EditableKey| matches!(key, EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. });
+        self.pending = self.keys.iter().map(|(key, _)| key).find(can_be_pending).and_then(|key| {
             // If the file cannot be read, that is said above.
-            let key = EditableKey::DeviceToolKey(id.clone());
-            let devices = session.editor().devices_with_other_key(&key).unwrap_or_default();
-            self.has_replaced_tool_key = !devices.is_empty();
-        }
+            let devices = session.editor().devices_with_other_key(key).unwrap_or_default();
+            (!devices.is_empty()).then(|| (key.clone(), devices))
+        });
     }
 
-    /// Whether `key` still has to be written to the device in place of another.
-    pub fn is_pending(&self, key: &EditableKey) -> bool {
-        self.has_replaced_tool_key && matches!(key, EditableKey::DeviceToolKey(_))
+    /// What to say of `key` while it still has to be written to a device in
+    /// place of another.
+    pub fn pending_note(&self, session: &Session, key: &EditableKey) -> Option<String> {
+        let (_, devices) = self.pending.as_ref().filter(|(pending, _)| pending == key)?;
+
+        Some(match key {
+            EditableKey::GroupKey { .. } => (texts().still_have_previous)(&label_of_devices(session, devices)),
+            _ => texts().written_on_download.to_owned(),
+        })
     }
 
     pub fn problem(&self) -> Option<&str> {
@@ -121,13 +130,10 @@ pub fn keys_of(session: &Session, item: &Item) -> Vec<KeyRow> {
         }
 
         Item::Net(id) => {
-            let is_secured = matches!(
-                project.effective_net_security(id),
-                Some(NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality)
-            );
+            // The present key is always the one that is meant, whatever the epoch.
             let key = EditableKey::GroupKey { net: id.clone(), epoch: KeyEpoch(1) };
 
-            vec![KeyRow::new(key, texts().group_key, is_secured, texts().made_on_save)]
+            vec![KeyRow::new(key, texts().group_key, group_keys::is_secured(session, id), texts().made_on_save)]
         }
 
         Item::Device(id) => project.devices.get(id).map(|device| keys_of_device(session, device)).unwrap_or_default(),
@@ -233,6 +239,7 @@ impl KeyForm {
         let warning = match self.key {
             EditableKey::AccessKey(_) => texts().replaces_access_key,
             EditableKey::DeviceToolKey(_) => texts().replaces_tool_key,
+            EditableKey::GroupKey { .. } => texts().replaces_group_key,
             EditableKey::AuthenticationCode(_) | EditableKey::IpPassword { .. } => texts().replaces_password,
             _ => texts().replaces_certificate,
         };
@@ -262,7 +269,7 @@ impl KeyForm {
             }
 
             // Nobody has to think of a key that only tools ever use.
-            let can_generate = matches!(self.key, EditableKey::DeviceToolKey(_));
+            let can_generate = matches!(self.key, EditableKey::DeviceToolKey(_) | EditableKey::GroupKey { .. });
             if can_generate && ui.button(format!("{}  {}", icons::KEY, texts().generate)).clicked() {
                 match random_key() {
                     Ok(key) => self.text = key.iter().map(|octet| format!("{octet:02X}")).collect(),
@@ -298,6 +305,14 @@ impl KeyForm {
 
         self.problem = stored.err().map(|error| error_message(&error));
         self.problem.is_none()
+    }
+
+    /// The group address whose key this one replaces, if it is one of those.
+    pub fn replaced_group_key(&self) -> Option<&NetId> {
+        match &self.key {
+            EditableKey::GroupKey { net, .. } => self.replaces.then_some(net),
+            _ => None,
+        }
     }
 
     /// The device that gets its serial number from the certificate, and that

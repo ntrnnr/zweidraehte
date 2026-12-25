@@ -33,7 +33,7 @@ use zweidraehte_editor::status::StatusMessage;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_ets_files::runtime::parser::parse_application_program;
-use zweidraehte_project::{IpAssignment, LoadedPart, Medium, NetSecurityPolicy, ProjectDeviceId};
+use zweidraehte_project::{IpAssignment, KeyEpoch, LoadedPart, Medium, NetId, NetSecurityPolicy, ProjectDeviceId};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::app::App;
@@ -2118,6 +2118,44 @@ fn a_tool_key_is_changed_and_waits_for_the_next_download() {
     let stored = editor.stored_keys(&[key]).expect("the keys read").remove(0).expect("it is there");
     assert_eq!(stored.text.as_str().map(str::len), Ok(32));
     assert_ne!(stored.text.as_str(), Ok(old));
+}
+
+#[test]
+fn group_keys_are_replaced_once_the_consequences_are_known() {
+    let project = secured_house();
+    let mut harness = window_after(Theme::Light, Some(&project), |app| {
+        open_product(app, DIMMER);
+        app.editor_mut().save(None).expect("the save makes the keys");
+    });
+    let net = |id: &str| EditableKey::GroupKey { net: NetId::new(id).expect("a literal"), epoch: KeyEpoch(1) };
+    let keys = [net("kitchen_light"), net("hall_light")];
+    let stored = |harness: &mut Harness<'_, App>| {
+        let stored = harness.state_mut().editor_mut().stored_keys(&keys).expect("the keys read").into_iter();
+        stored.map(|key| key.map(|key| key.text)).collect::<Vec<_>>()
+    };
+    let before = stored(&mut harness);
+    assert!(before.iter().all(Option::is_some));
+    let button = format!("{}  Replace and program", icons::KEY);
+
+    harness.get_by_role_and_label(Role::TreeItem, "Group addresses").click();
+    harness.run();
+    show_section(&mut harness, "Security");
+    harness.get_by_role_and_label(Role::Button, &button).click();
+    harness.run();
+
+    // No device has been loaded, so there is none to program now.
+    assert!(has_text(&harness, "New random keys will be generated for"));
+    assert!(has_text(&harness, "have not been programmed with their current individual address"));
+    harness.get_by_role_and_label(Role::Button, "Cancel").click();
+    harness.run();
+    assert_eq!(stored(&mut harness), before);
+
+    harness.get_by_role_and_label(Role::Button, &button).click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Button, "Replace").click();
+    harness.run();
+    assert!(has_text(&harness, "group keys have been replaced"));
+    assert!(before.iter().zip(stored(&mut harness)).all(|(before, after)| *before != after));
 }
 
 #[test]

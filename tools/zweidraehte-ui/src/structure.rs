@@ -13,7 +13,7 @@ use zweidraehte_ets_files::archive::PackageCatalogSelector;
 use zweidraehte_project::{AuthoredProject, GroupRange, Net, NetId, ProjectDevice, SegmentRef, SpaceId, TradeId};
 
 use crate::catalog;
-use crate::contents::{is_in, label_of, label_of_all, linked_nets, name_or, range_of};
+use crate::contents::{is_in, label_of, label_of_all, linked_nets, name_or, range_holds};
 use crate::details::remove_task;
 use crate::dialog::{Question, Reason};
 use crate::functions::remove_point;
@@ -382,10 +382,7 @@ pub fn deletion_question(session: &Session, items: &[Item]) -> Option<Question> 
 fn links_of(project: &AuthoredProject, item: &Item) -> usize {
     let is_gone = |id: &NetId| match item {
         Item::Net(net) => net == id,
-        Item::Range(range) => project.nets.get(id).is_some_and(|net| {
-            let of_net = range_of(net.address);
-            of_net == *range || (range.middle().is_none() && of_net.main() == range.main())
-        }),
+        Item::Range(range) => project.nets.get(id).is_some_and(|net| range_holds(*range, net.address)),
         _ => false,
     };
 
