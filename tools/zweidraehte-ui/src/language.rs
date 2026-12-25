@@ -725,6 +725,8 @@ pub struct Texts {
     pub take_over_values: &'static str,
     pub still_running: &'static str,
     pub interrupts_operation: &'static str,
+    pub interrupts_import: &'static str,
+    pub interrupts_export: &'static str,
     pub close_anyway: &'static str,
 
     // What a project keeps for its reader

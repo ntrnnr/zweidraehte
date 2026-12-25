@@ -2,6 +2,8 @@
 //! import could not take over.
 
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::mpsc::Sender;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::thread;
 
@@ -84,9 +86,6 @@ impl Import {
 
     /// Read the file beside the window, as that takes a while: it evaluates
     /// the product of every device.
-    ///
-    // TODO: ask before the window closes on an import. Its thread ends with
-    // the window, which can leave a project without its keys.
     fn start(&mut self, context: &Context, form: Form) {
         let (sender, result) = channel();
         let context = context.clone();
@@ -99,6 +98,21 @@ impl Import {
         });
 
         self.running = Some(Running { form, result });
+    }
+
+    /// Wait for a result that the test sends.
+    #[cfg(test)]
+    pub fn run_fixture(&mut self, file: PathBuf) -> Sender<Result<ImportReport, Error>> {
+        let (sender, result) = channel();
+        self.running = Some(Running { form: Form::new(file), result });
+
+        sender
+    }
+
+    /// Whether a file is being read. The thread ends with the window, and
+    /// would leave a project without its keys.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
     }
 
     fn poll(&mut self) -> Option<ImportAction> {

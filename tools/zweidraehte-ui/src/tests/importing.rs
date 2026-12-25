@@ -2,6 +2,7 @@
 
 use std::io::{Cursor, Write as _};
 
+use eframe::egui::{ViewportCommand, ViewportEvent, ViewportId};
 use zip::write::{FileOptions, SimpleFileOptions};
 use zip::{AesMode, ZipWriter};
 
@@ -115,4 +116,38 @@ fn a_protected_file_asks_for_its_password_and_a_taken_folder_for_another() {
     harness.run();
     start(&mut harness);
     wait_for(&mut harness, "This folder already contains a project.");
+}
+
+/// Ask the window to close, as its frame does. Returns whether it may.
+fn close_window(harness: &mut Harness<'_, App>) -> bool {
+    let viewport = harness.input_mut().viewports.entry(ViewportId::ROOT).or_default();
+    viewport.events.push(ViewportEvent::Close);
+    harness.step();
+
+    let commands = &harness.output().viewport_output[&ViewportId::ROOT].commands;
+    let is_held = commands.contains(&ViewportCommand::CancelClose);
+    harness.input_mut().viewports.entry(ViewportId::ROOT).or_default().events.clear();
+    harness.run_steps(5);
+
+    !is_held
+}
+
+/// The thread of an import ends with the window, and would leave half a project.
+#[test]
+fn the_window_does_not_close_on_an_import_unasked() {
+    let mut harness = window(Theme::Light, None);
+    let import = harness.state_mut().import_mut().run_fixture("school.knxproj".into());
+
+    assert!(!close_window(&mut harness));
+    assert!(has_text(&harness, "The ETS import is not finished."));
+    harness.get_by_role_and_label(Role::Button, "Cancel").click();
+    harness.run_steps(5);
+    assert!(!has_text(&harness, "The ETS import is not finished."));
+
+    // Once it is through there is nothing left to ask.
+    assert!(!close_window(&mut harness));
+    drop(import);
+    harness.run_steps(5);
+    assert!(!has_text(&harness, "The ETS import is not finished."));
+    assert!(close_window(&mut harness));
 }

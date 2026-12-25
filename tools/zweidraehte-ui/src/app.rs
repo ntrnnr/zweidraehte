@@ -79,8 +79,8 @@ pub struct App {
     /// Why the last project could not be opened.
     problem: Option<String>,
     closing: Option<Closing>,
-    /// What is to be closed once the user has agreed to interrupt the
-    /// operation that runs.
+    /// What is to be closed once the user has agreed to interrupt what
+    /// runs.
     interrupting: Option<Closing>,
     /// The user has decided, so the window closes the next time.
     may_quit: bool,
@@ -182,6 +182,11 @@ impl App {
     }
 
     #[cfg(test)]
+    pub fn import_mut(&mut self) -> &mut Import {
+        &mut self.import
+    }
+
+    #[cfg(test)]
     pub fn session_mut(&mut self) -> &mut Session {
         self.workspace_mut().session_mut()
     }
@@ -193,7 +198,7 @@ impl App {
 
     /// Close a project, or ask what becomes of its edits first.
     fn ask_to_close(&mut self, index: usize) {
-        if self.projects[index].has_running_operation() {
+        if !self.interrupted_by(Closing::Project(index)).is_empty() {
             self.page = Page::Project(index);
             self.interrupting = Some(Closing::Project(index));
         } else {
@@ -213,14 +218,42 @@ impl App {
         }
     }
 
-    /// Ask before an operation is left to itself. The worker is a thread of
-    /// this program, so one that ends takes it along in the middle of a load.
+    /// What would be interrupted by closing `closing`, each with what comes of
+    /// it. All of it runs on threads of this program, which end with it.
+    fn interrupted_by(&self, closing: Closing) -> Vec<&'static str> {
+        let has_operation = match closing {
+            Closing::Project(index) => self.projects[index].has_running_operation(),
+            Closing::Window => self.projects.iter().any(Workspace::has_running_operation),
+        };
+        // Neither of these belongs to a tab.
+        let is_window = matches!(closing, Closing::Window);
+
+        [
+            (has_operation, texts().interrupts_operation),
+            (is_window && self.import.is_running(), texts().interrupts_import),
+            (is_window && self.export.is_running(), texts().interrupts_export),
+        ]
+        .into_iter()
+        .filter_map(|(is_running, text)| is_running.then_some(text))
+        .collect()
+    }
+
+    /// Ask before something is left unfinished.
     fn show_running_question(&mut self, ui: &Ui) {
         let Some(closing) = self.interrupting else { return };
 
+        // It can come to its end while the question is open. There is a report
+        // to read then, so the window does not close by itself.
+        let interrupted = self.interrupted_by(closing);
+        if interrupted.is_empty() {
+            self.interrupting = None;
+            return;
+        }
+
+        let reason = |text: &str| Reason { text: text.to_owned(), list: Vec::new() };
         let question = Question {
             title: texts().still_running.to_owned(),
-            reasons: vec![Reason { text: texts().interrupts_operation.to_owned(), list: Vec::new() }],
+            reasons: interrupted.into_iter().map(reason).collect(),
             yes: texts().close_anyway,
         };
         let Some(answer) = dialog::ask(ui, &question) else { return };
@@ -237,8 +270,8 @@ impl App {
         }
     }
 
-    /// Hold the window open while a project has unsaved edits or an operation
-    /// that runs, and ask.
+    /// Hold the window open while a project has unsaved edits or something
+    /// runs, and ask.
     fn guard_window(&mut self, context: &Context) {
         let is_closing = context.input(|input| input.viewport().close_requested());
 
@@ -246,7 +279,7 @@ impl App {
             return;
         }
 
-        if self.projects.iter().any(Workspace::has_running_operation) {
+        if !self.interrupted_by(Closing::Window).is_empty() {
             context.send_viewport_cmd(ViewportCommand::CancelClose);
             self.closing = None;
             self.interrupting = Some(Closing::Window);

@@ -654,6 +654,8 @@ pub const TEXTS: Texts = Texts {
     take_over_values: "Apply these values to the project",
     still_running: "An operation is still running",
     interrupts_operation: "A device that is currently being programmed may be left without a working application. Queued operations will be discarded.",
+    interrupts_import: "The ETS import is not finished. The imported project will be incomplete.",
+    interrupts_export: "The ETS export is not finished. No export file will be written.",
     close_anyway: "Close anyway",
 
     // What a project keeps for its reader

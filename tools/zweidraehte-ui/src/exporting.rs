@@ -135,6 +135,11 @@ impl Export {
         self.running = Some(Running { form, result });
     }
 
+    /// Whether a file is being written. The thread ends with the window.
+    pub fn is_running(&self) -> bool {
+        self.running.is_some()
+    }
+
     fn poll(&mut self) {
         let Some(running) = &self.running else { return };
         let answer = match running.result.try_recv() {
