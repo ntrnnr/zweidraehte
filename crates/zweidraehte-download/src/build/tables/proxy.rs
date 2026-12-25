@@ -17,6 +17,10 @@
 //!   PID 82  broadcast firewall 0 = on, 1 = off
 //! ```
 //!
+//! A coupler can be a proxy when its hardware declares that capability. The
+//! table size in its program does not say so: a program can have one while the
+//! hardware it is registered for has no such tables, and then refuses them.
+//!
 //! A program that can be a proxy gets these on every download of a device
 //! whose security is on and which filters group addresses, even with no
 //! address to proxy; the list is then empty. All their controls run only on
@@ -59,7 +63,7 @@ impl Builder<'_> {
     fn is_proxy(&self, filters: bool) -> bool {
         let first = self.first();
         filters
-            && first.options.max_security_proxy_group_key_table_entries().value > 0
+            && first.proxied_group_capacity() > 0
             && first.options.is_secure_enabled().value
             && self.device().keys.tool_key().is_some()
     }
@@ -82,7 +86,7 @@ impl Builder<'_> {
             return Ok(());
         }
 
-        let capacity = self.first().options.max_security_proxy_group_key_table_entries().value;
+        let capacity = self.first().proxied_group_capacity();
 
         // ================================================================================
         // The proxied groups, in address order
@@ -279,7 +283,7 @@ impl Builder<'_> {
     /// did not: a proxy that filters nothing, or whose security is off, still
     /// follows what the installation asks of its firewall.
     pub(in crate::build) fn set_firewall(&mut self) {
-        if self.first().options.max_security_proxy_group_key_table_entries().value == 0 {
+        if self.first().proxied_group_capacity() == 0 {
             return;
         }
 

@@ -6020,6 +6020,16 @@ fn try_proxy_build(
     address: IndividualAddress,
     keys: ResolvedKeyMaterial,
 ) -> Result<(Vec<String>, crate::image::Image), crate::BuildError> {
+    declared_coupler_build(address, keys, vec![zweidraehte_ets_files::schema::CouplerCapability::SecurityProxy])
+}
+
+/// The router object's controls and the image for a coupler whose hardware
+/// declares `capabilities`. Its program has room for two proxied groups.
+fn declared_coupler_build(
+    address: IndividualAddress,
+    keys: ResolvedKeyMaterial,
+    capabilities: Vec<zweidraehte_ets_files::schema::CouplerCapability>,
+) -> Result<(Vec<String>, crate::image::Image), crate::BuildError> {
     let xml = MASTER_DATA
         .replace("{features}", "")
         .replace("{resources}", FILTER_TABLE_RESOURCE)
@@ -6038,7 +6048,8 @@ fn try_proxy_build(
     )
     .expect("fixture product parses")
     .bind_master_data(Arc::clone(&catalog))
-    .expect("fixture document binds");
+    .expect("fixture document binds")
+    .bind_coupler_capabilities(capabilities);
     let device = Device::new(&product, InstallationConfiguration::new(address), &EncodedConfiguration::default(), keys)
         .expect("fixture device normalizes");
     let profile = crate::build::device_profile(&catalog, "MV-0912", &device).expect("the fixture mask resolves");
@@ -6089,6 +6100,20 @@ fn secured() -> ResolvedKeyMaterial {
     ResolvedKeyMaterial::default()
         .with_tool_key([0x55; 16])
         .with_application_security(crate::provider::SecurityConfig::new(Vec::new(), Vec::new(), Vec::new()))
+}
+
+#[test]
+fn a_coupler_whose_hardware_is_no_security_proxy_gets_no_proxy_tables() {
+    // The first version of a coupler can have the table's size in its program
+    // and refuse the properties the table is written to.
+    let (controls, _) =
+        declared_coupler_build(IndividualAddress::new(1, 1, 0), secured(), Vec::new()).expect("the fixture builds");
+
+    let of_a_proxy = |control: &&String| [" 80 ", " 81 ", " 82 "].iter().any(|property| control.contains(property));
+    assert_eq!(controls.iter().filter(of_a_proxy).collect::<Vec<_>>(), Vec::<&String>::new());
+
+    let (controls, _) = try_proxy_build(IndividualAddress::new(1, 1, 0), secured()).expect("the fixture builds");
+    assert!(controls.iter().any(|control| control.contains(" 81 ")), "{controls:?}");
 }
 
 #[test]

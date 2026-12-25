@@ -101,6 +101,20 @@ pub struct TableLocation {
 }
 
 impl Application {
+    /// How many group addresses the device can encrypt or decrypt between its
+    /// two sides; 0 where it is no security proxy.
+    ///
+    /// The table size of the program only counts for hardware that declares the
+    /// capability. The first version of a coupler can have it in its program
+    /// without the properties the table is written to.
+    pub(crate) fn proxied_group_capacity(&self) -> u16 {
+        if !self.coupler_capabilities.contains(&CouplerCapability::SecurityProxy) {
+            return 0;
+        }
+
+        self.options.max_security_proxy_group_key_table_entries().value
+    }
+
     /// The manufacturer the program was first made for, where its ID names
     /// one in a last part, as `M-0007_A-A018-11-2E6B-O0002` names `0002h`.
     /// A program one manufacturer sells for another's hardware has it.
