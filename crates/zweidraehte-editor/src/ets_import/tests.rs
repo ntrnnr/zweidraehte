@@ -157,9 +157,9 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
           <ParameterInstanceRef RefId="M-00FA_A-1_P-9_R-9" Value="1"/>
         </ParameterInstanceRefs>
         <ComObjectInstanceRefs>
-          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-2 GA-1 GA-2" ReadFlag="Enabled" Text="Ceiling" FunctionText="On and off" DatapointType="DPST-1-1"/>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_O-1_R-1" Links="GA-5 GA-1 GA-5" ReadFlag="Enabled" Text="Ceiling" FunctionText="On and off" DatapointType="DPST-1-1"/>
           <ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-1"/>
-          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_SM-1_M-3_MI-1_SM-1_O-1_R-1" Links="GA-2"/>
+          <ComObjectInstanceRef RefId="MD-1_M-1_MI-2_SM-1_M-3_MI-1_SM-1_O-1_R-1" Links="GA-5"/>
         </ComObjectInstanceRefs>
         <ModuleInstances>
           <ModuleInstance Id="MD-1_M-1_MI-1" RefId="MD-1_M-1" RepeatIndex="70x1 71x1"/>
@@ -179,7 +179,7 @@ const TOPOLOGY: &str = r#"<Area Address="1" Name="Ground">
   </Line>
 </Area><UnassignedDevices><DeviceInstance Id="P-0001-0_DI-6" Name="Spare" ProductRefId="M-00FA_H-1_P-1" Hardware2ProgramRefId="M-00FA_H-1_HP-1">
   <ParameterInstanceRefs><ParameterInstanceRef RefId="M-00FA_A-1_MD-1_M-1_MI-1_P-1_R-1" Value="1"/></ParameterInstanceRefs>
-  <ComObjectInstanceRefs><ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-2"/></ComObjectInstanceRefs>
+  <ComObjectInstanceRefs><ComObjectInstanceRef RefId="MD-1_M-1_MI-1_O-1_R-1" Links="GA-5"/></ComObjectInstanceRefs>
   <ModuleInstances><ModuleInstance Id="MD-1_M-1_MI-1" RefId="MD-1_M-1" RepeatIndex="70x1 71x1"/></ModuleInstances>
 </DeviceInstance></UnassignedDevices>"#;
 
@@ -187,7 +187,7 @@ const BUILDING: &str = r#"<Space Type="Building" Name="House"><Space Type="Build
 
 const GROUPS: &str = r#"<GroupRange RangeStart="1" RangeEnd="2047" Name="Lights" Description="All of them"><GroupRange RangeStart="1" RangeEnd="255" Name="Switching" Unfiltered="true">
   <GroupAddress Id="P-0001-0_GA-1" Address="1" Name="Kitchen" DatapointType="DPST-1-1" Key="AAECAwQFBgcICQoLDA0ODw=="/>
-  <GroupAddress Id="P-0001-0_GA-2" Address="2" Name="Kitchen" DatapointType="DPT-1" Security="Off"/>
+  <GroupAddress Id="P-0001-0_GA-5" Address="2" Name="Kitchen" DatapointType="DPT-1" Security="Off"/>
 </GroupRange><GroupRange RangeStart="300" RangeEnd="310" Name="Odd"/></GroupRange>"#;
 
 /// The masks of both products, as far as their downloads need them.

@@ -215,6 +215,8 @@ impl<'s> Import<'s> {
                 (id.as_str().to_owned(), device)
             })
             .collect();
+        remains.nets = self.nets.iter().map(|(id, (net, _))| (net.as_str().to_owned(), id.clone())).collect();
+        remains.count();
 
         remains
     }

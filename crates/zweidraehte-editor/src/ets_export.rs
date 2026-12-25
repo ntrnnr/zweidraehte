@@ -37,9 +37,9 @@ use zweidraehte_ets_files::signing::{ConverterKey, unsignable_character};
 use zweidraehte_project::{
     AuthoredProject, BuildingSpace, Completion, CouplerRoutingPolicy, DomainAddress, FunctionId, GroupRange,
     InactiveObject, IpAssignment, IpLineConfiguration, IpServiceSecurity, KeyId, KeyKind, KeyMaterialSource, KeyOrigin,
-    KeyScope, KeyStoreError, Labels, LoadedKeyRecord, Medium, NetId, NetSecurityPolicy, ProductReference,
-    ProjectDevice, ProjectDeviceId, ProjectStore, SecretBytes, SegmentRef, SenderIdentity, TopologyLine, TradeTree,
-    format_serial, parse_access_key, parse_fdsk, parse_key16,
+    KeyScope, KeyStoreError, Labels, LoadedKeyRecord, Medium, NetSecurityPolicy, ProductReference, ProjectDevice,
+    ProjectDeviceId, ProjectStore, SecretBytes, SegmentRef, SenderIdentity, TopologyLine, TradeTree, format_serial,
+    parse_access_key, parse_fdsk, parse_key16,
 };
 use zweidraehte_proto::address::GroupAddress;
 
@@ -96,8 +96,7 @@ pub fn export_ets_project(
     }
     let installation = export.installation()?;
     let information = export.information()?;
-    let Export { leaves, devices, mut remains, mut report, .. } = export;
-    remains.devices = devices;
+    let Export { leaves, remains, mut report, .. } = export;
 
     let mut result = EtsProject::default();
     result.name = information.labels.name.clone().unwrap_or_else(|| {
@@ -141,15 +140,16 @@ struct Export<'p> {
     store: &'p ProjectStore,
     packages: &'p PackageStore,
     index: &'p PackageCatalogIndex,
+    /// It has every device and group address of the project.
     remains: EtsRemains,
+    /// The devices that had an identifier in ETS before.
+    were_in_ets: BTreeSet<String>,
     /// The products in use, by their package.
     leaves: BTreeMap<PackageDigest, Vec<&'p PackageCatalogLeaf>>,
     /// Where the modules of each program are written, by its identifier.
     places: BTreeMap<String, BTreeMap<String, Vec<u32>>>,
     /// The identifiers in the file.
-    nets: BTreeMap<&'p NetId, String>,
     lines: BTreeMap<(u8, u8), String>,
-    devices: BTreeMap<String, DeviceRemains>,
     /// The users of each device whose password the project has.
     password_users: BTreeMap<String, Vec<NonZeroU8>>,
     /// Which parts each device holds as the project has them now.
@@ -162,7 +162,7 @@ impl<'p> Export<'p> {
         store: &'p ProjectStore,
         packages: &'p PackageStore,
         index: &'p PackageCatalogIndex,
-        remains: EtsRemains,
+        mut remains: EtsRemains,
     ) -> Result<Self> {
         let mut password_users: BTreeMap<String, Vec<NonZeroU8>> = BTreeMap::new();
         let keys = store.keys().map(|keys| keys.list()).transpose()?;
@@ -174,25 +174,12 @@ impl<'p> Export<'p> {
 
         let project = store.authored();
 
-        // The file has the addresses in their order.
-        let mut nets: Vec<_> = project.nets.values().collect();
-        nets.sort_by_key(|net| net.address.0);
-        let nets = (1..).zip(nets).map(|(number, net)| (&net.id, format!("GA-{number}"))).collect();
-
         let lines = project.topology_tree().into_iter().flat_map(|area| area.lines);
         let lines = (1..).zip(lines).map(|(number, line)| ((line.area, line.number), format!("L-{number}"))).collect();
 
-        // A device that was in ETS keeps the identifier it had there.
-        let numbers = remains.devices.values().filter_map(|device| device.id.strip_prefix("DI-")?.parse::<u32>().ok());
-        let mut next = numbers.max().unwrap_or(0);
-        let devices = project.devices.keys().map(|id| {
-            let device = remains.devices.get(id.as_str()).cloned().unwrap_or_else(|| {
-                next += 1;
-                DeviceRemains { id: format!("DI-{next}"), ..DeviceRemains::default() }
-            });
-            (id.as_str().to_owned(), device)
-        });
-        let devices = devices.collect();
+        // What was in ETS keeps the identifier it had there.
+        let were_in_ets = remains.devices.keys().cloned().collect();
+        remains.follow(project);
 
         Ok(Self {
             project,
@@ -200,11 +187,10 @@ impl<'p> Export<'p> {
             packages,
             index,
             remains,
+            were_in_ets,
             leaves: BTreeMap::new(),
             places: BTreeMap::new(),
-            nets,
             lines,
-            devices,
             password_users,
             statuses: programming::Statuses::new(),
             report: ExportReport::default(),
@@ -352,7 +338,7 @@ impl<'p> Export<'p> {
             .zip(keys)
             .map(|(net, key)| {
                 let mut address = EtsGroupAddress::default();
-                address.id = self.nets[&net.id].clone();
+                address.id = self.remains.nets[net.id.as_str()].clone();
                 address.address = u16::from_be_bytes(net.address.0);
                 address.labels = labels(&net.labels);
                 if address.labels.name.is_none() && !is_numbered(net.id.as_str(), "ga") {
@@ -445,7 +431,7 @@ impl<'p> Export<'p> {
         function.number.clone_from(&source.number);
         for source in &source.points {
             let mut point = EtsFunctionPoint::default();
-            point.link = self.nets[&source.net].clone();
+            point.link = self.remains.nets[source.net.as_str()].clone();
             point.role.clone_from(&source.role);
             point.name.clone_from(&source.name);
             function.points.push(point);
@@ -467,7 +453,7 @@ impl<'p> Export<'p> {
     }
 
     fn device_ids(&self, devices: &[ProjectDeviceId]) -> Vec<String> {
-        devices.iter().map(|device| self.devices[device.as_str()].id.clone()).collect()
+        devices.iter().map(|device| self.remains.devices[device.as_str()].id.clone()).collect()
     }
 
     // ================================================================================
@@ -555,8 +541,8 @@ impl<'p> Export<'p> {
         }
 
         let mut result = EtsDevice::default();
-        let remains = self.devices[source.id.as_str()].clone();
-        let was_in_ets = self.remains.devices.contains_key(source.id.as_str());
+        let remains = self.remains.devices[source.id.as_str()].clone();
+        let was_in_ets = self.were_in_ets.contains(source.id.as_str());
         result.id.clone_from(&remains.id);
         if let Some(rest) = &remains.rest {
             result.rest = EtsRest::parse(rest)?;
@@ -685,7 +671,7 @@ impl<'p> Export<'p> {
 
     /// The identifiers of the group addresses of `object`.
     fn links(&self, object: &InactiveObject) -> Vec<String> {
-        object.memberships.iter().map(|membership| self.nets[&membership.net].clone()).collect()
+        object.memberships.iter().map(|membership| self.remains.nets[membership.net.as_str()].clone()).collect()
     }
 
     // ================================================================================
@@ -705,7 +691,7 @@ impl<'p> Export<'p> {
         for (number, declared) in &source.details.interfaces {
             let interface = interfaces.entry(*number).or_default();
             interface.labels = labels(&declared.labels);
-            interface.links = declared.nets.iter().map(|net| self.nets[net].clone()).collect();
+            interface.links = declared.nets.iter().map(|net| self.remains.nets[net.as_str()].clone()).collect();
         }
 
         for user_id in self.password_users.get(source.id.as_str()).cloned().unwrap_or_default() {

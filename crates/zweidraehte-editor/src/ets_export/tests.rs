@@ -121,6 +121,9 @@ fn a_device_keeps_what_ets_knows_it_by() {
     assert_eq!(project.files["UserFiles/Plan.txt"], b"The plan");
 
     let installation = &project.installations[0];
+    let addresses: Vec<_> =
+        installation.group_addresses.iter().map(|address| (address.address, address.id.as_str())).collect();
+    assert_eq!(addresses, [(1, "GA-1"), (2, "GA-5")]);
     let line = &installation.areas[0].lines[1];
     let without_address = line.segments[0].devices.iter().filter(|device| device.address.is_none());
     assert_eq!(without_address.map(|device| device.id.as_str()).collect::<Vec<_>>(), ["DI-7", "DI-2"]);

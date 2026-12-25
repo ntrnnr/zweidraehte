@@ -12,6 +12,7 @@ use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use super::render::draft_net;
 use super::{ProjectEditor, SerialUpdates};
+use crate::ets_rest::EtsRemains;
 use crate::fixture::{DELAY, LEVEL, OBJECT, PROJECT, bench, id, level, links, open, set_level};
 use crate::ip::{IpSide, first_configuration, free_addresses};
 use crate::keys::EditableKey;
@@ -235,12 +236,22 @@ fn a_save_forgets_the_devices_that_are_gone_however_they_went() {
         assert!(keys_name_relay(editor));
     };
 
+    let mut remains = EtsRemains::new(None);
+    remains.follow(editor.project());
+    remains.save(editor.path()).expect("it can be written");
+    let known_to_ets = |editor: &ProjectEditor| -> Vec<_> {
+        let remains = EtsRemains::load(editor.path()).expect("it can be read").expect("it is there");
+        remains.devices.into_keys().collect()
+    };
+
     enter_key(&mut editor);
     editor.apply_topology(&TopologyAction::RemoveDevice(id("relay"))).expect("relay is deleted");
     assert!(editor.device(&id("relay")).is_none(), "a deleted device is closed");
     assert!(keys_name_relay(&editor), "nothing is lost before the save");
+    assert_eq!(known_to_ets(&editor), ["button", "relay"]);
     editor.save(None).expect("project saves");
     assert!(!keys_name_relay(&editor));
+    assert_eq!(known_to_ets(&editor), ["button"], "another device can be called that now");
 
     // Saved in between, the device can have a key again by the time it
     // goes for the second time.

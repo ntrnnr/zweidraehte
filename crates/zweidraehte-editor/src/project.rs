@@ -23,6 +23,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::document::{DeviceSettings, PreparedProduct};
+use crate::ets_rest::EtsRemains;
 use crate::ip::first_security;
 use crate::product::{DownloadPlan, PreviewContext, ProductEditor};
 use crate::status::StatusCalculation;
@@ -719,6 +720,12 @@ impl ProjectEditor {
             self.forget.iter().filter(|device| !self.draft.devices.contains_key(*device)).cloned().collect();
         writer.forget_devices(&forget).map_err(Error::Forget)?;
         self.forget.clear();
+
+        // The project is saved and its keys are in order. What an export to ETS
+        // takes from beside it is worth a word, and no error.
+        if let Err(error) = EtsRemains::forget_deleted(&self.path, &self.draft) {
+            self.notice = Some(format!("the data for ETS still has what was deleted: {error}"));
+        }
 
         Ok(())
     }

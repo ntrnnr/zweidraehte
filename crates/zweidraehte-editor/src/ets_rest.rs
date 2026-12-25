@@ -48,9 +48,20 @@ pub(crate) struct EtsRemains {
     /// The part of the information that nobody read, as XML.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub information: Option<String>,
+    /// The highest number that a device and a group address were given. One
+    /// that is gone does not leave its number to another: the data of an app
+    /// may still refer to it.
+    #[serde(default)]
+    pub last_device: u32,
+    #[serde(default)]
+    pub last_net: u32,
     /// By the identifiers of the devices in the project.
     #[serde(default)]
     pub devices: BTreeMap<String, DeviceRemains>,
+    /// The identifiers of the group addresses in ETS, such as `GA-12`, by those
+    /// of the nets in the project.
+    #[serde(default)]
+    pub nets: BTreeMap<String, String>,
     /// By the segments in the project, such as `1.1/0`.
     #[serde(skip)]
     pub connections: BTreeMap<String, EtsConnection>,
@@ -145,20 +156,71 @@ impl EtsRemains {
 
     /// `None` where the project never was in ETS.
     pub fn load(project: &Path) -> Result<Option<Self>> {
-        let directory = Self::directory(project);
-        let path = directory.join(DOCUMENT);
+        let Some(mut remains) = Self::load_document(project)? else { return Ok(None) };
+        read_files(&Self::directory(project).join(FILES), "", &mut remains.files)?;
+        remains.connections = load_connections(project)?;
+
+        Ok(Some(remains))
+    }
+
+    /// What the documents say, without the files and the connections.
+    fn load_document(project: &Path) -> Result<Option<Self>> {
+        let path = Self::directory(project).join(DOCUMENT);
         let source = match fs::read_to_string(&path) {
             Ok(source) => source,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(source) => return Err(Error::Read { path, source }),
         };
 
-        let mut remains: Self =
-            toml::from_str(&source).map_err(|error| Error::Read { path, source: io::Error::other(error) })?;
-        read_files(&directory.join(FILES), "", &mut remains.files)?;
-        remains.connections = load_connections(project)?;
+        toml::from_str(&source).map(Some).map_err(|error| Error::Read { path, source: io::Error::other(error) })
+    }
 
-        Ok(Some(remains))
+    /// Give every device and group address of `project` an identifier that has
+    /// none yet, and forget those that are gone.
+    pub fn follow(&mut self, project: &AuthoredProject) {
+        self.retain(project);
+
+        for id in project.devices.keys().map(|id| id.as_str()) {
+            if !self.devices.contains_key(id) {
+                self.last_device += 1;
+                let device = DeviceRemains { id: format!("DI-{}", self.last_device), ..DeviceRemains::default() };
+                self.devices.insert(id.to_owned(), device);
+            }
+        }
+
+        // The file has the addresses in their order.
+        let mut nets: Vec<_> = project.nets.values().collect();
+        nets.sort_by_key(|net| net.address.0);
+        for id in nets.into_iter().map(|net| net.id.as_str()) {
+            if !self.nets.contains_key(id) {
+                self.last_net += 1;
+                self.nets.insert(id.to_owned(), format!("GA-{}", self.last_net));
+            }
+        }
+    }
+
+    /// Learn the highest numbers from the identifiers that are there.
+    pub fn count(&mut self) {
+        let devices = self.devices.values().map(|device| device.id.as_str());
+        self.last_device = highest(devices, "DI-").max(self.last_device);
+        self.last_net = highest(self.nets.values().map(String::as_str), "GA-").max(self.last_net);
+    }
+
+    fn retain(&mut self, project: &AuthoredProject) {
+        self.count();
+        self.devices.retain(|id, _| project.devices.contains_key(id.as_str()));
+        self.nets.retain(|id, _| project.nets.contains_key(id.as_str()));
+    }
+
+    /// Forget the devices and group addresses that `project`, which is saved at
+    /// `path`, has no more. Another one that gets the name of one of them later
+    /// is not taken for it, with the data of a plug-in that is not its own.
+    pub fn forget_deleted(path: &Path, project: &AuthoredProject) -> Result<()> {
+        let Some(known) = Self::load_document(path)? else { return Ok(()) };
+        let mut next = known.clone();
+        next.retain(project);
+
+        if next == known { Ok(()) } else { next.write_document(path) }
     }
 
     /// Write what the documents say, and every file.
@@ -180,11 +242,20 @@ impl EtsRemains {
 
     /// Write what the documents say, without the files.
     pub fn save_document(&self, project: &Path) -> Result<()> {
-        let document = toml::to_string(self).expect("texts and numbers with names can be written");
-
-        write(&Self::directory(project).join(DOCUMENT), document.as_bytes())?;
+        self.write_document(project)?;
         save_connections(project, &self.connections)
     }
+
+    fn write_document(&self, project: &Path) -> Result<()> {
+        let document = toml::to_string(self).expect("texts and numbers with names can be written");
+
+        write(&Self::directory(project).join(DOCUMENT), document.as_bytes())
+    }
+}
+
+/// The highest number behind `prefix` in `ids`.
+fn highest<'a>(ids: impl Iterator<Item = &'a str>, prefix: &str) -> u32 {
+    ids.filter_map(|id| id.strip_prefix(prefix)?.parse().ok()).max().unwrap_or(0)
 }
 
 /// The interfaces that ETS reached the segments of `project` through.
@@ -288,6 +359,8 @@ mod tests {
             rest: Some("<A B=\"1\" />".into()),
         };
         remains.devices.insert("lamp".into(), device);
+        remains.nets.insert("kitchen".into(), "GA-12".into());
+        (remains.last_device, remains.last_net) = (9, 12);
         let connection = EtsConnection::new("Router; \"North\"", Some("0a1b".into()), "Type=IpTunneling;Password=x\"y");
         remains.connections.insert("1.1".into(), connection);
         remains.files.insert("UserFiles/Plan 1.pdf".into(), vec![1, 2, 255]);
@@ -304,6 +377,39 @@ mod tests {
         }
         let document = fs::read_to_string(EtsRemains::directory(&project).join(DOCUMENT)).expect("it is there");
         assert!(!document.contains("Password"), "{document}");
+    }
+
+    #[test]
+    fn what_is_new_gets_an_identifier_that_nothing_ever_had() {
+        let parse = |nets: &[&str]| {
+            let nets = nets.iter().enumerate();
+            let source: String = nets
+                .map(|(index, net)| format!("ga {net} = 1/0/{index}\nnet {net} : 1.001 {{ security plain }}\n"))
+                .collect();
+            AuthoredProject::parse(source).expect("project parses")
+        };
+        let nets = |remains: &EtsRemains| -> Vec<_> {
+            remains.nets.iter().map(|(net, id)| (net.clone(), id.clone())).collect()
+        };
+        let named = |ids: &[(&str, &str)]| -> Vec<_> {
+            ids.iter().map(|(net, id)| ((*net).to_owned(), (*id).to_owned())).collect()
+        };
+
+        let mut remains = EtsRemains::new(None);
+        remains.nets = named(&[("hall", "GA-3"), ("kitchen", "GA-7")]).into_iter().collect();
+        remains.follow(&parse(&["attic", "hall", "kitchen"]));
+        assert_eq!(nets(&remains), named(&[("attic", "GA-8"), ("hall", "GA-3"), ("kitchen", "GA-7")]));
+
+        // The attic goes, and later there is another one.
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("house.knx");
+        remains.save(&path).expect("saves");
+        EtsRemains::forget_deleted(&path, &parse(&["hall"])).expect("it can be written");
+        let mut remains = EtsRemains::load(&path).expect("loads").expect("it is there");
+        assert_eq!(nets(&remains), named(&[("hall", "GA-3")]));
+
+        remains.follow(&parse(&["attic", "hall"]));
+        assert_eq!(nets(&remains), named(&[("attic", "GA-9"), ("hall", "GA-3")]));
     }
 
     #[test]
