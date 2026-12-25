@@ -59,7 +59,7 @@ pub use state::{
 pub use storage::{
     DecodedFdsk, KeyMaterialSource, KeyMaterialStore, KeyMaterialTransaction, KeyStoreError, ProjectKeyStore,
     ProjectKeys, ProjectStore, ProjectStoreError, ProjectWriter, SpelledCredential, StoredCertificate,
-    encode_fdsk_label, parse_access_key, parse_fdsk, parse_key16, parse_password, parse_serial,
+    encode_fdsk_label, parse_access_key, parse_fdsk, parse_key16, parse_password, parse_serial, random_key,
 };
 #[cfg(feature = "syntax")]
 pub use syntax::{

@@ -43,7 +43,7 @@ use zweidraehte_download::{DownloadOptions, ImageRange};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_project::{
     AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEpoch, KeyId, KeyKind,
-    KeyMaterialSource, KeyMetadata, KeyRecord, KeyScope, KeyStoreError, LoadedPart,
+    KeyMaterialSource, KeyMetadata, KeyRecord, KeyScope, KeyStoreError, LoadedKeyRecord, LoadedPart,
     MembershipRole as ProjectMembershipRole, MutableProjectState, NetId, NetSecurityPolicy as ProjectSecurityPolicy,
     ProjectDeviceId, format_serial,
 };
@@ -720,6 +720,10 @@ impl KeyMaterialSource for EmptyKeyMaterialSource {
     fn read(&self, _id: &KeyId, _epoch: Option<KeyEpoch>) -> core::result::Result<Option<KeyRecord>, KeyStoreError> {
         Ok(None)
     }
+
+    fn retired_tool_keys(&self, _device: &str) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+        Ok(Vec::new())
+    }
 }
 
 /// The devices of one project snapshot, each evaluated or with the reason why
@@ -880,7 +884,7 @@ impl ProjectPlanner<'_> {
                 keys::validate_application_security(&resolved, keys.application_security())?;
 
                 if let Some(security) = keys.application_security() {
-                    let peers = secure_peers(project, security.siat(), resolver)?;
+                    let peers = secure_peers(project, security.siat(), resolver, state)?;
                     keys = keys.with_secure_peers(peers);
                 }
             }
@@ -912,10 +916,18 @@ impl ProjectPlanner<'_> {
                 (BTreeMap::new(), None)
             };
 
-            let status = match unbuildable {
+            let mut status = match unbuildable {
                 Some(_) => build::unbuildable_status(id.as_str(), state, address),
                 None => build::status(id.as_str(), state, address, &digests),
             };
+
+            // The tool key is in no build: a load writes it while it sets up the
+            // security of the device, whatever else it loads. A device with
+            // another one than the project's counts as one with other group
+            // keys, which is the least that a load of the changes then takes.
+            if holds_replaced_tool_key(device.key_material(), record.as_ref()) {
+                status.group_communication = false;
+            }
 
             let options = match task {
                 ProjectTask::Update => build::update_options(status),
@@ -1091,6 +1103,15 @@ fn credential_commitments(material: &ResolvedKeyMaterial) -> Vec<CredentialCommi
     credentials
 }
 
+/// Whether the record says that a device which is to be secured was left with
+/// another tool key than the project has for it.
+fn holds_replaced_tool_key(material: &ResolvedKeyMaterial, record: Option<&DeviceProgrammingRecord>) -> bool {
+    let is_secured = material.application_security().is_some() || material.ip_secure().is_some();
+    let Some(LoadedKeyRecord::Key { fingerprint }) = record.map(|record| record.loaded_key) else { return false };
+
+    is_secured && material.tool_key().is_some_and(|key| SecretBytes::from(*key).fingerprint() != fingerprint)
+}
+
 /// The managed project devices among a target's SIAT rows whose sequence
 /// number is unknown (0), with the tool key that synchronises them. The load
 /// task reads each one's current sending sequence number; a row whose
@@ -1099,6 +1120,7 @@ fn secure_peers(
     project: &AuthoredProject,
     siat: &[(zweidraehte_proto::address::IndividualAddress, u64)],
     resolver: KeyResolver<'_>,
+    state: Option<&MutableProjectState>,
 ) -> Result<Vec<SecurePeer>> {
     let mut peers = Vec::new();
     for (address, _) in siat.iter().filter(|(_, last_valid)| *last_valid == 0) {
@@ -1109,7 +1131,9 @@ fn secure_peers(
 
         let (material, _) = resolver.management_keys(sender.serial, *address, &sender.id)?;
 
-        let Some(tool_key) = material.tool_key() else { continue };
+        let record = state.and_then(|state| state.programming(sender.id.as_str()));
+        let loaded_key = record.map(|record| record.loaded_key).unwrap_or_default();
+        let Some(tool_key) = material.held_tool_key(loaded_key) else { continue };
 
         peers.push(SecurePeer {
             address: *address,

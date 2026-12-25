@@ -409,7 +409,7 @@ impl<'s, 'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Addressin
 
             let keys = DeviceKeys::of(self.request.device, self.record.replaced());
 
-            for candidate in super::security::key_candidates(self.record.state(), keys) {
+            for candidate in super::security::key_candidates(self.record.state(), keys, &self.request.device.keys) {
                 match self
                     .network
                     .synchronize_by_serial(serial, found.current, candidate, requirements.system_broadcast, form)

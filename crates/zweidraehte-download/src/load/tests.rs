@@ -2510,6 +2510,48 @@ fn switching_security_on_tries_the_fdsk_then_writes_the_tool_key() {
     assert_eq!(outcome.state.last_valid_sequence, None);
 }
 
+/// The device still has the tool key from before the project got another. The
+/// load gets in with that and writes the new one, and nobody is asked.
+#[test]
+fn a_changed_tool_key_is_written_under_the_one_it_replaces() {
+    const REPLACED: [u8; 16] = [0x3C; 16];
+
+    let catalog = catalog("", "");
+    let mut configured = secure_device(&catalog, true);
+    configured.keys = configured.keys.clone().with_retired_tool_keys(vec![REPLACED.into()]);
+
+    let load = |state| {
+        let mut target = secure_target(true, Some(REPLACED));
+        let request = LoadRequest {
+            device: &configured,
+            master_data: &catalog,
+            options: DownloadOptions::APPLICATION,
+            access_key: None,
+            local: Domain::new(Medium::Tp1, None),
+            path: &DIRECT,
+            ip_routing: false,
+            local_address: None,
+        };
+        let outcome = block_on(load_device(&mut target, &mut NoNetwork, request, state, &mut NoCallbacks));
+        outcome.result.expect("the load gets in");
+        assert_eq!(outcome.state.loaded_key, LoadedKey::Key(TOOL_KEY.into()));
+
+        let tried = target.calls.iter().filter(|call| call.starts_with("credential key"));
+        tried.cloned().collect::<Vec<_>>()
+    };
+
+    let known = DeviceProgrammingState {
+        serial_number: Some(SERIAL),
+        loaded_key: LoadedKey::Key(REPLACED.into()),
+        ..Default::default()
+    };
+    assert!(load(known).iter().all(|tried| !tried.ends_with("f0")), "the record says which one it is");
+
+    // Without a record the old one is tried after all others.
+    let tried = load(DeviceProgrammingState::default());
+    assert_eq!(tried[..3], ["credential key f0", "credential key 70", "credential key 3c"]);
+}
+
 /// A secured load that also gives the device its address, found by its
 /// serial number already at that address.
 /// 2^37 + 5 milliseconds after 2018-01-05 UTC, the origin of the default

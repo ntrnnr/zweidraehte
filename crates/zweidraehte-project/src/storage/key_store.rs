@@ -29,6 +29,10 @@ pub trait KeyMaterialSource {
     fn list(&self) -> Result<Vec<KeyMetadata>, KeyStoreError>;
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError>;
 
+    /// The tool keys of `device` that were replaced since it was last loaded,
+    /// the oldest first. The device may still hold any of them.
+    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError>;
+
     /// The FDSK of the logical device `device`: the one stored for it, or else
     /// the certificate for its `serial` number, where that is known.
     fn device_fdsk(&self, device: &str, serial: Option<[u8; 6]>) -> Result<Option<KeyRecord>, KeyStoreError> {
@@ -53,12 +57,17 @@ pub trait KeyMaterialTransaction {
     fn put(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
     /// Overwrite a credential with another one, where [`KeyKind::is_replaceable`]
-    /// says that it can be.
+    /// says that it can be. A tool key stays as a retired one; see
+    /// [`KeyMaterialSource::retired_tool_keys`].
     fn replace_credential(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
     /// Forget a credential, where [`KeyKind::is_removable`] says that the
     /// project can do without it. One that is not there is none to forget.
     fn remove_credential(&mut self, id: &KeyId) -> Result<(), KeyStoreError>;
+
+    /// Forget the tool keys of `device` that were replaced, once it holds the
+    /// present one.
+    fn forget_retired_tool_keys(&mut self, device: &str) -> Result<(), KeyStoreError>;
 
     /// Give a device the tool key `tool_key` and forget its FDSK, for
     /// another device that replaces it: what the project held for the old
@@ -159,6 +168,14 @@ pub fn parse_access_key(input: &str) -> Result<u32, KeyStoreError> {
     Ok(u32::from_be_bytes(parse_hex_array::<4>(input.trim(), "access key")?))
 }
 
+/// A new key from the random source of the operating system.
+pub fn random_key() -> Result<[u8; 16], KeyStoreError> {
+    let mut key = [0; 16];
+    getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+
+    Ok(key)
+}
+
 /// Check the text of a KNX IP Secure password or authentication code: the
 /// printable characters of ASCII, which every tool derives the same key from.
 pub fn parse_password(input: &str) -> Result<(), KeyStoreError> {
@@ -215,7 +232,10 @@ impl KeyFile {
 
         let stored = match (&id.scope, id.kind) {
             (KeyScope::Device(name), KeyKind::Fdsk) => device(name)?.fdsk.as_ref(),
-            (KeyScope::Device(name), KeyKind::ToolKey) => device(name)?.tool_key.as_ref(),
+            (KeyScope::Device(name), KeyKind::ToolKey) => match epoch {
+                None => device(name)?.tool_key.as_ref(),
+                Some(KeyEpoch(number)) => device(name)?.retired_tool_key.get(&number),
+            },
             (KeyScope::Device(name), KeyKind::AccessKey) => device(name)?.access_key.as_ref(),
             (KeyScope::SerialNumber(serial), KeyKind::Fdsk) => self.certificate.get(&serial_digits(serial)),
             (KeyScope::Project, KeyKind::AccessKey) => self.project.access_key.as_ref(),
@@ -243,6 +263,10 @@ impl KeyFile {
 struct DeviceKeys {
     fdsk: Option<StoredKey>,
     tool_key: Option<StoredKey>,
+    /// The tool keys before that one, numbered in the order they were replaced
+    /// in. The device holds one of them until it is loaded.
+    #[serde(default)]
+    retired_tool_key: BTreeMap<u32, StoredKey>,
     access_key: Option<StoredKey>,
 }
 
@@ -406,6 +430,19 @@ impl<'a> ProjectKeys<'a> {
         self.committed
     }
 
+    /// Forget the tool keys of `device` that were replaced, once it holds the
+    /// present one. Returns whether there was any.
+    pub fn forget_retired_tool_keys(&mut self, device: &str) -> Result<bool, KeyStoreError> {
+        // Nearly every load comes by here with nothing to forget, and need not
+        // write the file for that.
+        if self.retired_tool_keys(device)?.is_empty() {
+            return Ok(false);
+        }
+        self.transaction(|transaction| transaction.forget_retired_tool_keys(device))?;
+
+        Ok(true)
+    }
+
     /// Delete every key the project holds for `device`: its FDSK, tool key
     /// and access key, and as a KNX/IP interface its authentication code
     /// and user passwords. Returns whether there was any.
@@ -437,8 +474,7 @@ impl<'a> ProjectKeys<'a> {
     /// replacement must not get it. Returns the new key.
     pub fn replace_device(&mut self, device: &str) -> Result<[u8; 16], KeyStoreError> {
         let id = KeyId { scope: KeyScope::Device(device.to_string()), kind: KeyKind::ToolKey };
-        let mut key = [0; 16];
-        getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+        let key = random_key()?;
 
         let record = record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
         self.transaction(|transaction| transaction.replace_device(record))?;
@@ -452,8 +488,7 @@ impl<'a> ProjectKeys<'a> {
             return Err(KeyStoreError::Conflict(id));
         }
 
-        let mut key = [0; 16];
-        getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+        let key = random_key()?;
 
         let record = record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
         self.transaction(|transaction| transaction.put(record))?;
@@ -494,9 +529,7 @@ impl<'a> ProjectKeys<'a> {
                 KeyStoreError::Malformed(format!("group `{group}` exhausted its key-epoch namespace"))
             })?);
 
-            let mut key = [0; 16];
-            getrandom::fill(&mut key)
-                .map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+            let key = random_key()?;
 
             let record = record(id.clone(), Some(epoch), KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key);
             generated.push((id, epoch, record));
@@ -649,8 +682,7 @@ impl<'a> ProjectKeys<'a> {
             return Ok(0);
         }
 
-        let mut key = [0; 16];
-        getrandom::fill(&mut key).map_err(|error| KeyStoreError::Unavailable(format!("OS random source: {error}")))?;
+        let key = random_key()?;
 
         self.transaction(|transaction| {
             transaction.put(record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key))
@@ -887,6 +919,11 @@ impl KeyMaterialSource for ProjectKeyStore {
                 );
             }
 
+            for (number, key) in keys.retired_tool_key {
+                let id = KeyId { scope: KeyScope::Device(device.clone()), kind: KeyKind::ToolKey };
+                result.push(decode_record(id, Some(KeyEpoch(number)), key)?.metadata);
+            }
+
             if let Some(key) = keys.access_key {
                 result.push(
                     decode_record(KeyId { scope: KeyScope::Device(device), kind: KeyKind::AccessKey }, None, key)?
@@ -977,6 +1014,13 @@ impl KeyMaterialSource for ProjectKeyStore {
 
         Ok(Some(record))
     }
+
+    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError> {
+        let id = KeyId { scope: KeyScope::Device(device.to_owned()), kind: KeyKind::ToolKey };
+        let retired = self.decoded()?.device.remove(device).unwrap_or_default().retired_tool_key;
+
+        retired.into_iter().map(|(number, key)| decode_record(id.clone(), Some(KeyEpoch(number)), key)).collect()
+    }
 }
 
 impl KeyMaterialSource for ProjectKeys<'_> {
@@ -986,6 +1030,10 @@ impl KeyMaterialSource for ProjectKeys<'_> {
 
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError> {
         self.store.read(id, epoch)
+    }
+
+    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError> {
+        self.store.retired_tool_keys(device)
     }
 }
 
@@ -1019,6 +1067,39 @@ impl DocumentTransaction<'_> {
 
         Ok(())
     }
+
+    /// Keep the tool key that `next` is about to replace: the device takes the
+    /// new one only from whoever knows the one it holds.
+    fn retire_tool_key(&mut self, device: &str, next: &KeyRecord) -> Result<(), KeyStoreError> {
+        let id = &next.metadata.id;
+        let Some(mut current) = read_document_record(self.document, id, None)? else { return Ok(()) };
+        if current.value == next.value {
+            return Ok(());
+        }
+
+        // Several can be there, if the key is changed again before the device
+        // is loaded. One that is taken into use again is not a retired one.
+        let mut last = 0;
+        let mut again = Vec::new();
+        for (number, key) in &decode_document(self.document)?.device.remove(device).unwrap_or_default().retired_tool_key
+        {
+            last = *number;
+            if decode_record(id.clone(), None, key.clone())?.value == next.value {
+                again.push(*number);
+            }
+        }
+
+        current.metadata.state = KeyState::Retired;
+        current.metadata.epoch = Some(KeyEpoch(last + 1));
+        self.write(&current)?;
+
+        let retired = explicit_table(device_key_table_mut(self.document, device, "retired_tool_key")?)?;
+        for number in again {
+            retired.remove(&number.to_string());
+        }
+
+        Ok(())
+    }
 }
 
 impl KeyMaterialTransaction for DocumentTransaction<'_> {
@@ -1040,7 +1121,21 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
             return Err(KeyStoreError::Malformed(format!("a {} may not be replaced", kind_name(kind))));
         }
 
+        if let KeyId { scope: KeyScope::Device(device), kind: KeyKind::ToolKey } = &record.metadata.id {
+            self.retire_tool_key(device, &record)?;
+        }
+
         self.write(&record)
+    }
+
+    fn forget_retired_tool_keys(&mut self, device: &str) -> Result<(), KeyStoreError> {
+        let devices = explicit_table(&mut self.document["device"])?;
+
+        if let Some(keys) = devices.get_mut(device) {
+            explicit_table(keys)?.remove("retired_tool_key");
+        }
+
+        Ok(())
     }
 
     fn remove_credential(&mut self, id: &KeyId) -> Result<(), KeyStoreError> {
@@ -1083,7 +1178,8 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
             explicit_table(keys)?.remove("fdsk");
         }
 
-        Ok(())
+        // The new device never held any of them.
+        self.forget_retired_tool_keys(&device)
     }
 
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError> {
@@ -1117,13 +1213,17 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
     }
 }
 
+fn decode_document(document: &DocumentMut) -> Result<KeyFile, KeyStoreError> {
+    toml_edit::de::from_str(&document.to_string())
+        .map_err(|error| KeyStoreError::Malformed(format!("keys.toml transaction: {error}")))
+}
+
 fn read_document_record(
     document: &DocumentMut,
     id: &KeyId,
     epoch: Option<KeyEpoch>,
 ) -> Result<Option<KeyRecord>, KeyStoreError> {
-    let file: KeyFile = toml_edit::de::from_str(&document.to_string())
-        .map_err(|error| KeyStoreError::Malformed(format!("keys.toml transaction: {error}")))?;
+    let file = decode_document(document)?;
 
     if matches!(id.scope, KeyScope::Group(_)) && epoch.is_none() {
         return Err(KeyStoreError::Malformed("a group-key record needs an epoch".into()));
@@ -1139,7 +1239,17 @@ fn key_table_mut<'a>(
 ) -> Result<&'a mut Item, KeyStoreError> {
     match (&id.scope, id.kind) {
         (KeyScope::Device(device), KeyKind::Fdsk) => device_key_table_mut(document, device, "fdsk"),
-        (KeyScope::Device(device), KeyKind::ToolKey) => device_key_table_mut(document, device, "tool_key"),
+        (KeyScope::Device(device), KeyKind::ToolKey) => match epoch {
+            None => device_key_table_mut(document, device, "tool_key"),
+            Some(KeyEpoch(number)) => {
+                let retired = explicit_table(device_key_table_mut(document, device, "retired_tool_key")?)?;
+                retired.set_implicit(true);
+                let item = retired.entry(&number.to_string()).or_insert(Item::Table(Table::new()));
+                explicit_table(item)?;
+
+                Ok(item)
+            }
+        },
         (KeyScope::Device(device), KeyKind::AccessKey) => device_key_table_mut(document, device, "access_key"),
         (KeyScope::SerialNumber(serial), KeyKind::Fdsk) => {
             let certificates = explicit_table(&mut document["certificate"])?;
@@ -1981,7 +2091,6 @@ mod tests {
         keys.enter(of(KeyKind::Fdsk), None, label, KeyOrigin::DeviceLabel, true).expect("it is asked for");
 
         keys.enter(of(KeyKind::ToolKey), None, &"22".repeat(16), KeyOrigin::Manual, false).expect("nothing is there");
-        assert!(keys.enter(of(KeyKind::ToolKey), None, &"33".repeat(16), KeyOrigin::Manual, true).is_err());
         assert!(keys.remove(&of(KeyKind::ToolKey)).is_err());
 
         let code = KeyId { scope: KeyScope::IpInterface("button".into()), kind: KeyKind::DeviceAuthenticationCode };
@@ -2004,6 +2113,47 @@ mod tests {
         let before = fs::read_to_string(store.path()).expect("the file is there");
         ProjectKeys::new(&mut store).remove(&of(KeyKind::AccessKey)).expect("there is none");
         assert_eq!(fs::read_to_string(store.path()).expect("the file is there"), before);
+    }
+
+    #[test]
+    fn a_replaced_tool_key_is_kept_until_the_device_has_the_new_one() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("keys.toml");
+        let mut store = ProjectKeyStore::create(&path, "state").expect("store is made");
+        let id = KeyId { scope: KeyScope::Device("button".into()), kind: KeyKind::ToolKey };
+        let mut keys = ProjectKeys::new(&mut store);
+        let enter = |keys: &mut ProjectKeys<'_>, digits: &str| {
+            keys.enter(id.clone(), None, &digits.repeat(16), KeyOrigin::Manual, true).expect("a key can be changed")
+        };
+        let retired = |keys: &ProjectKeys<'_>| -> Vec<u8> {
+            let retired = keys.retired_tool_keys("button").expect("they read");
+            assert!(retired.iter().all(|key| key.metadata.state == KeyState::Retired));
+            retired.iter().map(|key| key.value.as_slice()[0]).collect()
+        };
+
+        enter(&mut keys, "11");
+        assert!(retired(&keys).is_empty(), "there was none before it");
+        enter(&mut keys, "11");
+        assert!(retired(&keys).is_empty(), "it is the same one");
+        enter(&mut keys, "22");
+        enter(&mut keys, "33");
+        assert_eq!(retired(&keys), [0x11, 0x22], "the device may hold either");
+        enter(&mut keys, "11");
+        assert_eq!(retired(&keys), [0x22, 0x33], "one that is used again is none");
+        assert_eq!(keys.list().expect("they list").len(), 3);
+
+        let mut store = ProjectKeyStore::open(&path).expect("the file opens again");
+        assert_eq!(store.read(&id, None).expect("it reads").expect("it is there").value.as_slice()[0], 0x11);
+
+        let mut keys = ProjectKeys::new(&mut store);
+        assert!(keys.forget_retired_tool_keys("button").expect("they can go"));
+        assert!(!keys.forget_retired_tool_keys("button").expect("there is none"));
+        assert!(!fs::read_to_string(&path).expect("the file is there").contains("retired"));
+        assert_eq!(keys.read(&id, None).expect("it reads").expect("it is there").value.as_slice()[0], 0x11);
+
+        keys.enter(id.clone(), None, &"44".repeat(16), KeyOrigin::Manual, true).expect("a key can be changed");
+        keys.replace_device("button").expect("another device takes its place");
+        assert!(keys.retired_tool_keys("button").expect("they read").is_empty(), "it never held them");
     }
 
     #[test]

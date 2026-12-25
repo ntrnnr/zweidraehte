@@ -28,14 +28,18 @@ impl KeyKind {
     /// Whether another credential can take the place of a stored one.
     ///
     /// A certificate or an access key only says what a device has, so a wrong
-    /// one is put right. An IP Secure password is written by the next load.
-    /// The other keys are in use between devices and tools: a new tool key
-    /// would lock the project out of its own device, and a new group key would
-    /// silence every device that is not loaded with it.
+    /// one is put right. An IP Secure password is written by the next load. So
+    /// is a tool key, but the device only takes it from whoever knows the one
+    /// it holds, so the old one stays in the project as [`KeyState::Retired`]
+    /// until then. The other keys are in use between devices: a new group key
+    /// would silence every device that is not loaded with it.
     // TODO: changing the group keys and the backbone key of loaded devices,
     // which needs an order in which all of them are loaded.
     pub const fn is_replaceable(self) -> bool {
-        matches!(self, Self::Fdsk | Self::AccessKey | Self::DeviceAuthenticationCode | Self::IpPasswordHash)
+        matches!(
+            self,
+            Self::Fdsk | Self::ToolKey | Self::AccessKey | Self::DeviceAuthenticationCode | Self::IpPasswordHash
+        )
     }
 
     /// Whether a stored one can be forgotten. What saving a project generates

@@ -54,7 +54,13 @@ impl ProjectPlanner<'_> {
                     }),
                     secure_sbc: options.is_secure_enabled().value,
                 },
-                tool_key: router.device().key_material().tool_key().copied(),
+                // The one it holds, which is not yet the project's where that
+                // was changed since it was loaded.
+                tool_key: router
+                    .device()
+                    .key_material()
+                    .held_tool_key(router.record().map(|record| record.loaded_key).unwrap_or_default())
+                    .copied(),
                 access_key: router.access_key(),
                 // What the coupler itself reported comes before what its
                 // product declares: a device may pass on less than its product

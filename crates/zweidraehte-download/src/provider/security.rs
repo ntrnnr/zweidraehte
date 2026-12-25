@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::num::NonZeroU8;
-use zweidraehte_project::KeyMetadata;
+use zweidraehte_project::{KeyMetadata, LoadedKeyRecord};
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 use zweidraehte_util::secret::SecretBytes;
 
@@ -106,6 +106,8 @@ pub struct ResolvedKeyMaterial {
     serial_number: Option<[u8; 6]>,
     fdsk: Option<SecretBytes>,
     tool_key: Option<SecretBytes>,
+    /// The tool keys before that one, which the device may still hold.
+    retired_tool_keys: Vec<SecretBytes>,
     application_security: Option<SecurityConfig>,
     security_proxy: Option<SecurityProxyConfig>,
     ip_secure: Option<ResolvedIpSecureConfiguration>,
@@ -125,6 +127,7 @@ impl core::fmt::Debug for ResolvedKeyMaterial {
             .field("serial_number", &self.serial_number)
             .field("fdsk", &self.fdsk.as_ref().map(|_| "[REDACTED]"))
             .field("tool_key", &self.tool_key.as_ref().map(|_| "[REDACTED]"))
+            .field("retired_tool_keys", &self.retired_tool_keys.len())
             .field("application_security", &self.application_security.as_ref().map(|_| "[REDACTED]"))
             .field("security_proxy", &self.security_proxy)
             .field("ip_secure", &self.ip_secure)
@@ -197,6 +200,22 @@ impl ResolvedKeyMaterial {
 
     pub fn tool_key(&self) -> Option<&[u8; 16]> {
         self.tool_key.as_ref().map(|key| key.key16_ref().expect("tool keys have fixed width"))
+    }
+
+    /// The tool keys that were replaced since the device was last loaded, the
+    /// oldest first.
+    pub fn retired_tool_keys(&self) -> impl Iterator<Item = &[u8; 16]> {
+        self.retired_tool_keys.iter().map(|key| key.key16_ref().expect("tool keys have fixed width"))
+    }
+
+    /// The tool key that the device answers to, going by what its programming
+    /// record says of it: a replaced one until the device is loaded with
+    /// [`Self::tool_key`].
+    pub fn held_tool_key(&self, loaded: LoadedKeyRecord) -> Option<&[u8; 16]> {
+        let LoadedKeyRecord::Key { fingerprint } = loaded else { return self.tool_key() };
+        let replaced = self.retired_tool_keys.iter().find(|key| key.fingerprint() == fingerprint);
+
+        replaced.map(|key| key.key16_ref().expect("tool keys have fixed width")).or_else(|| self.tool_key())
     }
 
     pub fn application_security(&self) -> Option<&SecurityConfig> {
@@ -414,6 +433,12 @@ impl ResolvedKeyMaterial {
     pub fn with_management_secrets(mut self, fdsk: Option<SecretBytes>, tool_key: Option<SecretBytes>) -> Self {
         self.fdsk = fdsk;
         self.tool_key = tool_key;
+
+        self
+    }
+
+    pub fn with_retired_tool_keys(mut self, keys: Vec<SecretBytes>) -> Self {
+        self.retired_tool_keys = keys;
 
         self
     }

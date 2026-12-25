@@ -4,7 +4,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::error::{Error, Result};
 use zweidraehte_download::LoadOutcome;
-use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectEvent};
+use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, LoadedKeyRecord, ProjectEvent};
 
 use super::session::LockedProjectStore;
 use super::{PlannedProjectDevice, ProjectTask, build, credential_commitments};
@@ -110,11 +110,36 @@ pub(super) fn record_outcome(
     // only the old record's shortcut.
     let device = planned.id().to_string();
     let images = outcome.state.image_files();
+    let loaded_key = record.loaded_key;
 
     let event = ProjectEvent::RecordProgrammingState { device: device.clone(), record };
 
     store.store_device_images(&device, &images)?;
-    store.record(event).map_err(Error::from)
+    store.record(event)?;
+
+    forget_replaced_tool_keys(&mut store, &device, loaded_key)
+}
+
+/// Forget the tool keys that were replaced, once `device` is on record with the
+/// one that the project has now. That it holds this one does not depend on how
+/// the rest of the load went.
+///
+/// It comes after the record: a record that names a key nobody has would lock
+/// the project out of the device.
+fn forget_replaced_tool_keys(
+    store: &mut zweidraehte_project::ProjectWriter,
+    device: &str,
+    loaded_key: LoadedKeyRecord,
+) -> Result<()> {
+    let LoadedKeyRecord::Key { fingerprint } = loaded_key else { return Ok(()) };
+    let Some(mut keys) = store.keys_mut() else { return Ok(()) };
+
+    let id = KeyId { scope: KeyScope::Device(device.to_owned()), kind: KeyKind::ToolKey };
+    if keys.read(&id, None)?.is_some_and(|current| current.metadata.fingerprint == fingerprint) {
+        keys.forget_retired_tool_keys(device)?;
+    }
+
+    Ok(())
 }
 
 /// Select the credentials to record after a load. Use the planned credentials unless

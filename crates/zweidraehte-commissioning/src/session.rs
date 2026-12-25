@@ -788,9 +788,14 @@ impl PlannedProjectDevice {
         let keys = self.device.key_material();
 
         // The record names the loaded key by fingerprint; the project's keys
-        // for the device are the candidates.
-        let candidates: Vec<SecretBytes> =
-            [keys.tool_key(), keys.fdsk()].into_iter().flatten().map(|key| SecretBytes::from(*key)).collect();
+        // for the device are the candidates, with those that were replaced
+        // since it was loaded.
+        let candidates: Vec<SecretBytes> = [keys.tool_key(), keys.fdsk()]
+            .into_iter()
+            .flatten()
+            .chain(keys.retired_tool_keys())
+            .map(|key| SecretBytes::from(*key))
+            .collect();
 
         self.record.as_ref().map_or_else(DeviceProgrammingState::default, |record| {
             DeviceProgrammingState::from_record(

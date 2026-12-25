@@ -305,14 +305,13 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
     }
 
     /// Phase 3: find the key the device answers to, leaving the connection
-    /// under it open. The candidates are the key the device was left with, its
-    /// FDSK, then its tool key (`keys`).
+    /// under it open; see [`key_candidates`].
     ///
     /// Each key is tried as the security function is reached
     /// ([`reach_for_security`]); the connection that found the key also
     /// switches the mode.
     async fn find_key(&mut self, keys: DeviceKeys) -> Result<Option<[u8; 16]>, LoadError> {
-        for key in key_candidates(self.record.state(), keys) {
+        for key in key_candidates(self.record.state(), keys, &self.request.device.keys) {
             let credential = Credential::secure(key, self.record.state().serial_number);
 
             match self.link.reach_for_security(&credential).await {
@@ -675,9 +674,19 @@ impl<D: ToolAccess> DeviceLink<'_, D> {
 
 /// Distinct credential candidates in trial order: last installed key, FDSK, then
 /// project tool key.
-pub(super) fn key_candidates(state: &DeviceProgrammingState, keys: DeviceKeys) -> Vec<[u8; 16]> {
+///
+/// The tool keys that the project replaced come last. Normally the record names
+/// the one that the device holds, and it is tried first. Without that they are
+/// all there is to get into the device with.
+pub(super) fn key_candidates(
+    state: &DeviceProgrammingState,
+    keys: DeviceKeys,
+    project: &ResolvedKeyMaterial,
+) -> Vec<[u8; 16]> {
+    let known = [state.loaded_key.key(), keys.fdsk.as_ref(), keys.tool_key.as_ref()];
+
     let mut candidates = Vec::new();
-    for key in [state.loaded_key.key(), keys.fdsk.as_ref(), keys.tool_key.as_ref()].into_iter().flatten() {
+    for key in known.into_iter().flatten().chain(project.retired_tool_keys()) {
         if !candidates.contains(key) {
             candidates.push(*key);
         }

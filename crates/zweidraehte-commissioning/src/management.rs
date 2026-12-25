@@ -18,7 +18,8 @@ use zweidraehte_client::{BusError, DeviceConnection, IndividualAddress, Interfac
 use zweidraehte_client::{ManagementCredential, ManagementKeys};
 use zweidraehte_download::provider::ResolvedKeyMaterial;
 use zweidraehte_project::{
-    AuthoredProject, KeyMaterialSource, ProjectDevice, ProjectDeviceId, ProjectStore, SenderIdentity, format_serial,
+    AuthoredProject, KeyMaterialSource, LoadedKeyRecord, ProjectDevice, ProjectDeviceId, ProjectStore, SenderIdentity,
+    format_serial,
 };
 use zweidraehte_proto::pid;
 
@@ -30,6 +31,7 @@ pub struct ProjectManagementTarget {
     address: IndividualAddress,
     serial_addressing: SerialAddressingSupport,
     keys: ResolvedKeyMaterial,
+    loaded_key: LoadedKeyRecord,
 }
 
 impl ProjectManagementTarget {
@@ -43,7 +45,14 @@ impl ProjectManagementTarget {
         let (keys, _) =
             KeyResolver::new(keys).with_keyring(keyring).management_keys(device.serial, address, &device.id)?;
 
-        Ok(Self { id: device.id.clone(), address, serial_addressing, keys })
+        Ok(Self { id: device.id.clone(), address, serial_addressing, keys, loaded_key: LoadedKeyRecord::Unknown })
+    }
+
+    /// Say which key the last load left the device with. It answers to that one
+    /// until it is loaded again, whatever the project has for it by now.
+    pub fn with_loaded_key(mut self, loaded_key: LoadedKeyRecord) -> Self {
+        self.loaded_key = loaded_key;
+        self
     }
 
     pub fn id(&self) -> &ProjectDeviceId {
@@ -60,7 +69,7 @@ impl ProjectManagementTarget {
         // part of the resolved keys may be missing.
         let keys = self.keys.serial_number().map_or_else(ManagementKeys::plaintext, ManagementKeys::for_serial);
 
-        let keys = match self.keys.tool_key() {
+        let keys = match self.keys.held_tool_key(self.loaded_key) {
             Some(tool_key) => keys.with_tool_key(tool_key),
             None => keys,
         };
@@ -402,7 +411,11 @@ fn management_inputs(
                     .iter()
                     .map(|id| {
                         let device = project.devices.get(id).ok_or_else(|| Error::UnknownDevice(id.clone()))?;
+                        let record = store.state().and_then(|state| state.programming(id.as_str()));
+                        let loaded_key = record.map(|record| record.loaded_key).unwrap_or_default();
+
                         ProjectManagementTarget::resolve(device, keys, keyring, SerialAddressingSupport::Unknown)
+                            .map(|target| target.with_loaded_key(loaded_key))
                     })
                     .collect::<Result<Vec<_>>>()?;
 

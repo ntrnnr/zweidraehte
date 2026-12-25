@@ -235,6 +235,8 @@ impl<'a> KeyResolver<'a> {
 
         let mut fdsk = take_project_secret(fdsk_record, &mut provenance)?;
         let mut tool_key = take_project_secret(tool_record, &mut provenance)?;
+        let retired: Vec<_> =
+            source.retired_tool_keys(device_id.as_str())?.into_iter().map(|record| record.value).collect();
         let imported_scope = imported_device_scope(serial, address);
         merge_imported_secret(
             &mut fdsk,
@@ -245,14 +247,21 @@ impl<'a> KeyResolver<'a> {
         )?;
         merge_imported_secret(
             &mut tool_key,
-            keyring_device.and_then(KeyringDevice::tool_key).map(|key| SecretBytes::new(key.as_slice())),
+            // A keyring from before a change has the key that was replaced. That
+            // is known here, and no conflict.
+            keyring_device
+                .and_then(KeyringDevice::tool_key)
+                .map(|key| SecretBytes::new(key.as_slice()))
+                .filter(|key| !retired.contains(key)),
             KeyId { scope: imported_scope, kind: KeyKind::ToolKey },
             &mut provenance,
             "tool key",
         )?;
 
-        let mut material =
-            ResolvedKeyMaterial::default().with_management_secrets(fdsk, tool_key).with_provenance(provenance);
+        let mut material = ResolvedKeyMaterial::default()
+            .with_management_secrets(fdsk, tool_key)
+            .with_retired_tool_keys(retired)
+            .with_provenance(provenance);
 
         if let Some(serial) = serial {
             material = material.with_serial_number(serial);
@@ -538,6 +547,10 @@ mod tests {
 
         fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> core::result::Result<Option<KeyRecord>, KeyStoreError> {
             Ok(self.0.iter().find(|record| record.metadata.id == *id && record.metadata.epoch == epoch).cloned())
+        }
+
+        fn retired_tool_keys(&self, _device: &str) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+            Ok(Vec::new())
         }
     }
 

@@ -982,3 +982,101 @@ fn a_replacement_is_recorded_with_its_new_tool_key_and_its_own_certificate() {
     let committed = CredentialCommitment::from_metadata(&current.metadata).expect("a tool key commits");
     assert!(record.expect("a record").loaded_credentials.contains(&committed));
 }
+
+/// A device that is loaded under one tool key while the project gets another.
+#[test]
+fn a_changed_tool_key_is_loaded_through_the_old_one_which_is_then_forgotten() {
+    use zweidraehte_download::state::{DeviceProgrammingState, LoadedKey};
+    use zweidraehte_download::{LoadError, LoadOutcome};
+    use zweidraehte_project::KeyMaterialSource;
+
+    const OLD: [u8; 16] = [0x22; 16];
+    const NEW: [u8; 16] = [0x77; 16];
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let id = ProjectDeviceId::new("receiver").expect("literal is an identifier");
+    let tool_key = KeyId { scope: KeyScope::Device(id.to_string()), kind: KeyKind::ToolKey };
+
+    let enter = |key: [u8; 16]| {
+        let digits: String = key.iter().map(|octet| format!("{octet:02X}")).collect();
+        let mut store = session.store.lock().expect("nothing panicked");
+        let mut keys = store.keys_mut().expect("initialized keys");
+        keys.enter(tool_key.clone(), None, &digits, AccessKeyOrigin::Manual, true).expect("a tool key can be changed");
+    };
+    // The keyring of the fixture has the old key, which is no conflict for as
+    // long as the project knows that one.
+    let without_tool_key = Keyring::new("bench".into(), "test".into(), "test".into())
+        .with_group_keys(BTreeMap::from([(0x0801, [0x33; 16])]));
+    let plan_with = |keyring: &Keyring| {
+        session
+            .inspect(|store| {
+                ProjectPlanner::for_store(&fixture.project, store, &fixture.products, Some(keyring))
+                    .with_master_data(&fixture.catalogs)
+                    .plan(std::slice::from_ref(&id), BatchSelection::Selected, ProjectTask::Update)
+                    .expect("plan")
+            })
+            .expect("store")
+    };
+    let plan = || plan_with(&fixture.keyring);
+    let load = |key: [u8; 16], result| {
+        let outcome = LoadOutcome {
+            state: DeviceProgrammingState {
+                individual_address_loaded: true,
+                medium_config_loaded: true,
+                application_program_loaded: true,
+                parameters_loaded: true,
+                communication_part_loaded: true,
+                loaded_key: LoadedKey::Key(key.into()),
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+            supplied_access_key: None,
+            supplied_fdsk: None,
+            coupler_lengths: Vec::new(),
+            result,
+        };
+        persistence::record_outcome(&session.store, &plan().devices()[0], &outcome).expect("journaled");
+    };
+    let held =
+        |keyring: &Keyring| plan_with(keyring).devices()[0].starting_state(&BTreeMap::new()).loaded_key.key().copied();
+    let retired = || {
+        let count =
+            |store: &ProjectStore| store.keys().expect("keys").retired_tool_keys(id.as_str()).map(|it| it.len());
+        session.inspect(count).expect("store").expect("they read")
+    };
+
+    enter(OLD);
+    load(OLD, Ok(()));
+    assert_eq!(plan().devices()[0].status(), DeviceProgrammingStatus::ALL);
+
+    // The device does not know of the change yet.
+    enter(NEW);
+    let changed = plan();
+    assert_eq!(changed.devices()[0].device().key_material().tool_key(), Some(&NEW));
+    assert_eq!(held(&fixture.keyring), Some(OLD));
+    assert_eq!(changed.devices()[0].status(), DeviceProgrammingStatus {
+        group_communication: false,
+        ..DeviceProgrammingStatus::ALL
+    });
+    assert_eq!(changed.devices()[0].options(), DownloadOptions::GROUP_COMMUNICATION);
+
+    // A load that ends before it wrote the new key leaves everything open.
+    load(OLD, Err(LoadError::Unsupported("the fixture was unplugged".into())));
+    assert_eq!((held(&fixture.keyring), retired()), (Some(OLD), 1));
+
+    // One that ends after that has done what matters here.
+    load(NEW, Err(LoadError::Unsupported("the fixture was unplugged".into())));
+    assert_eq!((held(&without_tool_key), retired()), (Some(NEW), 0));
+
+    // Until then, others secure what they ask it with the key it holds.
+    let material = changed.devices()[0].device().key_material();
+    let old = zweidraehte_project::LoadedKeyRecord::Key { fingerprint: SecretBytes::from(OLD).fingerprint() };
+    assert_eq!(material.held_tool_key(old), Some(&OLD));
+    assert_eq!(material.held_tool_key(zweidraehte_project::LoadedKeyRecord::Unknown), Some(&NEW));
+}
