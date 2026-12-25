@@ -17,6 +17,7 @@
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 #[cfg(feature = "archives")]
 use crate::archive::KnxprodArchive;
@@ -25,7 +26,7 @@ use crate::runtime::model::{ExpandedModule, ModuleArgValue};
 use crate::runtime::parser::{ParseError, parse_application_program};
 use crate::schema::{
     ApplicationProgram, ApplicationProgramAttributes, BusInterface, Extension, Knx, LoadControl, LoadProcedure,
-    ModuleDefs, Options,
+    ModuleDefs, Options, ParameterTypeDef,
 };
 use crate::schema::{KnxSchemaVersion, schema_version_from_namespace};
 use zweidraehte_proto::com_object::{ComObjectFlagFields, ComObjectFlags, ComObjectType};
@@ -1080,9 +1081,10 @@ pub struct ProductData {
     /// Binary restrictions distinguish native null from a zero-filled payload.
     binary_restriction_parameters: BTreeSet<String>,
     /// The parameters whose value the device's user can change on the
-    /// device itself (`Parameter/@CustomerAdjustable`), by id, with the
-    /// type that tells what a value read back from the device means.
-    customer_adjustable_parameters: BTreeMap<String, Option<crate::schema::ParameterTypeDef>>,
+    /// device itself (`Parameter/@CustomerAdjustable`), by id.
+    customer_adjustable_parameters: BTreeSet<String>,
+    /// What a value read back from the device means.
+    parameter_types: Arc<TypesOfParameters>,
     resolved_module_parameter_ids: BTreeSet<String>,
     /// The active module roster [`Self::resolve_module_geometry`] resolved,
     /// sorted by instance ID. Module load procedures instantiate from this
@@ -1645,20 +1647,18 @@ impl ProductData {
             return false;
         };
 
-        self.customer_adjustable_parameters.contains_key(authored_id)
+        self.customer_adjustable_parameters.contains(authored_id)
     }
 
-    /// The type of a parameter the device's user can change on the device
-    /// itself: what tells a number from a text in the octets read back
-    /// from the device.
+    /// The type of the parameter `id`: what tells a number from a text in the
+    /// octets that are read back from the device.
     ///
-    /// `None` for a parameter that is not such a one
-    /// ([`Self::is_customer_adjustable_parameter`]) and for one whose type
-    /// the program does not define.
-    pub fn customer_adjustable_parameter_type(&self, id: &str) -> Option<&crate::schema::ParameterTypeDef> {
+    /// `None` for an unknown parameter, and for one whose type the program
+    /// does not define.
+    pub fn parameter_type(&self, id: &str) -> Option<&ParameterTypeDef> {
         let authored_id = if self.resolved_module_parameter_ids.contains(id) { id.rsplit_once("::")?.1 } else { id };
 
-        self.customer_adjustable_parameters.get(authored_id)?.as_ref()
+        self.parameter_types.of(authored_id)
     }
 
     pub fn address_table_segment(&self) -> Option<&str> {
@@ -1838,6 +1838,7 @@ impl ProductData {
         com_object_numbers.dedup();
 
         let (parameters, property_parameters) = extract_parameters(program)?;
+        let (customer_adjustable_parameters, parameter_types) = extract_readback_facts(program);
         let programming_options = ProductProgrammingOptions::from_program(program, &schema_provenance);
 
         Ok(Self {
@@ -1933,7 +1934,8 @@ impl ProductData {
                 .collect(),
             raw_data_parameter_max_sizes: extract_raw_data_parameter_max_sizes(program),
             binary_restriction_parameters: extract_binary_restriction_parameters(program),
-            customer_adjustable_parameters: extract_customer_adjustable_parameters(program),
+            customer_adjustable_parameters,
+            parameter_types: Arc::new(parameter_types),
             resolved_module_parameter_ids: BTreeSet::new(),
             resolved_modules: Vec::new(),
             address_table_segment,
@@ -2472,7 +2474,7 @@ fn property_object(location: &crate::schema::PropertyLocation, parameter_id: &st
 }
 
 fn extract_raw_data_parameter_max_sizes(program: &ApplicationProgram) -> BTreeMap<String, u32> {
-    use crate::schema::{ParameterItem, ParameterTypeDef};
+    use crate::schema::ParameterItem;
 
     let raw_types: BTreeMap<_, _> = program
         .static_section
@@ -2515,7 +2517,7 @@ fn extract_raw_data_parameter_max_sizes(program: &ApplicationProgram) -> BTreeMa
 }
 
 fn extract_binary_restriction_parameters(program: &ApplicationProgram) -> BTreeSet<String> {
-    use crate::schema::{ParameterItem, ParameterTypeDef};
+    use crate::schema::ParameterItem;
 
     let binary_types: BTreeSet<_> = program
         .static_section
@@ -2555,26 +2557,41 @@ fn extract_binary_restriction_parameters(program: &ApplicationProgram) -> BTreeS
     ids
 }
 
-/// The parameters marked `CustomerAdjustable`, of the program and of its
-/// module definitions, each with its type: what is read back from the
-/// device is told apart by it. `None` for a type the program does not
-/// define.
-fn extract_customer_adjustable_parameters(
-    program: &ApplicationProgram,
-) -> BTreeMap<String, Option<crate::schema::ParameterTypeDef>> {
+/// The types of the parameters of a program and of its module definitions.
+///
+/// Many parameters share a type, which can have hundreds of choices, so each
+/// type is there once.
+#[derive(Debug, Default)]
+struct TypesOfParameters {
+    types: Vec<ParameterTypeDef>,
+    /// The position in `types` for the ID of a parameter.
+    by_parameter: BTreeMap<String, usize>,
+}
+
+impl TypesOfParameters {
+    fn of(&self, id: &str) -> Option<&ParameterTypeDef> {
+        self.by_parameter.get(id).map(|index| &self.types[*index])
+    }
+}
+
+/// What it takes to read parameters back from a device: the IDs of those marked
+/// `CustomerAdjustable`, and the type of every one.
+fn extract_readback_facts(program: &ApplicationProgram) -> (BTreeSet<String>, TypesOfParameters) {
     use crate::schema::ParameterItem;
 
-    let types: BTreeMap<&str, &crate::schema::ParameterTypeDef> = program
-        .static_section
-        .parameter_types
-        .iter()
-        .flat_map(|types| &types.types)
-        .map(|parameter_type| (parameter_type.id.as_str(), &parameter_type.type_def))
-        .collect();
+    let declared = program.static_section.parameter_types.iter().flat_map(|types| &types.types);
+    let positions: BTreeMap<&str, usize> =
+        declared.clone().enumerate().map(|(index, declared)| (declared.id.as_str(), index)).collect();
 
-    let mut adjustable = BTreeMap::new();
-    let mut retain = |id: &str, type_id: &str| {
-        adjustable.insert(id.to_owned(), types.get(type_id).map(|type_def| (*type_def).clone()));
+    let mut adjustable = BTreeSet::new();
+    let mut by_parameter = BTreeMap::new();
+    let mut retain = |id: &str, type_id: &str, is_adjustable: bool| {
+        if is_adjustable {
+            adjustable.insert(id.to_owned());
+        }
+        if let Some(position) = positions.get(type_id) {
+            by_parameter.insert(id.to_owned(), *position);
+        }
     };
 
     for parameters in program.static_section.parameters.iter().chain(
@@ -2586,20 +2603,21 @@ fn extract_customer_adjustable_parameters(
     ) {
         for item in &parameters.items {
             match item {
-                ParameterItem::Parameter(parameter) if parameter.customer_adjustable => {
-                    retain(&parameter.id, &parameter.parameter_type);
+                ParameterItem::Parameter(parameter) => {
+                    retain(&parameter.id, &parameter.parameter_type, parameter.customer_adjustable);
                 }
-                ParameterItem::Parameter(_) => {}
                 ParameterItem::Union(union) => {
-                    for parameter in union.parameters.iter().filter(|parameter| parameter.customer_adjustable) {
-                        retain(&parameter.id, &parameter.parameter_type);
+                    for parameter in &union.parameters {
+                        retain(&parameter.id, &parameter.parameter_type, parameter.customer_adjustable);
                     }
                 }
             }
         }
     }
 
-    adjustable
+    let types = declared.map(|declared| declared.type_def.clone()).collect();
+
+    (adjustable, TypesOfParameters { types, by_parameter })
 }
 
 fn extract_parameters(
@@ -3400,9 +3418,7 @@ pub mod fixtures {
     }
 
     #[test]
-    fn a_parameter_changed_on_the_device_keeps_the_type_its_value_is_read_by() {
-        use crate::schema::ParameterTypeDef;
-
+    fn a_parameter_keeps_the_type_its_value_is_read_by() {
         let adjustable = SYSTEM7_MTXML.replacen(
             r#"<Parameter Id="M-00FA_A-0306-02-0000_P-1""#,
             r#"<Parameter CustomerAdjustable="true" Id="M-00FA_A-0306-02-0000_P-1""#,
@@ -3413,7 +3429,7 @@ pub mod fixtures {
         // all the same, and there is nothing to read its value by.
         let untyped = ProductData::from_mtxml_str(&adjustable).expect("fixture parses");
         assert!(untyped.is_customer_adjustable_parameter("M-00FA_A-0306-02-0000_P-1"));
-        assert!(untyped.customer_adjustable_parameter_type("M-00FA_A-0306-02-0000_P-1").is_none());
+        assert!(untyped.parameter_type("M-00FA_A-0306-02-0000_P-1").is_none());
 
         let typed = adjustable.replacen(
             "        <Parameters>",
@@ -3425,15 +3441,17 @@ pub mod fixtures {
         );
         let product = ProductData::from_mtxml_str(&typed).expect("fixture parses");
         assert!(matches!(
-            product.customer_adjustable_parameter_type("M-00FA_A-0306-02-0000_P-1"),
+            product.parameter_type("M-00FA_A-0306-02-0000_P-1"),
             Some(ParameterTypeDef::TypeNumber(number)) if number.num_type == "signedInt"
         ));
 
-        // A parameter that is not adjustable has no such type, typed or not.
+        // One that is not adjustable has its type all the same, as a comparison
+        // reads every parameter.
         let plain =
             ProductData::from_mtxml_str(&typed.replace(r#"CustomerAdjustable="true" "#, "")).expect("fixture parses");
-
-        assert!(plain.customer_adjustable_parameter_type("M-00FA_A-0306-02-0000_P-1").is_none());
+        assert!(!plain.is_customer_adjustable_parameter("M-00FA_A-0306-02-0000_P-1"));
+        assert!(plain.parameter_type("M-00FA_A-0306-02-0000_P-1").is_some());
+        assert!(plain.parameter_type("M-00FA_A-0306-02-0000_P-9").is_none());
     }
 
     #[test]

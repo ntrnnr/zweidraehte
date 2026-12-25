@@ -41,7 +41,7 @@ mod target;
 mod task;
 mod unload;
 
-pub use compare::{Compare, Comparison, Difference, ObjectFlags};
+pub use compare::{Compare, Comparison, DeviceContents, Difference, ObjectFlags};
 pub(crate) use differential::verify as holds_stamp;
 pub use differential::{DifferentialRecord, DownloadStamp, ObjectStamp, SegmentStamp};
 pub use info::{CouplerKind, DeviceInfo, Info, InfoItem, InfoSection, InfoValue, SecuredServiceFamily};

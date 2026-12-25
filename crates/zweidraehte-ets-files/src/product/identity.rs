@@ -88,6 +88,8 @@ impl Serialize for ProductIdentity<'_> {
             // Which values a user may change on the device says what a
             // comparison overlooks, not what a download writes.
             customer_adjustable_parameters: _,
+            // This says how a value is read back.
+            parameter_types: _,
             resolved_module_parameter_ids,
             // The roster's effect on storage is in `parameters` and the
             // resolved IDs above; its procedures are hashed with the device.

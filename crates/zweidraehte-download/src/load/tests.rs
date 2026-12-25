@@ -7564,6 +7564,29 @@ fn a_device_of_the_configured_program_is_compared_by_what_the_project_configures
 }
 
 #[test]
+fn a_comparison_returns_what_the_device_holds() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+    let configured = parameterized(&catalog, "");
+
+    let mut target = loaded_with(1, PROGRAM);
+    target.memory.insert(0x102, 0x30);
+    let found = compare_configured(&configured, &catalog, &mut target);
+    let contents = found.contents.expect("the program is the configured one");
+
+    let at = crate::ResourceLocation::standard_memory;
+    assert_eq!([0x101, 0x102, 0x103].map(|address| contents.image.byte_at(at(address))), [2, 0x30, 4]);
+    // The program's own octet was not asked for.
+    assert_eq!([0x100, 0x101].map(|address| contents.image.mask_at(at(address))), [0, 0xFF]);
+
+    let values: Vec<_> = contents.parameters.iter().map(|parameter| parameter.value.clone()).collect();
+    assert_eq!(values, [[2], [0x30], [4]]);
+
+    // Another program's memory says nothing about this one.
+    let found = compare_configured(&configured, &catalog, &mut loaded_with(0, PROGRAM));
+    assert_eq!(found.contents, None);
+}
+
+#[test]
 fn what_a_product_says_its_device_changes_by_itself_is_not_compared() {
     // The third octet of the application's segment is the device's own.
     const EXCLUDED: &str = r#"<DeviceCompare>
@@ -7798,6 +7821,11 @@ fn a_couplers_filter_table_is_read_and_compared_where_the_coupler_filters_by_it(
     let found = compare(&mut target);
     assert!(found.is_equal(), "{:?}", found.differences);
     assert_eq!(found.communication_part_loaded, Some(true));
+
+    // What it holds comes back with the addresses spelled out.
+    let tables = found.contents.expect("the program is the configured one").tables;
+    let passed: Vec<_> = tables.iter().flat_map(|table| &table.rows).map(|row| row.content).collect();
+    assert_eq!(passed, [[0, 9], [0, 17]].map(|address| crate::build::RowContent::GroupAddress(GroupAddress(address))));
 
     let asked = target.calls.iter().position(|call| call == "read 0x11c 1").expect("the routing is asked for");
 

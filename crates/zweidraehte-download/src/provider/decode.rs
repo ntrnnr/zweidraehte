@@ -2,10 +2,8 @@
 //!
 //! The way back from what [`encode`](super::encode) produces: the bytes a
 //! stored parameter holds, read from a device, become the number, text or
-//! address a configuration would name. Only a parameter that a device's
-//! user can change on the device is ever read back, so only those can be
-//! decoded: the product keeps the type of each
-//! ([`ProductData::customer_adjustable_parameter_type`]).
+//! address a configuration would name. The product keeps the type of each
+//! parameter ([`ProductData::parameter_type`]).
 //!
 //! A decoded value is what the device holds, taken as it is. Whether the
 //! product allows it (a number inside its range, a choice the restriction
@@ -43,9 +41,9 @@ type Result<T> = core::result::Result<T, Error>;
 ///
 /// # Errors
 ///
-/// [`Error::ProductData`] for a parameter that is not one its device's
-/// user can change, for a type that stores nothing or is not supported,
-/// and for octets that are no value of the type.
+/// [`Error::ProductData`] for a parameter without a known type, for a type
+/// that stores nothing or is not supported, and for octets that are no value
+/// of the type.
 pub fn decode_value(product: &ProductData, id: &str, octets: &[u8]) -> Result<ModelValue> {
     decode_value_in(product, id, octets, TextEncoding::default())
 }
@@ -63,7 +61,7 @@ pub fn decode_value_in(
     project_code_page: TextEncoding,
 ) -> Result<ModelValue> {
     let type_def = product
-        .customer_adjustable_parameter_type(id)
+        .parameter_type(id)
         .ok_or_else(|| Error::ProductData(format!("parameter {id}: no type to read its value by")))?;
     let text = TextRule::of(product.programming_options(), project_code_page).map_err(Error::ProductData)?;
 

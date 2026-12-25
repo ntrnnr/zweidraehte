@@ -17,16 +17,18 @@
 //! Return differences as findings in a successful result. An error means the task
 //! could not determine the result.
 
+use super::read::{AdjustedParameter, held_parameters};
 use super::record::Record;
 use super::task::{DeviceTask, TaskRequest};
 use super::{LoadError, Target, link};
 use crate::DownloadOptions;
 use crate::access::{AccessErrorKind, DeviceManagement, ToolAccess};
 use crate::build::decode::{DecodedTables, Source, filter_table_in_use};
-use crate::build::{BuildInput, OnlineFacts};
+use crate::build::{BuildInput, OnlineFacts, PlacedTable, group_and_filter_tables, key_octets};
 use crate::interp::{OctetDifference, Session, differing_octets};
 use crate::profile::{DeviceAccess, ResourceName};
 use crate::provider::{Application, Device};
+use crate::{Image, ImageRange, ResourceLocation, Segment};
 use core::fmt;
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::address::GroupAddress;
@@ -48,6 +50,26 @@ pub struct Comparison {
     pub communication_part_loaded: Option<bool>,
     /// Everything that differs, in the order it was found.
     pub differences: Vec<Difference>,
+    /// What was read from the device. `None` where it did not come to that, as
+    /// with another application program.
+    pub contents: Option<DeviceContents>,
+}
+
+/// The memory and the tables of a device, as far as a comparison reads them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DeviceContents {
+    /// An octet is valid exactly where the device gave it. Each one lies at the
+    /// location a build has it at. Keys are left out.
+    pub image: Image,
+    /// The group tables and the filter table, each where the device has it.
+    pub tables: Vec<PlacedTable>,
+    /// What the device changes by itself. A difference there means nothing.
+    pub own_ranges: Vec<ImageRange>,
+    /// The parameters whose octets were all read, also those that the
+    /// configuration has switched off. Such a one can share its octets with one
+    /// that is in use, and then says nothing.
+    pub parameters: Vec<AdjustedParameter>,
 }
 
 impl Comparison {
@@ -175,6 +197,11 @@ impl fmt::Display for Difference {
                 write!(formatter, "{} octet(s) differ", octets.len())?;
 
                 for octet in octets.iter().take(SHOWN) {
+                    if !key_octets(&octet.location, 1).is_empty() {
+                        write!(formatter, "; {:?}: a key", octet.location)?;
+                        continue;
+                    }
+
                     write!(
                         formatter,
                         "; {:?}: project {:02X}, device {:02X}",
@@ -373,13 +400,9 @@ async fn contents<D: ToolAccess>(
     // never holds what was loaded, in either of its programs.
     let excluded_by_product =
         configured.applications.iter().flat_map(|application| application.compare_excluded.iter().copied());
-    let left_out: Vec<_> = built_tables
-        .ranges
-        .into_iter()
-        .chain(read_tables.ranges)
-        .chain(target.profile.self_written_memory(image))
-        .chain(excluded_by_product)
-        .collect();
+    let own_ranges: Vec<_> = target.profile.self_written_memory(image).into_iter().chain(excluded_by_product).collect();
+    let left_out: Vec<_> =
+        built_tables.ranges.into_iter().chain(read_tables.ranges).chain(own_ranges.iter().copied()).collect();
 
     let first_app_object = u16::from(target.profile.first_app_object_index());
     let differing = differing_octets(image, &read, &left_out, first_app_object);
@@ -389,7 +412,61 @@ async fn contents<D: ToolAccess>(
         comparison.differences.push(Difference::Contents(differing));
     }
 
+    let held = named_as_built(&read, image, first_app_object);
+    comparison.contents = Some(DeviceContents {
+        tables: held_tables(&Source { image: &held, procedure: None, ..source }),
+        parameters: held_parameters(configured, &held, &own_ranges, |location| views(location, first_app_object)),
+        image: held,
+        own_ranges,
+    });
+
     Ok(())
+}
+
+/// The names an image may have a location by. An application object's property
+/// goes by the index of its object in the device, or by the index among the
+/// application's objects.
+fn views(location: ResourceLocation, first_app_object: u16) -> [ResourceLocation; 3] {
+    [location, location.to_app_property(first_app_object), location.to_system_property(first_app_object)]
+}
+
+/// The tables of an image that was read from a device. A row the device did
+/// not give is left out.
+fn held_tables(source: &Source<'_>) -> Vec<PlacedTable> {
+    let mut tables = group_and_filter_tables(source);
+    for table in &mut tables {
+        let start = table.range.location;
+        table.rows.retain(|row| source.image.mask_at(start.offset(i64::from(row.offset))) != 0);
+    }
+
+    tables
+}
+
+/// The octets of `read`, each at the location that `built` has it at.
+///
+/// A caller who lays the two images side by side should not have to know of
+/// the other names in [`views`]. Keys, which a device is not supposed to give
+/// anyway, do not go any further.
+fn named_as_built(read: &Image, built: &Image, first_app_object: u16) -> Image {
+    let mut named = Image::new();
+
+    for segment in read.iter() {
+        let location = *segment.location();
+        let named_there = views(location, first_app_object).into_iter().find(|view| built.covering(*view, 1).is_some());
+        let location = named_there.unwrap_or(location);
+
+        let mut data = segment.data().to_vec();
+        let mut mask = segment.mask().map_or_else(|| vec![0xFF; data.len()], <[u8]>::to_vec);
+        for keys in key_octets(&location, segment.size()) {
+            let keys = keys.start as usize..keys.end as usize;
+            data[keys.clone()].fill(0);
+            mask[keys].fill(0);
+        }
+
+        named.merge(Segment::new(location, data, Some(mask)).expect("the mask is as long as the data"));
+    }
+
+    named
 }
 
 /// Differing bits within the overlapping ranges of two filter tables.

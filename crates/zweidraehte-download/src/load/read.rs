@@ -28,9 +28,9 @@ use super::task::{DeviceTask, TaskRequest};
 use super::{LoadError, link};
 use crate::access::{DeviceManagement, ToolAccess};
 use crate::interp::Session;
-use crate::provider::{Device, Parameter};
+use crate::provider::{Application, Device, Parameter};
 use crate::state::DeviceProgrammingState;
-use crate::{AddressSpace, ResourceLocation};
+use crate::{AddressSpace, Image, ImageRange, ResourceLocation};
 use zweidraehte_ets_files::product::{CustomerAdjustableParameterBehavior, ParameterByteOrder};
 
 /// One parameter as the device holds it.
@@ -168,6 +168,67 @@ fn field(parameter: &Parameter, octets: &[u8]) -> Vec<u8> {
     value
 }
 
+/// Whether the program stores numbers with their least significant octet first.
+fn is_little_endian(application: &Application) -> bool {
+    application.options.parameter_byte_order().value == ParameterByteOrder::LittleEndian
+}
+
+/// The value in `octets`, which the parameter's field touches. A number is
+/// stored in the byte order of the program and comes back as a configuration
+/// gives it, with the most significant octet first.
+fn stored_value(parameter: &Parameter, octets: &[u8], little_endian: bool) -> Vec<u8> {
+    let mut value = field(parameter, octets);
+
+    if parameter.byte_ordered && little_endian {
+        value.reverse();
+    }
+
+    value
+}
+
+/// The parameters of the first application whose whole field `held` has as
+/// valid. `locate` gives the places where the image may have a location.
+///
+/// Raw data is left out, as in [`Read`], and so is what lies in one of the
+/// `excluded` ranges.
+pub(super) fn held_parameters(
+    device: &Device,
+    held: &Image,
+    excluded: &[ImageRange],
+    locate: impl Fn(ResourceLocation) -> [ResourceLocation; 3],
+) -> Vec<AdjustedParameter> {
+    let Some(first) = device.applications.first() else { return Vec::new() };
+    let little_endian = is_little_endian(first);
+
+    let stored = first.parameters.iter().filter(|parameter| {
+        parameter.raw_capacity.is_none() && parameter.size_bits != 0 && parameter.location.space() != AddressSpace::None
+    });
+
+    stored
+        .filter_map(|parameter| {
+            let length = field_length(parameter);
+            let octets = ImageRange::new(parameter.location, length);
+            if excluded.iter().any(|range| range.overlaps(&octets)) {
+                return None;
+            }
+
+            let (place, segment) = locate(parameter.location)
+                .into_iter()
+                .find_map(|place| Some((place, held.covering(place, length)?)))?;
+
+            let at = (place.start() - segment.location().start()) as usize;
+            let field = at..at + length as usize;
+            if segment.mask().is_some_and(|mask| mask[field.clone()].contains(&0)) {
+                return None;
+            }
+
+            let value = stored_value(parameter, &segment.data()[field], little_endian);
+
+            Some(AdjustedParameter { id: parameter.id.clone(), value })
+        })
+        .collect()
+}
+
 async fn read<D: ToolAccess>(
     device: &mut link::DeviceLink<'_, D>,
     request: TaskRequest<'_>,
@@ -185,13 +246,7 @@ async fn read<D: ToolAccess>(
 
     target.device.disconnect().await?;
 
-    // A numeric value is stored in the program's byte order and reported in
-    // the order a configuration gives it, most significant octet first.
-    let little_endian = request
-        .device
-        .applications
-        .first()
-        .is_some_and(|first| first.options.parameter_byte_order().value == ParameterByteOrder::LittleEndian);
+    let little_endian = request.device.applications.first().is_some_and(is_little_endian);
     let values = adjustable
         .iter()
         .filter_map(|parameter| {
@@ -205,11 +260,7 @@ async fn read<D: ToolAccess>(
             })?;
 
             let at = (parameter.location.start() - start.start()) as usize;
-            let mut value = field(parameter, &octets[at..at + length]);
-
-            if parameter.byte_ordered && little_endian {
-                value.reverse();
-            }
+            let value = stored_value(parameter, &octets[at..at + length], little_endian);
 
             Some(AdjustedParameter { id: parameter.id.clone(), value })
         })

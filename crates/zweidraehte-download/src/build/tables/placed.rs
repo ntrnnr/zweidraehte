@@ -108,18 +108,27 @@ pub fn placed_tables(input: &BuildInput<'_>, build: &Build) -> Vec<PlacedTable> 
         style: Some(input.profile.build_management_style(input.access, first.load_style)),
         association_entry_size: input.online.association_entry_size,
     };
-    let mut tables = Vec::new();
-
-    if input.profile.has_group_communication() {
-        group_tables(&source, &mut tables);
-    }
-
-    if input.profile.has_filter_table() {
-        tables.extend(filter_table(&source));
-    }
+    let mut tables = group_and_filter_tables(&source);
 
     let first_object = u16::from(decode::counts_from_one(source.object_flavour()));
     tables.extend(security_tables(&source, first_object));
+
+    tables
+}
+
+/// The tables of `source` that say how the device communicates in groups. This
+/// also works on an image that was read from a device, of which parts may be
+/// missing.
+pub(crate) fn group_and_filter_tables(source: &Source<'_>) -> Vec<PlacedTable> {
+    let mut tables = Vec::new();
+
+    if source.profile.has_group_communication() {
+        group_tables(source, &mut tables);
+    }
+
+    if source.profile.has_filter_table() {
+        tables.extend(filter_table(source));
+    }
 
     tables
 }

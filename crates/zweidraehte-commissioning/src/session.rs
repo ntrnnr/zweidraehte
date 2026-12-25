@@ -56,7 +56,10 @@ pub struct ProjectDeviceReport {
     pub info: Option<DeviceInfo>,
     /// Parameters returned by [`ProjectTask::Read`], in storage order. A successful
     /// read can return an empty list if the product has no adjustable parameters or
-    /// does not request readback. Other tasks and failed reads return `None`.
+    /// does not request readback.
+    ///
+    /// [`ProjectTask::Compare`] returns those that differ, also ones that the
+    /// configuration has switched off. Other tasks and failed reads return `None`.
     pub adjusted: Option<Vec<ReadParameter>>,
 }
 
@@ -78,7 +81,7 @@ impl ProjectDeviceReport {
     }
 }
 
-/// User-adjustable parameter returned by [`ProjectTask::Read`].
+/// A parameter returned by [`ProjectTask::Read`] or [`ProjectTask::Compare`].
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ReadParameter {
@@ -110,7 +113,8 @@ struct Below {
 /// Result payload from a read-only task.
 #[derive(Debug)]
 enum Finding {
-    Comparison(Comparison),
+    /// With the parameters that differ.
+    Comparison(Comparison, Option<Vec<ReadParameter>>),
     Info(DeviceInfo),
     Adjusted(Vec<ReadParameter>),
 }
@@ -898,7 +902,18 @@ impl DeviceJob<'_> {
             }
             ProjectTask::Compare => {
                 let (outcome, found) = link.perform(Compare, state).await.split();
-                (outcome, found.map(Finding::Comparison))
+                let finding = found.map(|mut found| {
+                    let differing = found.contents.as_mut().map(|contents| {
+                        let held = std::mem::take(&mut contents.parameters);
+                        let mut read = read_parameters(product, &configured, held);
+                        read.retain(|parameter| parameter.differs);
+
+                        read
+                    });
+
+                    Finding::Comparison(found, differing)
+                });
+                (outcome, finding)
             }
             ProjectTask::Info => {
                 let (outcome, found) = link.perform(Info, state).await.split();
@@ -948,7 +963,10 @@ impl DeviceJob<'_> {
         };
 
         match finding {
-            Some(Finding::Comparison(found)) => report.comparison = Some(found),
+            Some(Finding::Comparison(found, differing)) => {
+                report.comparison = Some(found);
+                report.adjusted = differing;
+            }
             Some(Finding::Info(found)) => report.info = Some(found),
             Some(Finding::Adjusted(found)) => report.adjusted = Some(found),
             None => {}
@@ -967,6 +985,8 @@ fn read_parameters(
     read: Vec<AdjustedParameter>,
 ) -> Vec<ReadParameter> {
     let stored = configured.applications.first().map_or(&[][..], |first| &first.parameters[..]);
+    let stored: BTreeMap<_, _> = stored.iter().map(|parameter| (parameter.id.as_str(), &parameter.value)).collect();
+
     read.into_iter()
         .map(|found| {
             let value = zweidraehte_download::provider::decode_value(product, &found.id, &found.value)
@@ -974,11 +994,8 @@ fn read_parameters(
 
             // The project configures the octets a download would store;
             // a parameter it configures no value for differs from nothing.
-            let differs = stored
-                .iter()
-                .rfind(|parameter| parameter.id == found.id)
-                .and_then(|parameter| parameter.value.as_deref())
-                .is_some_and(|configured| configured != found.value);
+            let configured = stored.get(found.id.as_str()).and_then(|value| value.as_deref());
+            let differs = configured.is_some_and(|configured| configured != found.value);
 
             ReadParameter { id: found.id, value, differs }
         })
