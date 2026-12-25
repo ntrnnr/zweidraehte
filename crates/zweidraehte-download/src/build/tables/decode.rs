@@ -182,7 +182,7 @@ impl<'a> Source<'a> {
         tables.ranges = ranges;
     }
 
-    pub(super) fn object_flavour(&self) -> i32 {
+    pub(crate) fn object_flavour(&self) -> i32 {
         self.profile.group_object_table_flavour()
     }
 
@@ -452,7 +452,7 @@ pub(crate) fn filter_table_in_use(image: &Image, profile: &DeviceProfile, style:
 
 /// The object table flavours whose tables count from object one, with no
 /// row for object zero (System B, and tables in properties).
-pub(super) fn counts_from_one(object_flavour: i32) -> bool {
+pub(crate) fn counts_from_one(object_flavour: i32) -> bool {
     matches!(object_flavour, 6 | 7)
 }
 

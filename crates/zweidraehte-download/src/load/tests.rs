@@ -279,6 +279,10 @@ type CouplerAnswers = (u16, HashMap<(u16, u16), Vec<u8>>);
 struct Fake {
     descriptor: u16,
     properties: HashMap<(u16, u16), Vec<u8>>,
+    /// Array properties by object index and PID, with the width of an element.
+    arrays: HashMap<(u16, u16), (usize, Vec<u8>)>,
+    /// Which service families are secured, where the device says so.
+    secured_families: HashMap<u8, u8>,
     memory: BTreeMap<u32, u8>,
     /// The level each key grants; unknown keys grant level 15.
     keys: HashMap<u32, u8>,
@@ -339,6 +343,8 @@ impl Fake {
         Self {
             descriptor,
             properties: HashMap::new(),
+            arrays: HashMap::new(),
+            secured_families: HashMap::new(),
             memory: BTreeMap::new(),
             keys: HashMap::new(),
             security_on: false,
@@ -376,6 +382,20 @@ impl Fake {
         self.couplers.insert(address, (0x0012, properties));
 
         self
+    }
+
+    /// Where `object` is, by the object types the device gives.
+    fn index_of(&self, object: ObjectSelector) -> Option<u16> {
+        match object {
+            ObjectSelector::Index(index) => Some(index),
+            ObjectSelector::Type { object_type, occurrence: 0 } => {
+                let is_it = |value: &[u8]| value == object_type.to_be_bytes();
+                let found = self.properties.iter().filter(|((_, pid), value)| *pid == 1 && is_it(value));
+
+                found.map(|((index, _), _)| *index).min()
+            }
+            _ => None,
+        }
     }
 
     /// Coupler queries and resulting APDU limits observed during the test.
@@ -524,7 +544,7 @@ impl DeviceManagement for Fake {
         object: ObjectSelector,
         pid: u16,
         start: u16,
-        _count: u16,
+        count: u16,
         element_size: u16,
     ) -> AccessResult<Vec<u8>> {
         self.calls.push(format!("read {object:?} pid {pid}"));
@@ -536,7 +556,18 @@ impl DeviceManagement for Fake {
             *left -= 1;
         }
 
-        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+        let Some(index) = self.index_of(object) else { return Err(unavailable(format!("{object:?}"))) };
+
+        if let Some((width, elements)) = self.arrays.get(&(index, pid)) {
+            if start == 0 {
+                return Ok(((elements.len() / width) as u16).to_be_bytes().to_vec());
+            }
+
+            let first = usize::from(start - 1) * width;
+            let elements = elements.get(first..first + usize::from(count) * width);
+
+            return elements.map(<[u8]>::to_vec).ok_or_else(|| unavailable(format!("{count} elements of pid {pid}")));
+        }
 
         let value = self.properties.get(&(index, pid)).cloned().ok_or_else(|| unavailable(format!("pid {pid}")))?;
 
@@ -599,7 +630,16 @@ impl DeviceManagement for Fake {
 
     /// A property the device holds is a generic one of its length.
     async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription> {
-        let ObjectSelector::Index(index) = object else { return Err(unavailable(format!("{object:?}"))) };
+        let Some(index) = self.index_of(object) else { return Err(unavailable(format!("{object:?}"))) };
+
+        if let Some((width, _)) = self.arrays.get(&(index, pid)) {
+            return Ok(PropertyDescription {
+                property_id: pid,
+                pdt: 16 + *width as u8,
+                max_elements: 255,
+                writable: true,
+            });
+        }
 
         let value = self.properties.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
 
@@ -627,6 +667,13 @@ impl DeviceManagement for Fake {
             self.calls.push(format!("ip family {} {}", data[2], if data[3] == 0 { "off" } else { "on" }));
 
             return Ok(vec![0]);
+        }
+
+        if pid == 94 && read {
+            let family = data[2];
+            let version = self.secured_families.get(&family).ok_or_else(|| unavailable(format!("family {family}")))?;
+
+            return Ok(vec![0, 0, family, *version]);
         }
 
         if object != (ObjectSelector::Type { object_type: 17, occurrence: 0 }) || pid != 51 {
@@ -2107,8 +2154,13 @@ const SERIAL: [u8; 6] = [0, 0xFA, 0, 0, 0, 23];
 /// The secure-capable fixture device; with `secure`, the project wants Data
 /// Secure with its tool key, knowing the FDSK.
 fn secure_device(catalog: &Arc<MasterData>, secure: bool) -> Device {
+    secure_device_with(catalog, secure, "")
+}
+
+/// As [`secure_device`], with more `attributes` of the program.
+fn secure_device_with(catalog: &Arc<MasterData>, secure: bool, attributes: &str) -> Device {
     let product = ProductData::from_mtxml_str(
-        &PRODUCT.replace("{options}", "").replace("{secure}", r#" IsSecureEnabled="true""#),
+        &PRODUCT.replace("{options}", "").replace("{secure}", &format!(r#" IsSecureEnabled="true"{attributes}"#)),
     )
     .expect("fixture product parses")
     .bind_master_data(Arc::clone(catalog))
@@ -7584,6 +7636,142 @@ fn a_comparison_returns_what_the_device_holds() {
     // Another program's memory says nothing about this one.
     let found = compare_configured(&configured, &catalog, &mut loaded_with(0, PROGRAM));
     assert_eq!(found.contents, None);
+}
+
+fn compare_further(
+    task: CompareFurther,
+    configured: &Device,
+    catalog: &Arc<MasterData>,
+    target: &mut Fake,
+    state: DeviceProgrammingState,
+) -> Comparison {
+    let request = CompareRequest::new(configured, catalog, &DIRECT);
+
+    block_on(DeviceLink::new(target, request).perform(task, state)).result.expect("the device answers")
+}
+
+#[test]
+fn the_programs_own_memory_is_compared_only_when_asked_for_and_is_no_difference() {
+    let catalog = catalog("", PARTIAL_RESOURCES);
+    let configured = parameterized(&catalog, "");
+    let mut target = loaded_with(1, PROGRAM);
+    target.memory.insert(0x100, 0x77);
+
+    let compare = |task, target: &mut Fake| {
+        compare_further(task, &configured, &catalog, target, DeviceProgrammingState::default())
+    };
+    let found = compare(CompareFurther::default(), &mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+    assert_eq!(found.program_memory, None);
+
+    target.calls.clear();
+    let found = compare(CompareFurther::default().with_program_memory(true), &mut target);
+    assert!(found.is_equal(), "{:?}", found.differences);
+    let own = crate::ResourceLocation::standard_memory(0x100);
+    assert_eq!(
+        found.program_memory,
+        Some(vec![crate::interp::OctetDifference { location: own, configured: 1, device: 0x77 }])
+    );
+    assert_eq!(found.contents.expect("the program is the configured one").image.byte_at(own), 0x77);
+    // The parameters are not read a second time.
+    assert!(target.calls.contains(&"read 0x100 1".to_owned()), "{:?}", target.calls);
+    assert_eq!(target.calls.iter().filter(|call| *call == "read 0x101 3").count(), 1, "{:?}", target.calls);
+}
+
+#[test]
+fn the_senders_of_secured_telegrams_are_compared_without_their_sequence_numbers() {
+    // Only a mask with group communication has security tables.
+    const ASSOCIATIONS: &str = r#"<Resource Name="GroupAssociationTable" Access="remote">
+      <Location AddressSpace="Property" InterfaceObjectRef="2" PropertyID="23" StartAddress="0"/>
+      <ResourceType Length="2" Flavour="AssociationTable_SystemB"/>
+      <AccessRights Read="Runtime" Write="Configuration"/></Resource>"#;
+
+    let xml = MASTER_DATA
+        .replace("{features}", "")
+        .replace("{resources}", &format!("{PARTIAL_RESOURCES}{ASSOCIATIONS}"))
+        .replace(r#"ManagementModel="Bcu1""#, r#"ManagementModel="SystemB""#);
+    let catalog: Arc<MasterData> = Arc::new(xml.parse().expect("fixture Master Data parses"));
+    let mut configured = secure_device_with(&catalog, true, r#" MaxSecurityIndividualAddressEntries="8""#);
+    let peers = [(1, 40), (2, 50)].map(|(number, sequence)| (IndividualAddress::new(1, 1, number), sequence));
+    configured.keys =
+        configured.keys.clone().with_application_security(SecurityConfig::new(Vec::new(), peers.to_vec(), Vec::new()));
+
+    let state = || DeviceProgrammingState { loaded_key: LoadedKey::Key(TOOL_KEY.into()), ..Default::default() };
+    let holding_peers = |rows: &[[u8; 8]]| {
+        let mut target = loaded_with(1, PROGRAM);
+        target.max_apdu = 55;
+        target.device_key = Some(TOOL_KEY);
+        target.properties.insert((0, 1), vec![0, 0]);
+        target.properties.insert((1, 1), vec![0, 17]);
+        target.properties.insert((2, 1), vec![0, 2]);
+        target.arrays.insert((2, 23), (2, Vec::new()));
+        target.arrays.insert((1, 53), (18, Vec::new()));
+        target.arrays.insert((1, 61), (1, Vec::new()));
+        target.arrays.insert((1, 54), (8, rows.concat()));
+
+        target
+    };
+
+    // The plain comparison goes by the octets, and keeps to it: it is what
+    // others are measured against.
+    let counted = [[0x11, 1, 0, 0, 0, 0, 1, 0], [0x11, 2, 0, 0, 0, 0, 2, 0]];
+    let request = CompareRequest::new(&configured, &catalog, &DIRECT);
+    let found = block_on(compare_device(&mut holding_peers(&counted), request, &state())).result;
+    assert!(!found.expect("the device answers").is_equal());
+
+    let mut target = holding_peers(&counted);
+    let found = compare_further(CompareFurther::default(), &configured, &catalog, &mut target, state());
+    assert!(found.is_equal(), "{:?}", found.differences);
+    let contents = found.contents.expect("the program is the configured one");
+    let table = contents.tables.iter().find(|table| table.kind == crate::build::TableKind::SecurityPeers);
+    assert_eq!(table.expect("the table was read").rows.len(), 2);
+
+    // More rows than the project has are found, and fewer are not a failure.
+    for (rows, missing, surplus) in [
+        (&[[0x11, 1, 0, 0, 0, 0, 1, 0], [0x11, 2, 0, 0, 0, 0, 2, 0], [0x11, 3, 0, 0, 0, 0, 0, 1]][..], None, Some(3)),
+        (&[[0x11, 1, 0, 0, 0, 0, 1, 0]][..], Some(2), None),
+    ] {
+        let mut target = holding_peers(rows);
+        let found = compare_further(CompareFurther::default(), &configured, &catalog, &mut target, state());
+        let address = |number: Option<u8>| number.map(|number| IndividualAddress::new(1, 1, number));
+        assert_eq!(found.differences, [Difference::SecurityPeers {
+            missing: address(missing).into_iter().collect(),
+            surplus: address(surplus).into_iter().collect(),
+        }]);
+        assert_eq!(found.communication_part_loaded, Some(false));
+    }
+}
+
+#[test]
+fn the_ip_side_is_compared_by_its_settings() {
+    let catalog = ip_catalog(PARTIAL_RESOURCES);
+    let configured = ip_secure_device(&catalog, ResolvedKeyMaterial::default());
+    let mut target = loaded_with(1, PROGRAM);
+    target.descriptor = 0x5012;
+    target.properties.insert((0, 1), vec![0, 0]);
+    target.properties.insert((1, 1), vec![0, 11]);
+    target.properties.insert((1, 66), vec![224, 0, 23, 12]);
+    target.properties.insert((1, 67), vec![32]);
+    target.properties.insert((1, 55), vec![4]);
+
+    let found = compare_further(
+        CompareFurther::default(),
+        &configured,
+        &catalog,
+        &mut target,
+        DeviceProgrammingState::default(),
+    );
+
+    // What the device does not have says nothing, and the service families are
+    // set over a secured connection only.
+    assert_eq!(found.differences, [Difference::IpSetting {
+        setting: IpSetting::TimeToLive,
+        configured: vec![16],
+        device: vec![32],
+    }]);
+    assert_eq!(found.differences[0].to_string(), "the multicast time to live differs (project \"16\", device \"32\")");
+    assert_eq!(found.medium_config_loaded, Some(false));
+    assert_eq!(found.parameters_loaded, Some(true));
 }
 
 #[test]

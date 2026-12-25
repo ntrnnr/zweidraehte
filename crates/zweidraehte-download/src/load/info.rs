@@ -263,10 +263,6 @@ const SECURITY_STATE: [(u16, &[u8]); 3] = [(51, &[0, 0]), (55, &[0, 0, 0]), (55,
 const SECURED_SERVICES: u16 = 94;
 const SERVICE_FAMILIES: [u8; 3] = [5, 3, 4];
 
-/// The shortest frame a function property is asked in by its object's
-/// type.
-const TYPE_ADDRESSED_FUNCTION_APDU: u16 = 30;
-
 /// The property a coupler at a device address says its kind in, and the
 /// kind that makes it a segment coupler.
 const COUPLER_TYPE: u16 = 59;
@@ -566,21 +562,7 @@ impl<D: ToolAccess> Asking<'_, D> {
     ) -> AccessResult<Option<Vec<u8>>> {
         let Some(index) = self.objects.get(&(object_type, occurrence)).copied().flatten() else { return Ok(None) };
 
-        // The object is named by its type where the device knows that
-        // service and the frame is long enough for it, else by the index
-        // it was found at.
-        let by_type = self.target.profile.supports_property_extended_services()
-            && self.target.max_apdu() >= TYPE_ADDRESSED_FUNCTION_APDU;
-
-        let object =
-            if by_type { ObjectSelector::Type { object_type, occurrence } } else { ObjectSelector::Index(index) };
-
-        let reply = self.target.device.function_property(object, property, input, true).await?;
-
-        Ok(match reply.split_first() {
-            Some((0, octets)) => Some(octets.to_vec()),
-            _ => None,
-        })
+        self.target.function_state(object_type, occurrence, index, property, input).await
     }
 
     /// Ask a function property of an object for its state, where the

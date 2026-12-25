@@ -17,6 +17,12 @@
 //! Return differences as findings in a successful result. An error means the task
 //! could not determine the result.
 
+mod further;
+
+pub use further::IpSetting;
+
+use further::{HeldSecurity, SecuritySide};
+
 use super::read::{AdjustedParameter, held_parameters};
 use super::record::Record;
 use super::task::{DeviceTask, TaskRequest};
@@ -31,7 +37,7 @@ use crate::provider::{Application, Device};
 use crate::{Image, ImageRange, ResourceLocation, Segment};
 use core::fmt;
 use zweidraehte_ets_files::MasterData;
-use zweidraehte_proto::address::GroupAddress;
+use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 /// Device configuration checks and the differences they found.
 ///
@@ -50,6 +56,10 @@ pub struct Comparison {
     pub communication_part_loaded: Option<bool>,
     /// Everything that differs, in the order it was found.
     pub differences: Vec<Difference>,
+    /// Where the memory that belongs to the program itself differs. It is no
+    /// difference in the configuration, since a running device changes some of
+    /// it. `None` if it was not asked for.
+    pub program_memory: Option<Vec<OctetDifference>>,
     /// What was read from the device. `None` where it did not come to that, as
     /// with another application program.
     pub contents: Option<DeviceContents>,
@@ -62,8 +72,12 @@ pub struct DeviceContents {
     /// An octet is valid exactly where the device gave it. Each one lies at the
     /// location a build has it at. Keys are left out.
     pub image: Image,
-    /// The group tables and the filter table, each where the device has it.
+    /// The group tables, the filter table and, if it was asked for them, the
+    /// security tables, each where the device has it.
     pub tables: Vec<PlacedTable>,
+    /// The group addresses that the device has another key for. The keys are not
+    /// in the image, which does not show this.
+    pub other_keys: Vec<GroupAddress>,
     /// What the device changes by itself. A difference there means nothing.
     pub own_ranges: Vec<ImageRange>,
     /// The parameters whose octets were all read, also those that the
@@ -124,6 +138,19 @@ pub enum Difference {
     /// A coupler passes other group addresses on than configured: so many
     /// bits of its filter table differ, one bit an address.
     FilterTable { differing_bits: u32 },
+    /// Other group addresses are secured in the device, or with other keys.
+    /// Each list can be empty: those without a key in the device, those with
+    /// another one, and those that only the device has a key for.
+    GroupKeys { missing: Vec<GroupAddress>, other: Vec<GroupAddress>, surplus: Vec<GroupAddress> },
+    /// The device takes secured telegrams from other devices than configured:
+    /// not from the `missing` ones, and also from the `surplus` ones.
+    SecurityPeers { missing: Vec<IndividualAddress>, surplus: Vec<IndividualAddress> },
+    /// A group object is secured in another way in the device. Bit 0 stands for
+    /// authentication, bit 1 for confidentiality.
+    ObjectSecurity { object: u16, configured: u8, device: u8 },
+    /// The IP side is set in another way. The octets are those of the property,
+    /// which [`IpSetting::value_text`] puts into words.
+    IpSetting { setting: IpSetting, configured: Vec<u8>, device: Vec<u8> },
     /// The device holds other contents than the configured ones at these
     /// octets, in the order of their places: parameters, or whatever else
     /// of the image a download writes.
@@ -193,6 +220,41 @@ impl fmt::Display for Difference {
             Self::FilterTable { differing_bits } => {
                 write!(formatter, "the filter table differs in {differing_bits} bit(s)")
             }
+            Self::GroupKeys { missing, other, surplus } => {
+                formatter.write_str("the group keys differ")?;
+                listed(formatter, "missing in the device", missing)?;
+                listed(formatter, "another key", other)?;
+                listed(formatter, "only in the device", surplus)
+            }
+            Self::SecurityPeers { missing, surplus } => {
+                formatter.write_str("the senders of secured telegrams differ")?;
+                listed(formatter, "missing in the device", missing)?;
+                listed(formatter, "only in the device", surplus)
+            }
+            Self::ObjectSecurity { object, configured, device } => {
+                let secured = |flags: &u8| match flags {
+                    0 => "not secured",
+                    1 => "authenticated",
+                    2 => "encrypted",
+                    _ => "authenticated and encrypted",
+                };
+
+                write!(
+                    formatter,
+                    "object {object} is secured in another way (project {}, device {})",
+                    secured(configured),
+                    secured(device)
+                )
+            }
+            Self::IpSetting { setting, configured, device } => {
+                let value = |octets: &[u8]| match (setting.is_service(), octets) {
+                    (true, [0]) => "off".to_owned(),
+                    (true, _) => "on".to_owned(),
+                    (false, octets) => format!("\"{}\"", setting.value_text(octets)),
+                };
+
+                write!(formatter, "the {setting} differs (project {}, device {})", value(configured), value(device))
+            }
             Self::Contents(octets) => {
                 write!(formatter, "{} octet(s) differ", octets.len())?;
 
@@ -217,6 +279,16 @@ impl fmt::Display for Difference {
             }
         }
     }
+}
+
+/// `items` behind what they are, if there are any.
+fn listed(formatter: &mut fmt::Formatter<'_>, what: &str, items: &[impl fmt::Display]) -> fmt::Result {
+    if items.is_empty() {
+        return Ok(());
+    }
+
+    write!(formatter, "; {what}:")?;
+    items.iter().try_for_each(|item| write!(formatter, " {item}"))
 }
 
 fn hex(formatter: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
@@ -259,7 +331,51 @@ impl DeviceTask for Compare {
         record: &mut Record,
     ) -> Result<Comparison, LoadError> {
         let request = link.request();
-        compare(link, request, record).await
+        compare(link, request, record, None).await
+    }
+}
+
+/// As [`Compare`], and compare more of the device:
+///
+/// - Over a secured connection the security tables, by what they mean. The
+///   sequence numbers in them, which every telegram counts on, are no
+///   difference.
+/// - The IP settings, of a device whose IP side the tool configures.
+/// - The memory of the program itself, if asked for. That can be most of the
+///   device's memory, and take minutes.
+///
+/// # Errors
+///
+/// As for [`Compare`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CompareFurther {
+    program_memory: bool,
+}
+
+impl CompareFurther {
+    pub const fn with_program_memory(mut self, is_wanted: bool) -> Self {
+        self.program_memory = is_wanted;
+
+        self
+    }
+}
+
+impl super::task::sealed::Sealed for CompareFurther {}
+
+impl DeviceTask for CompareFurther {
+    type Output = Comparison;
+
+    fn prepare<D: ToolAccess>(&self, link: &mut link::DeviceLink<'_, D>) {
+        Compare.prepare(link);
+    }
+
+    async fn perform<D: ToolAccess>(
+        self,
+        link: &mut link::DeviceLink<'_, D>,
+        record: &mut Record,
+    ) -> Result<Comparison, LoadError> {
+        let request = link.request();
+        compare(link, request, record, Some(self)).await
     }
 }
 
@@ -267,6 +383,7 @@ async fn compare<D: ToolAccess>(
     device: &mut link::DeviceLink<'_, D>,
     request: TaskRequest<'_>,
     record: &mut Record,
+    further: Option<CompareFurther>,
 ) -> Result<Comparison, LoadError> {
     // A device left with a tool key is read securely under it.
     let session = Session::of(request.device, record.state().credential()).at(request.device.individual_address);
@@ -301,7 +418,7 @@ async fn compare<D: ToolAccess>(
 
     // Another program's memory is not this configuration's to compare.
     if comparison.is_equal() {
-        contents(&mut target, request.device, association_entry_size, &mut comparison).await?;
+        contents(&mut target, request.device, association_entry_size, further, &mut comparison).await?;
     }
 
     target.device.disconnect().await?;
@@ -319,6 +436,7 @@ async fn contents<D: ToolAccess>(
     target: &mut Target<'_, D>,
     configured: &Device,
     association_entry_size: Option<u8>,
+    further: Option<CompareFurther>,
     comparison: &mut Comparison,
 ) -> Result<(), LoadError> {
     // The project's side is what the project configures: the parameters
@@ -328,6 +446,7 @@ async fn contents<D: ToolAccess>(
     // itself; the run state a BCU 1 load leaves at 010Dh is one such
     // octet. Nothing is asked of the device for the build: it is the
     // project's side of the comparison.
+    let online = OnlineFacts { association_entry_size, association_entry_size_asked: true, ..Default::default() };
     let built = crate::build(&BuildInput {
         device: configured,
         profile: &target.profile,
@@ -335,14 +454,23 @@ async fn contents<D: ToolAccess>(
             | DownloadOptions::GROUP_COMMUNICATION
             | DownloadOptions::EXCLUDE_CUSTOMER_ADJUSTABLE,
         access: DeviceAccess::Remote,
-        online: &OnlineFacts { association_entry_size, association_entry_size_asked: true, ..Default::default() },
+        online: &online,
     })?;
 
     // A device without an application program, or without a procedure
     // that would load one, has no contents to compare.
-    let (Some(image), Some(procedure)) = (&built.image, &built.procedure) else { return Ok(()) };
+    let (Some(image), Some(procedure)) = (&built.image, &built.procedure) else {
+        return if further.is_some() { ip_side(target, configured, &online, comparison).await } else { Ok(()) };
+    };
 
-    let read = target.read_back(procedure, image, association_entry_size).await?;
+    let mut read = target.read_back(procedure, image, association_entry_size).await?;
+    let security = match further {
+        Some(_) => further::read_security(target, procedure).await?,
+        None => HeldSecurity::default(),
+    };
+    for segment in security.image.iter() {
+        read.merge(segment.clone());
+    }
 
     // The tables are taken out of both images, each where that image has
     // them: a device may keep a table elsewhere than the build puts it.
@@ -394,15 +522,46 @@ async fn contents<D: ToolAccess>(
         }
     }
 
+    // The rows of the device alone, without what the first reading left of a
+    // table that is shorter there.
+    let device_security = SecuritySide::new(&Source { image: &security.image, ..source }, &read_tables.addresses)
+        .with_empty(&security.kinds);
+    let found = further::security_differences(
+        &security.kinds,
+        &SecuritySide::new(&source, &built_tables.addresses),
+        &device_security,
+    );
+    let other_keys = found.iter().find_map(|difference| match difference {
+        Difference::GroupKeys { other, .. } => Some(other.clone()),
+        _ => None,
+    });
+    if !found.is_empty() {
+        comparison.communication_part_loaded = Some(false);
+        comparison.differences.extend(found);
+    }
+
     // What the tables take in either image was compared above, by what it
     // means. Its octets differ wherever a device orders or places a table
     // in its own way. What a product says its device changes by itself
     // never holds what was loaded, in either of its programs.
     let excluded_by_product =
         configured.applications.iter().flat_map(|application| application.compare_excluded.iter().copied());
-    let own_ranges: Vec<_> = target.profile.self_written_memory(image).into_iter().chain(excluded_by_product).collect();
-    let left_out: Vec<_> =
-        built_tables.ranges.into_iter().chain(read_tables.ranges).chain(own_ranges.iter().copied()).collect();
+    let own_ranges: Vec<_> = target
+        .profile
+        .self_written_memory(image)
+        .into_iter()
+        .chain(excluded_by_product)
+        .chain(device_security.sequence_numbers())
+        .collect();
+    let compared_by_meaning = further.iter().flat_map(|_| further::security_ranges());
+    let left_out: Vec<_> = built_tables
+        .ranges
+        .iter()
+        .chain(&read_tables.ranges)
+        .chain(&own_ranges)
+        .copied()
+        .chain(compared_by_meaning)
+        .collect();
 
     let first_app_object = u16::from(target.profile.first_app_object_index());
     let differing = differing_octets(image, &read, &left_out, first_app_object);
@@ -412,13 +571,52 @@ async fn contents<D: ToolAccess>(
         comparison.differences.push(Difference::Contents(differing));
     }
 
-    let held = named_as_built(&read, image, first_app_object);
+    let mut held = named_as_built(&read, image, first_app_object);
+    let parameters = held_parameters(configured, &held, &own_ranges, |location| views(location, first_app_object));
+    let mut tables = held_tables(&Source { image: &held, procedure: None, ..source });
+    tables.extend(device_security.tables);
+
+    if further.is_some_and(|further| further.program_memory) {
+        let (differing, memory) = further::program_memory(target, configured, &online, image, &left_out).await?;
+        comparison.program_memory = Some(differing);
+        for segment in memory.into_segments() {
+            held.merge(segment);
+        }
+    }
+
     comparison.contents = Some(DeviceContents {
-        tables: held_tables(&Source { image: &held, procedure: None, ..source }),
-        parameters: held_parameters(configured, &held, &own_ranges, |location| views(location, first_app_object)),
         image: held,
+        tables,
+        other_keys: other_keys.unwrap_or_default(),
         own_ranges,
+        parameters,
     });
+
+    if further.is_some() {
+        ip_side(target, configured, &online, comparison).await?;
+    }
+
+    Ok(())
+}
+
+/// Add what the IP side has set in another way.
+async fn ip_side<D: ToolAccess>(
+    target: &mut Target<'_, D>,
+    configured: &Device,
+    online: &OnlineFacts,
+    comparison: &mut Comparison,
+) -> Result<(), LoadError> {
+    let Some((differences, properties)) = further::ip_side(target, configured, online).await? else { return Ok(()) };
+
+    if !differences.is_empty() {
+        comparison.medium_config_loaded = Some(false);
+        comparison.differences.extend(differences);
+    }
+
+    let contents = comparison.contents.get_or_insert_default();
+    for segment in properties.into_segments() {
+        contents.image.merge(segment);
+    }
 
     Ok(())
 }

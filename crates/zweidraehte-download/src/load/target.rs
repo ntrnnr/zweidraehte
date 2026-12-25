@@ -25,6 +25,10 @@ const MAX_APDU_LENGTH: u16 = 56;
 const ROUTER_OBJECT: u16 = 6;
 const MAX_ROUTING_APDU_LENGTH: u16 = 58;
 
+/// The shortest frame a function property is asked in by its object's
+/// type.
+const TYPE_ADDRESSED_FUNCTION_APDU: u16 = 30;
+
 // ================================================================================
 // What the device says of itself
 // ================================================================================
@@ -73,6 +77,33 @@ impl<D: DeviceManagement> Target<'_, D> {
             }
             Err(error) => Err(error.into()),
         }
+    }
+
+    /// The state a function property gives when asked with `input`: the octets
+    /// behind its return code, `None` where the code refuses it. `index` is
+    /// where the object was found.
+    pub(super) async fn function_state(
+        &mut self,
+        object_type: u16,
+        occurrence: u16,
+        index: u16,
+        property: u16,
+        input: &[u8],
+    ) -> AccessResult<Option<Vec<u8>>> {
+        // The object is named by its type where the device knows that
+        // service and the frame is long enough for it, else by the index
+        // it was found at.
+        let by_type =
+            self.profile.supports_property_extended_services() && self.max_apdu() >= TYPE_ADDRESSED_FUNCTION_APDU;
+        let object =
+            if by_type { ObjectSelector::Type { object_type, occurrence } } else { ObjectSelector::Index(index) };
+
+        let reply = self.device.function_property(object, property, input, true).await?;
+
+        Ok(match reply.split_first() {
+            Some((0, octets)) => Some(octets.to_vec()),
+            _ => None,
+        })
     }
 
     /// Read the device serial number when the mask and applicable quirks permit it.

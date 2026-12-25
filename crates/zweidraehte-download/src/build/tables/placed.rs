@@ -224,9 +224,14 @@ fn filter_table(source: &Source<'_>) -> Option<PlacedTable> {
     Some(PlacedTable { kind: TableKind::Filter, range: ImageRange::new(location, length), pointers: Vec::new(), rows })
 }
 
+/// The tables of the security object, each with its property and the width of a
+/// row in octets.
+pub(crate) const SECURITY_TABLES: [(TableKind, u16, usize); 3] =
+    [(TableKind::GroupKeys, 53, 18), (TableKind::SecurityPeers, 54, 8), (TableKind::ObjectSecurity, 61, 1)];
+
 /// The tables of the security object, which are the same in every family but
 /// for the number their objects start from.
-fn security_tables(source: &Source<'_>, first_object: u16) -> Vec<PlacedTable> {
+pub(crate) fn security_tables(source: &Source<'_>, first_object: u16) -> Vec<PlacedTable> {
     let word = |row: &[u8]| u16::from_be_bytes([row[0], row[1]]);
     let content = |kind, index: usize, row: &[u8]| match kind {
         TableKind::GroupKeys => RowContent::GroupKey { connection: word(row) },
@@ -237,7 +242,7 @@ fn security_tables(source: &Source<'_>, first_object: u16) -> Vec<PlacedTable> {
         _ => RowContent::ObjectSecurity { number: first_object + index as u16, flags: row[0] },
     };
 
-    [(TableKind::GroupKeys, 53, 18), (TableKind::SecurityPeers, 54, 8), (TableKind::ObjectSecurity, 61, 1)]
+    SECURITY_TABLES
         .into_iter()
         .filter_map(|(kind, property, width)| {
             let Window { location, data, .. } = source.window(ResourceLocation::property(SECURITY, 0, property, 0))?;

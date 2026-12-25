@@ -119,7 +119,7 @@ fn adjustable_parameters(device: &Device) -> Vec<&Parameter> {
 }
 
 /// The octets a parameter's field touches.
-fn field_length(parameter: &Parameter) -> u32 {
+pub(super) fn field_length(parameter: &Parameter) -> u32 {
     (u32::from(parameter.bit_offset) + u32::from(parameter.size_bits)).div_ceil(8)
 }
 

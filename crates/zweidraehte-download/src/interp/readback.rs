@@ -169,6 +169,14 @@ impl<D: DeviceManagement> Target<'_, D> {
         self.read_back_units(procedure, image, association_entry_size).await.map_err(access_error)
     }
 
+    /// Read the octets of `range` that `image` holds as valid. An octet of the
+    /// segment returned is valid exactly when it was read.
+    pub(crate) async fn read_held(&mut self, range: ImageRange, image: &Image) -> AccessResult<Segment> {
+        let unit = Unit::held_in(range.location, range.size, image);
+
+        self.read_unit(&unit).await.map_err(access_error)
+    }
+
     async fn read_back_units(
         &mut self,
         procedure: &Procedure,
