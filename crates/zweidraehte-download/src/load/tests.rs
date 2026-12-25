@@ -325,6 +325,8 @@ struct Fake {
     /// The couplers that answer, by address: each one's descriptor and
     /// its properties by object index and PID.
     couplers: HashMap<IndividualAddress, CouplerAnswers>,
+    /// The tool keys of the couplers that are secured.
+    coupler_keys: HashMap<IndividualAddress, [u8; 16]>,
     /// Coupler selected for the current management request.
     asked: Option<IndividualAddress>,
     calls: Vec<String>,
@@ -360,6 +362,7 @@ impl Fake {
             interface_address: None,
             direct: false,
             couplers: HashMap::new(),
+            coupler_keys: HashMap::new(),
             asked: None,
             calls: Vec::new(),
             extended: Vec::new(),
@@ -724,8 +727,13 @@ impl CouplerAccess for Fake {
         }
     }
 
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
-        self.calls.push(format!("coupler {coupler} connect"));
+    async fn connect_coupler(
+        &mut self,
+        coupler: IndividualAddress,
+        credential: &Credential,
+    ) -> AccessResult<ConnectionFacts> {
+        let under = if credential.is_secure() { " under its key" } else { "" };
+        self.calls.push(format!("coupler {coupler} connect{under}"));
         let (descriptor, _) = self
             .couplers
             .get(&coupler)
@@ -733,7 +741,14 @@ impl CouplerAccess for Fake {
 
         self.asked = Some(coupler);
 
-        Ok(ConnectionFacts { descriptor: *descriptor, max_apdu: 15 })
+        // A secured coupler states its mask only to who holds its key.
+        let withheld = match self.coupler_keys.get(&coupler) {
+            Some(key) => *credential != Credential::secure(*key, None),
+            None => false,
+        };
+        let descriptor = if withheld { crate::profile::LOCKED_MASK_VERSION } else { *descriptor };
+
+        Ok(ConnectionFacts { descriptor, max_apdu: 15 })
     }
 
     async fn read_coupler_property(
@@ -993,6 +1008,42 @@ fn a_coupler_is_asked_once_and_for_all_not_once_a_task() {
 
     let outcome = load_past(&mut target, &path([None, None]), None);
     assert_eq!(outcome.coupler_lengths, [(SEGMENT_COUPLER, 60)]);
+}
+
+#[test]
+fn a_secured_coupler_is_asked_under_its_tool_key() {
+    const KEY: [u8; 16] = [0x5A; 16];
+
+    // The coupler passes 100 octets on and takes 55 itself. It answers the
+    // property reads either way, but states its mask only under its key.
+    let coupler = || {
+        let mut target = Fake::new(0x0012).with_coupler(LINE_COUPLER, &[(58, &[0, 100]), (56, &[0, 55])]);
+        target.coupler_keys.insert(LINE_COUPLER, KEY);
+        target.max_apdu = 200;
+        target
+    };
+    let path = |tool_key| CommunicationPath {
+        couplers: vec![PathCoupler { tool_key, ..path_coupler(LINE_COUPLER, Medium::Tp1, Medium::Tp1, true) }],
+    };
+
+    let mut target = coupler();
+    let outcome = load_past(&mut target, &path(Some(KEY)), None);
+    outcome.result.expect("the download completes");
+
+    assert_eq!(target.path_calls()[0], "coupler 1.2.0 connect under its key");
+    assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 100)]);
+
+    // A project without the key, or with another one, does not learn the
+    // mask. The coupler's own length is then what bounds the connection, not
+    // the length of a standard frame.
+    for tool_key in [None, Some([0x11; 16])] {
+        let mut target = coupler();
+        let outcome = load_past(&mut target, &path(tool_key), None);
+        outcome.result.expect("the download completes");
+
+        assert_eq!(outcome.coupler_lengths, [(LINE_COUPLER, 55)]);
+        assert_eq!(outcome.state.used_max_apdu, Some(55));
+    }
 }
 
 /// Load the fixture device behind one coupler of another mask, whose

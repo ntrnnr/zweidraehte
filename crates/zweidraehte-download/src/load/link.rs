@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use zweidraehte_proto::address::IndividualAddress;
 
+use super::target::standard_routing_apdu_length;
 use super::task::TaskRequest;
 use crate::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, CouplerAccess, Credential, DeviceManagement,
@@ -29,7 +30,7 @@ use crate::access::{
 };
 use crate::interp::{PropertyTypes, Session, Target};
 use crate::path::PathCoupler;
-use crate::profile::DeviceProfile;
+use crate::profile::{DeviceProfile, LOCKED_MASK_VERSION};
 
 /// The APDU length of a standard frame, which every coupler passes on.
 pub(super) const STANDARD_APDU: u16 = 15;
@@ -439,7 +440,7 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
             match self.lengths.get(&coupler.address) {
                 Some(known) => apply(*known, &mut length),
                 None if self.way.by_radio() => continue,
-                None => unknown.push(coupler.address),
+                None => unknown.push(coupler),
             }
 
             if length <= STANDARD_APDU {
@@ -453,7 +454,7 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
             }
 
             let passes = self.ask(coupler).await;
-            self.lengths.insert(coupler, passes);
+            self.lengths.insert(coupler.address, passes);
             apply(passes, &mut length);
         }
 
@@ -483,11 +484,14 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
         Ok(())
     }
 
-    /// Read the coupler's routing APDU limit. An unreachable coupler imposes no
-    /// limit. If the coupler responds but cannot provide a routing limit, assume
-    /// standard frames.
-    async fn ask(&mut self, coupler: IndividualAddress) -> u16 {
-        let Ok(facts) = self.inner.connect_coupler(coupler).await else { return LONGEST_APDU };
+    /// Read the coupler's routing APDU limit, under its tool key where it has
+    /// one. An unreachable coupler imposes no limit. If the coupler responds but
+    /// cannot provide a routing limit, assume standard frames.
+    async fn ask(&mut self, coupler: &PathCoupler) -> u16 {
+        let credential = coupler.tool_key.map_or(Credential::Plain, |key| Credential::secure(key, None));
+        let coupler = coupler.address;
+
+        let Ok(facts) = self.inner.connect_coupler(coupler, &credential).await else { return LONGEST_APDU };
 
         let length = self.coupler_length(facts).await;
         let _ = self.inner.disconnect_coupler().await;
@@ -516,6 +520,13 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
     /// project knows a coupler on the way by its place alone, so it is read
     /// as its bare mask describes it.
     async fn coupler_length(&mut self, facts: ConnectionFacts) -> AccessResult<u16> {
+        // A secured coupler whose key the project does not have withholds its
+        // mask, and Master Data says nothing about it. Every coupler that can
+        // be secured keeps its lengths at the standard places.
+        if facts.descriptor == LOCKED_MASK_VERSION {
+            return standard_routing_apdu_length(&mut Coupler(&mut *self.inner)).await;
+        }
+
         let mask = crate::profile::mask_id(facts.descriptor, None);
         let profile = DeviceProfile::from_master_data(self.request.master_data, &mask, 0, Vec::new())
             .map_err(|error| AccessError::new(AccessErrorKind::Failed, format!("profile of mask {mask}: {error}")))?;
@@ -863,8 +874,12 @@ impl<D: ToolAccess> CouplerAccess for DeviceLink<'_, D> {
         self.inner.set_rf_coupler_frames(coupler, unicast, broadcast).await
     }
 
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
-        self.inner.connect_coupler(coupler).await
+    async fn connect_coupler(
+        &mut self,
+        coupler: IndividualAddress,
+        credential: &Credential,
+    ) -> AccessResult<ConnectionFacts> {
+        self.inner.connect_coupler(coupler, credential).await
     }
 
     async fn read_coupler_property(

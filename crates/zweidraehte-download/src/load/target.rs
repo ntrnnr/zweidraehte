@@ -21,6 +21,9 @@ use crate::quirks::{QuirkCatalog, Subject};
 /// The device object's manufacturer identifier and maximum APDU length.
 const MANUFACTURER_ID: u16 = 12;
 const MAX_APDU_LENGTH: u16 = 56;
+/// The router object, and its property of the longest APDU it passes on.
+const ROUTER_OBJECT: u16 = 6;
+const MAX_ROUTING_APDU_LENGTH: u16 = 58;
 
 // ================================================================================
 // What the device says of itself
@@ -159,19 +162,9 @@ impl<D: DeviceManagement> Target<'_, D> {
         }
 
         // Else the device object's own length.
-        let reported = match reported {
-            Some(reported) => reported,
-            None => match self.device.read_property(ObjectSelector::Index(0), MAX_APDU_LENGTH, 1, 1, 2).await {
-                Ok(bytes) => bytes,
-                Err(error) if absent(error.kind) => return Ok(STANDARD_APDU),
-                Err(error) => return Err(error),
-            },
-        };
-
-        let mut length = match reported[..] {
-            [single] => u16::from(single),
-            [high, low, ..] => u16::from_be_bytes([high, low]),
-            [] => STANDARD_APDU,
+        let mut length = match reported {
+            Some(reported) => apdu_length(&reported),
+            None => own_apdu_length(self.device).await?,
         };
 
         // Some couplers are known to report another length than they pass.
@@ -193,7 +186,7 @@ impl<D: DeviceManagement> Target<'_, D> {
             }
         }
 
-        Ok(if (STANDARD_APDU..=LONGEST_APDU).contains(&length) { length } else { STANDARD_APDU })
+        Ok(within_frames(length))
     }
 
     /// Read how long a frame the device passes on: a coupler is asked what it
@@ -492,6 +485,44 @@ impl<D: DeviceManagement> Target<'_, D> {
 
         Ok(())
     }
+}
+
+/// The routing APDU length of a coupler that withholds its mask: the router
+/// object's, else the device object's own, at the places every coupler with
+/// Data Secure keeps them.
+pub(super) async fn standard_routing_apdu_length<D: DeviceManagement>(device: &mut D) -> AccessResult<u16> {
+    let router = ObjectSelector::Type { object_type: ROUTER_OBJECT, occurrence: 0 };
+
+    let length = match device.read_property(router, MAX_ROUTING_APDU_LENGTH, 1, 1, 2).await {
+        Ok(bytes) => apdu_length(&bytes),
+        Err(error) if absent(error.kind) => own_apdu_length(device).await?,
+        Err(error) => return Err(error),
+    };
+
+    Ok(within_frames(length))
+}
+
+/// The device object's APDU length. A device without one takes standard frames.
+async fn own_apdu_length<D: DeviceManagement>(device: &mut D) -> AccessResult<u16> {
+    match device.read_property(ObjectSelector::Index(0), MAX_APDU_LENGTH, 1, 1, 2).await {
+        Ok(bytes) => Ok(apdu_length(&bytes)),
+        Err(error) if absent(error.kind) => Ok(STANDARD_APDU),
+        Err(error) => Err(error),
+    }
+}
+
+/// An APDU length as a property holds it, in one octet or two.
+fn apdu_length(bytes: &[u8]) -> u16 {
+    match *bytes {
+        [single] => u16::from(single),
+        [high, low, ..] => u16::from_be_bytes([high, low]),
+        [] => STANDARD_APDU,
+    }
+}
+
+/// A length no frame can have is none, and leaves standard frames.
+fn within_frames(length: u16) -> u16 {
+    if (STANDARD_APDU..=LONGEST_APDU).contains(&length) { length } else { STANDARD_APDU }
 }
 
 /// Whether the error represents an unavailable or denied resource that the caller

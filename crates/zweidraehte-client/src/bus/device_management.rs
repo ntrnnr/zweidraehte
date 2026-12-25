@@ -341,6 +341,14 @@ fn link_credential(credential: &Credential) -> AccessResult<LinkCredential> {
 // Mapping
 // ================================================================================
 
+/// The mask version device descriptor 0 states.
+fn mask_of(descriptor: &[u8]) -> AccessResult<u16> {
+    match descriptor {
+        [high, low, ..] => Ok(u16::from_be_bytes([*high, *low])),
+        _ => Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets")),
+    }
+}
+
 /// Select the bus service for the requested memory space. Extended memory services
 /// use the absolute address for all spaces. Legacy coupler accesses use the
 /// dedicated filter-table or router-memory service.
@@ -457,10 +465,6 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         self.keep_registered().await;
 
         let under = link_credential(credential)?;
-        let short = |descriptor: &[u8]| match descriptor {
-            [high, low, ..] => Ok(u16::from_be_bytes([*high, *low])),
-            _ => Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets")),
-        };
 
         if connectionless {
             let network = self.bus.network_management();
@@ -468,7 +472,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             // No session of an earlier link may secure this one's requests.
             network.close_session().await.map_err(access_error)?;
             let descriptor = network.device_descriptor_read(self.address, 0).await.map_err(link_error)?;
-            let mut descriptor = short(&descriptor)?;
+            let mut descriptor = mask_of(&descriptor)?;
 
             self.link = Link::Connectionless;
             self.securing = credential.is_secure().then_some(under);
@@ -479,7 +483,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
                 // The session now secures what is sent to the device.
                 let network = self.bus.network_management();
-                descriptor = short(&network.device_descriptor_read(self.address, 0).await.map_err(link_error)?)?;
+                descriptor = mask_of(&network.device_descriptor_read(self.address, 0).await.map_err(link_error)?)?;
             }
 
             return Ok(ConnectionFacts { descriptor, max_apdu: self.apdu.carried() });
@@ -489,7 +493,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             self.bus.connect_device_under(self.address, LinkCredential::Plain, false).await.map_err(link_error)?;
 
         let mut descriptor =
-            match connection.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d)) {
+            match connection.device_descriptor_read(0).await.map_err(link_error).and_then(|d| mask_of(&d)) {
                 Ok(descriptor) => descriptor,
                 Err(error) => {
                     let _ = connection.close().await;
@@ -505,7 +509,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
         if descriptor == DENIED_DESCRIPTOR && self.securing.is_some() {
             // `synchronize` closes the link where it fails.
             self.synchronize().await?;
-            let read = self.connection()?.device_descriptor_read(0).await.map_err(link_error).and_then(|d| short(&d));
+            let read = self.connection()?.device_descriptor_read(0).await.map_err(link_error).and_then(|d| mask_of(&d));
             descriptor = match read {
                 Ok(descriptor) => descriptor,
                 Err(error) => {
@@ -1069,18 +1073,48 @@ impl CouplerAccess for BusDeviceManagement<'_> {
     /// Probe the coupler with an individually addressed, connectionless descriptor
     /// read. This leaves the bus's transport connection available for the target
     /// device.
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+    ///
+    /// A secure `credential` opens the bus's connectionless session with the
+    /// coupler. The bus has one such session, so a target that is itself managed
+    /// without a connection keeps it, and the coupler is asked in plaintext. So is
+    /// a coupler that does not answer to the key: it may not have been given it
+    /// yet.
+    async fn connect_coupler(
+        &mut self,
+        coupler: IndividualAddress,
+        credential: &Credential,
+    ) -> AccessResult<ConnectionFacts> {
         self.keep_registered().await;
-        let descriptor =
-            self.bus.network_management().device_descriptor_read(coupler, 0).await.map_err(access_error)?;
 
-        let [high, low, ..] = descriptor[..] else {
-            return Err(AccessError::new(AccessErrorKind::Failed, "device descriptor 0 is shorter than two octets"));
-        };
+        let under = link_credential(credential)?;
+        let network = self.bus.network_management();
+
+        // Whether the coupler is there at all is found out in plaintext, which
+        // every coupler answers. An absent one is not kept waiting for.
+        let mut descriptor =
+            network.device_descriptor_read(coupler, 0).await.map_err(access_error).and_then(|d| mask_of(&d))?;
+
+        if credential.is_secure() && !self.is_connectionless() {
+            let secured = async {
+                network.open_session_under(coupler, under).await?;
+                network.device_descriptor_read(coupler, 0).await
+            }
+            .await;
+
+            match secured.map_err(access_error).and_then(|d| mask_of(&d)) {
+                Ok(stated) => descriptor = stated,
+                Err(error) => {
+                    log::info!(
+                        "coupler {coupler} does not answer under its tool key and is asked in plaintext: {error}"
+                    );
+                    network.close_session().await.map_err(access_error)?;
+                }
+            }
+        }
 
         self.coupler = Some(coupler);
 
-        Ok(ConnectionFacts { descriptor: u16::from_be_bytes([high, low]), max_apdu: SHORT_FRAME_APDU })
+        Ok(ConnectionFacts { descriptor, max_apdu: SHORT_FRAME_APDU })
     }
 
     async fn read_coupler_property(
@@ -1099,7 +1133,14 @@ impl CouplerAccess for BusDeviceManagement<'_> {
 
     async fn disconnect_coupler(&mut self) -> AccessResult<()> {
         self.coupler = None;
-        Ok(())
+
+        // The session is the target's own where that is managed without a
+        // connection.
+        if self.is_connectionless() {
+            return Ok(());
+        }
+
+        self.bus.network_management().close_session().await.map_err(access_error)
     }
 }
 

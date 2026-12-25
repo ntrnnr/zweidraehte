@@ -422,10 +422,18 @@ pub trait CouplerAccess {
         broadcast: Option<RfFrames>,
     ) -> AccessResult<()>;
 
-    /// Query `coupler` using plaintext management while keeping the target's
-    /// transport connection open. The default implementation provides no coupler
+    /// Query `coupler` while keeping the target's transport connection open. A
+    /// secured coupler withholds its mask and its router object from plaintext
+    /// requests, so it is queried under `credential`. One that does not answer to
+    /// it is still queried in plaintext, and may then report
+    /// [`LOCKED_MASK_VERSION`](crate::profile::LOCKED_MASK_VERSION). The default implementation provides no coupler
     /// access.
-    async fn connect_coupler(&mut self, coupler: IndividualAddress) -> AccessResult<ConnectionFacts> {
+    async fn connect_coupler(
+        &mut self,
+        coupler: IndividualAddress,
+        credential: &Credential,
+    ) -> AccessResult<ConnectionFacts> {
+        let _ = credential;
         Err(AccessError::new(AccessErrorKind::Failed, format!("no access to coupler {coupler}")))
     }
 

@@ -2478,6 +2478,75 @@ async fn connectionless_session_synchronizes_and_authenticates_type_addressed_se
     assert_eq!(store.load_device_seq(&SERIAL), 101);
 }
 
+/// The coupler's answer to a descriptor read, `T_Data_Individual`.
+#[cfg(feature = "download")]
+fn descriptor_response(descriptor: [u8; 2]) -> Vec<u8> {
+    use zweidraehte_proto::messages::apdu::device::DeviceDescriptorResponse;
+
+    frames::build_individual_frame(
+        device_ia(),
+        client_ia(),
+        Tpci::DataIndividual,
+        ApciCode::DeviceDescriptorResponse,
+        DeviceDescriptorResponse::TYPE0_MSG_LEN,
+        |buf| {
+            buf[offsets::MSG_APCI + 1] &= 0xC0;
+            buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 4].copy_from_slice(&descriptor);
+        },
+    )
+}
+
+/// A secured coupler states its mask only under its key. A coupler that does
+/// not answer to the key is asked in plaintext after all.
+#[cfg(feature = "download")]
+#[tokio::test(start_paused = true)]
+async fn a_secured_coupler_on_the_way_is_asked_under_its_key() {
+    use zweidraehte_download::access::{CouplerAccess, Credential};
+
+    // The coupler stands at the address the other tests give their device.
+    let coupler = device_ia();
+    let target = IndividualAddress::new(1, 2, 77);
+    let credential = Credential::secure(TOOL_KEY, Some(SERIAL));
+
+    for holds_the_key in [true, false] {
+        let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+        let device = tokio::spawn(async move {
+            let request = mock.recv().await;
+            assert_eq!(
+                KnxMessageBuffer::from_buffer(request.as_slice()).get_apci_code(),
+                ApciCode::DeviceDescriptorRead
+            );
+            mock.indicate(&descriptor_response([0xFF, 0xFF]));
+
+            if !holds_the_key {
+                for _ in 0..2 {
+                    SyncReqRef::parse(&mock.recv().await).expect("sync request");
+                }
+
+                return mock;
+            }
+
+            let mut channel = answer_connectionless_sync(&mut mock, TOOL_KEY, 100, 50).await;
+            let request = mock.recv().await;
+            let (plain, _) = channel.unwrap(&request).expect("the request is wrapped under the tool key");
+            assert_eq!(KnxMessageBuffer::from_buffer(plain.as_slice()).get_apci_code(), ApciCode::DeviceDescriptorRead);
+
+            let (wrapped, _) = channel.wrap(u16::from_be_bytes(device_ia().0), &descriptor_response([0x29, 0x20]));
+            mock.indicate(&wrapped);
+
+            mock
+        });
+
+        let mut access = zweidraehte_client::BusDeviceManagement::new(&bus, target);
+        let facts = access.connect_coupler(coupler, &credential).await.expect("the coupler answers");
+        assert_eq!(facts.descriptor, if holds_the_key { 0x2920 } else { 0xFFFF });
+
+        access.disconnect_coupler().await.expect("the session closes");
+        drop(device.await.expect("mock coupler runs to completion"));
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn connectionless_session_with_a_foreign_key_times_out() {
     let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_tool_key(TOOL_KEY, SERIAL));
