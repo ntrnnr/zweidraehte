@@ -16,6 +16,7 @@ use zweidraehte_commissioning::{
     Error as ProjectError, ProjectBatchFailure, ProjectBatchFailureStage, ProjectBatchReport, ProjectDeviceReport,
     ProjectTask, ReadParameter,
 };
+use zweidraehte_download::{Comparison, DeviceContents, ResourceLocation, Segment};
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{KeyId, KeyKind, KeyMaterialSource, KeyScope, ProjectStore};
 use zweidraehte_proto::address::IndividualAddress;
@@ -28,7 +29,7 @@ use crate::worker::{
     Answer, DeviceTask, InterfaceRequest, LoadQuestion, OperationRequest, Phase, ProgrammingOperation,
     ProgrammingScope, Worker, WorkerMessage, WorkerOutcome,
 };
-use crate::{Error, Operation, OperationState, ProjectEditor, Prompt, PromptError};
+use crate::{DifferingParameter, Error, Operation, OperationState, ProjectEditor, Prompt, PromptError};
 
 /// The bus side of an operation that was started.
 struct Started {
@@ -344,6 +345,58 @@ fn values_read_from_a_device_are_taken_over_as_one_edit() {
     // Any other operation has nothing to take over.
     let info = session.enqueue(ask("button", DeviceTask::Info)).expect("project saves");
     assert_eq!(session.take_over_read(info).expect("nothing fails"), None);
+}
+
+#[test]
+fn what_a_comparison_read_is_kept_until_the_device_is_written_to() {
+    let (_directory, mut session, bus) = session();
+    let compare = |session: &mut Session| {
+        let operation = session.enqueue(ask("button", DeviceTask::Compare)).expect("project saves");
+
+        let mut contents = DeviceContents::default();
+        contents.image.merge(Segment::unmasked(ResourceLocation::standard_memory(0x4000), vec![42]));
+        let mut comparison = Comparison::default();
+        comparison.contents = Some(contents);
+        let mut found = ProjectDeviceReport::new(id("button"), ProjectTask::Compare);
+        found.comparison = Some(comparison);
+        found.adjusted = Some(vec![
+            ReadParameter::new("M-00FA_A-1_P-1", Ok(ParameterValue::Integer(42)), true),
+            ReadParameter::new("M-00FA_A-1_P-9", Ok(ParameterValue::Integer(3)), true),
+        ]);
+        let mut report = ProjectBatchReport::default();
+        report.devices.push(found);
+        bus.borrow().last().expect("it was started").done(report);
+        session.poll_operations();
+
+        operation
+    };
+
+    let operation = compare(&mut session);
+    let reading = session.reading(&id("button")).expect("the device was read");
+    assert_eq!(reading.contents.image.byte_at(ResourceLocation::standard_memory(0x4000)), 42);
+    assert!(session.reading(&id("relay")).is_none());
+
+    // The product shows the first parameter only.
+    let differing = session.differing_parameters(operation).expect("the device is open");
+    assert_eq!(differing.unshown, 1);
+    assert_eq!(differing.shown, [DifferingParameter {
+        reference: "M-00FA_A-1_P-1_R-1".into(),
+        project: Some(ParameterValue::Integer(60)),
+        device: Ok(ParameterValue::Integer(42)),
+    }]);
+    session.take_over_read(operation).expect("the device is open").expect("there is a value");
+    assert_eq!(level(session.editor(), "button"), Some(ParameterValue::Integer(42)));
+
+    // A restart changes nothing of it, a download does.
+    for (task, is_kept) in [(ProjectTask::Reset, true), (ProjectTask::Update, false)] {
+        session.enqueue(ask("button", DeviceTask::Restart)).expect("project saves");
+        let mut report = ProjectBatchReport::default();
+        report.devices.push(ProjectDeviceReport::new(id("button"), task));
+        bus.borrow().last().expect("it was started").done(report);
+        session.poll_operations();
+
+        assert_eq!(session.reading(&id("button")).is_some(), is_kept, "{task:?}");
+    }
 }
 
 /// The group address `blinds` is linked with both devices, which use Data

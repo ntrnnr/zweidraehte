@@ -113,6 +113,14 @@ impl MemorySegment {
         })
     }
 
+    /// This segment with the bytes of `image` in place of the recorded ones.
+    pub fn compared_with(&self, image: &Image) -> Self {
+        let mut compared = self.clone();
+        compared.record(image);
+
+        compared
+    }
+
     /// How many bytes a download would write: those that are not on
     /// record as the image defines them.
     pub fn differing(&self) -> usize {

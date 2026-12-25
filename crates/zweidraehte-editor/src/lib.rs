@@ -37,8 +37,8 @@ pub use operation::{Operation, OperationId, OperationState, Prompt, PromptError}
 pub use product::{ObjectFlag, ProductEditor, ProductView};
 pub use project::{ProjectEditor, StatusInputs, StatusPoll};
 pub use session::{
-    CatalogLoad, DeviceLoad, ImportedProducts, OperationPoll, PackageImport, ProductLabel, Session, SessionSettings,
-    TakenOver, UnreadablePackage,
+    CatalogLoad, DeviceLoad, DeviceReading, DifferingParameter, DifferingParameters, ImportedProducts, OperationPoll,
+    PackageImport, ProductLabel, Session, SessionSettings, TakenOver, UnreadablePackage,
 };
 pub use zweidraehte_commissioning::dpt_bits;
 pub use zweidraehte_commissioning::error_message;

@@ -6,6 +6,7 @@ use std::sync::mpsc::TryRecvError;
 
 use thiserror::Error;
 use zweidraehte_commissioning::{Error as ProjectError, ProjectBatchReport, ReadParameter, Result as ProjectResult};
+use zweidraehte_download::Comparison;
 use zweidraehte_project::{ProjectDeviceId, format_serial, parse_access_key, parse_fdsk};
 use zweidraehte_proto::address::IndividualAddress;
 
@@ -305,10 +306,17 @@ impl Operation {
             .collect()
     }
 
-    /// What a finished read task read from its device. `None` for any
-    /// other operation, and for a read that failed.
+    /// What a finished comparison found. Its contents are in
+    /// [`Session::reading`](crate::Session::reading).
+    pub fn comparison(&self) -> Option<&Comparison> {
+        self.execution.as_ref()?.as_ref().ok()?.devices.first()?.comparison.as_ref()
+    }
+
+    /// The parameters that a finished read task read from its device, or that
+    /// a comparison found to differ. `None` for any other operation, and for
+    /// one that failed.
     pub fn read_parameters(&self) -> Option<&[ReadParameter]> {
-        if !matches!(self.request, OperationRequest::Task { task: DeviceTask::Read, .. }) {
+        if !matches!(self.request, OperationRequest::Task { task: DeviceTask::Read | DeviceTask::Compare, .. }) {
             return None;
         }
 

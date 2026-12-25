@@ -6,9 +6,10 @@
 //! before each operation, calculates no programming status beside one, and
 //! takes over what an operation stored once it is through.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::net::SocketAddrV4;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use zweidraehte_client::FoundInterface;
 use zweidraehte_client::cli::SecurityArgs;
@@ -28,11 +29,13 @@ use crate::{Error, ProjectEditor, Result, StatusInputs};
 
 mod catalog;
 mod products;
+mod readings;
 #[cfg(test)]
 mod tests;
 
 pub use catalog::{CatalogLoad, ImportedProducts, PackageImport};
 pub use products::{DeviceLoad, ProductLabel, UnreadablePackage};
+pub use readings::{DeviceReading, DifferingParameter, DifferingParameters};
 
 use catalog::Catalog;
 use products::Products;
@@ -91,6 +94,7 @@ pub struct Session {
     operations: Vec<Operation>,
     next_operation: u64,
     planned: BTreeSet<ProjectDeviceId>,
+    readings: BTreeMap<ProjectDeviceId, Arc<DeviceReading>>,
     /// Starts the worker of an operation; a test puts itself in its place.
     start_worker: Box<dyn FnMut(Job) -> Worker>,
     products: Products,
@@ -120,6 +124,7 @@ impl Session {
             operations: Vec::new(),
             next_operation: 0,
             planned: BTreeSet::new(),
+            readings: BTreeMap::new(),
             start_worker: Box::new(spawn),
             products: Products::default(),
             catalog: Catalog::default(),
@@ -468,12 +473,16 @@ impl Session {
 
     fn complete(&mut self, outcome: core::result::Result<WorkerOutcome, String>) {
         let (result, execution) = match outcome {
-            Ok(outcome) => {
-                let report = match &outcome.execution {
+            Ok(mut outcome) => {
+                let report = match &mut outcome.execution {
                     Ok(report) => Some(report),
-                    Err(ProjectError::ProjectBatch(failure)) => Some(&failure.report),
+                    Err(ProjectError::ProjectBatch(failure)) => Some(&mut failure.report),
                     Err(_) => None,
                 };
+                let report = report.map(|report| {
+                    self.keep_readings(report);
+                    &*report
+                });
 
                 // A failed operation can have stored serial numbers, too.
                 let merged =
@@ -514,9 +523,9 @@ impl Session {
         }
     }
 
-    /// Give the parameters of a device the values the read task `id` found
-    /// on it, where they differ from the project's. `None` where `id` is no
-    /// read that found any. The device has to be open.
+    /// Give the parameters of a device the values that the read task or the
+    /// comparison `id` found on it, where they differ from the project's.
+    /// `None` where `id` found none. The device has to be open.
     ///
     /// A value goes to every reference the configuration shows of the
     /// stored parameter it was read for. All of them together are one edit

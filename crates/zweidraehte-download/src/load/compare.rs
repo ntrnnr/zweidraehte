@@ -56,7 +56,7 @@ pub struct Comparison {
 }
 
 /// The memory and the tables of a device, as far as a comparison reads them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct DeviceContents {
     /// An octet is valid exactly where the device gave it. Each one lies at the
