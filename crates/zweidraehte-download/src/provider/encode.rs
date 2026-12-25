@@ -71,7 +71,7 @@ pub fn encode_in(evaluated: &EvaluatedProduct<'_>, project_code_page: TextEncodi
         encoded.push((parameter, value));
     }
 
-    // Several visible references may share one stored parameter. Each is
+    // Several active references may share one stored parameter. Each is
     // written in turn and the last write survives, so the latest
     // reference's bytes take the first reference's position.
     let winners = winning_references(&encoded)?;
@@ -163,7 +163,7 @@ fn winning_references<'a>(
             let value = last.next().expect("a finite non-empty set has an unfollowed element");
             if last.any(|other| other != value) {
                 return Err(Error::ProductData(format!(
-                    "visible ParameterRefs assign conflicting values to stored parameter {id} without a defined write order"
+                    "active ParameterRefs assign conflicting values to stored parameter {id} without a defined write order"
                 )));
             }
 
@@ -748,11 +748,13 @@ mod tests {
                 let resolved = encode(&device.evaluate(&settings.objects).expect("checked configuration"))
                     .expect("configuration resolves");
 
+                // In write order: what the parameter starts with can come
+                // first, and the last entry is what the device gets.
                 assert_eq!(
                     resolved
                         .parameters
                         .iter()
-                        .find(|parameter| parameter.id == "M-00FA_A-0306-02-0000_P-2")
+                        .rfind(|parameter| parameter.id == "M-00FA_A-0306-02-0000_P-2")
                         .expect("the target's storage is present")
                         .value,
                     [expected]

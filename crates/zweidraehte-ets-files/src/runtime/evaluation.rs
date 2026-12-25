@@ -17,7 +17,7 @@ use crate::schema::{ParameterRef, ParameterTypeDef};
 pub enum ParameterSource<'a> {
     /// Seed ordinary memory parameters and designated default union members.
     Default,
-    /// Apply an exact visible ParameterRef. Keep competing references until
+    /// Apply an exact active ParameterRef, shown or not. Keep competing references until
     /// encoding: different semantic values can produce identical bytes. The
     /// overlay's [`ReferenceWriteOrder`] decides which competitor is stored.
     Reference(Cow<'a, str>),
@@ -46,10 +46,10 @@ pub struct ParameterOverlay<'a> {
 }
 
 // ================================================================================
-// Competing visible references
+// Competing references
 // ================================================================================
 
-/// Where one visible ParameterRef falls among the others for its stored
+/// Where one active ParameterRef falls among the others for its stored
 /// parameter when a download writes them.
 ///
 /// Every active reference owns its own value, and a download writes each
@@ -190,10 +190,9 @@ impl<'a> EvaluatedProduct<'a> {
         self.product.modules()
     }
 
-    /// Visit programming inputs in order: memory defaults, visible references
-    /// (or base edits without a reference layer), legacy/property values, then
-    /// derived replacements: stored calculation results behind hidden blocks
-    /// and active assignments. Do not sort or deduplicate by storage ID: distinct
+    /// Visit programming inputs in order: memory defaults, active references,
+    /// shown or not (or base edits without a reference layer), legacy/property
+    /// values, then what active assignments replace. Do not sort or deduplicate by storage ID: distinct
     /// union members and competing references must reach the byte encoder.
     /// Values and root IDs borrow the evaluation where available; this does not
     /// clone editor state.
@@ -227,26 +226,17 @@ impl<'a> EvaluatedProduct<'a> {
 
         let mut references = Vec::new();
         let mut seen = HashSet::new();
-        if self.device.static_section().parameter_refs.as_ref().is_some_and(|refs| !refs.refs.is_empty()) {
-            for reference in self.device.visible_param_refs() {
-                let id = Cow::Borrowed(reference.ref_id.as_str());
-                seen.insert(id.clone());
-                references.push((id, Cow::Borrowed(reference.id.as_str()), Some(ReferenceWriteOrder::of(reference))));
-            }
-        } else {
+        for (id, value_id, reference) in self.device.stored_references() {
+            seen.insert(id.clone());
+            references.push((id, value_id, Some(ReferenceWriteOrder::of(reference))));
+        }
+        if self.device.static_section().parameter_refs.as_ref().is_none_or(|refs| refs.refs.is_empty()) {
             for parameter in &self.settings.parameters {
                 let id = Cow::Borrowed(parameter.id.as_str());
                 if seen.insert(id.clone()) {
                     references.push((id.clone(), id, None));
                 }
             }
-        }
-        for parameter in self.device.visible_module_parameter_refs() {
-            let id: Cow<'_, str> =
-                Cow::Owned(format!("{}::{}", parameter.module.instance_id, parameter.reference.ref_id));
-            let reference = Cow::Owned(format!("{}::{}", parameter.module.instance_id, parameter.reference.id));
-            seen.insert(id.clone());
-            references.push((id, reference, Some(ReferenceWriteOrder::of(parameter.reference))));
         }
         for location in self.product.parameters().iter().filter(|location| location.legacy_patch_always) {
             let id = Cow::Borrowed(location.id.as_str());
@@ -272,18 +262,10 @@ impl<'a> EvaluatedProduct<'a> {
             };
             self.overlay(id, value, source, order)
         });
-        // Active references behind hidden blocks normally hold their
-        // defaults, which the memory seed already covers. A calculation can
-        // store a different value there; like an assignment, it replaces the
-        // default rather than competing with it.
-        let calculated = self.device.hidden_active_edits().into_iter().filter_map(|(id, reference)| {
-            let value = self.parameter_value(&reference)?;
-            self.overlay(Cow::Owned(id), Cow::Borrowed(value), ParameterSource::Derived, None)
-        });
         let derived = self.device.derived_parameter_values().into_iter().filter_map(|(id, value)| {
             self.overlay(Cow::Owned(id), Cow::Borrowed(value), ParameterSource::Derived, None)
         });
-        defaults.chain(references).chain(calculated).chain(derived)
+        defaults.chain(references).chain(derived)
     }
 
     /// Resolve only the selector a procedure requests, without exporting every

@@ -34,6 +34,7 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::iter;
 use std::mem;
@@ -723,8 +724,6 @@ impl Device {
     /// Describe a parameter using its exact root reference or module instance
     /// identity. Base IDs retain the visible-reference default used by editors.
     pub fn parameter_description(&self, id: &str) -> Option<ParameterDescription<'_>> {
-        use std::borrow::Cow;
-
         let info = self.get_configuration_parameter_info(id)?;
         let module = id.split_once("::").and_then(|(instance, _)| self.expanded_modules.get(instance));
         let reference = self.configuration_parameter_ref(id).or_else(|| {
@@ -916,6 +915,52 @@ impl Device {
     /// branches is there, whatever value the selector has.
     pub(crate) fn is_choice_open(&self, module: Option<&ExpandedModule>, ref_id: &str) -> bool {
         self.open_selectors.contains(&self.scoped_parameter_id(module, ref_id))
+    }
+
+    /// The references whose values a download stores, as `(storage ID,
+    /// reference ID, reference)`, those of a module with its instance in front
+    /// of both IDs.
+    ///
+    /// These are the active ones, whether an editor shows them or not. Products
+    /// rely on that: a page that is never shown can have the values that switch
+    /// a channel off, each of them the reference's own and not the one its
+    /// parameter starts with.
+    ///
+    /// Without a dynamic section nothing selects references. Then those with a
+    /// value of their own are stored, and the parameters' defaults do for the
+    /// rest.
+    pub(crate) fn stored_references(&self) -> Vec<(Cow<'_, str>, Cow<'_, str>, &ParameterRef)> {
+        let unconditional = self.definition.program.dynamic.is_none();
+        let is_stored = |id: &str| match unconditional {
+            true => self.touched_param_refs.contains(id),
+            false => self.active_param_refs.contains(id),
+        };
+
+        let mut references: Vec<_> = self
+            .definition
+            .param_ref_order
+            .iter()
+            .filter(|id| is_stored(id))
+            .filter_map(|id| self.definition.param_refs.get(id))
+            .map(|reference| {
+                (Cow::Borrowed(reference.ref_id.as_str()), Cow::Borrowed(reference.id.as_str()), reference)
+            })
+            .collect();
+
+        let mut of_modules: Vec<_> = self
+            .active_param_refs
+            .iter()
+            .filter_map(|id| {
+                let (instance, ref_id) = id.split_once("::")?;
+                let reference = self.scoped_parameter_ref(Some(instance), ref_id)?;
+
+                Some((Cow::Owned(format!("{instance}::{}", reference.ref_id)), Cow::Borrowed(id.as_str()), reference))
+            })
+            .collect();
+        of_modules.sort_by(|(_, left, _), (_, right, _)| left.cmp(right));
+        references.extend(of_modules);
+
+        references
     }
 
     /// Stored parameters that an active reference instantiates, or `None`
@@ -1903,8 +1948,7 @@ impl Device {
 
     /// Edited values of references which are active but not shown, as
     /// `(storage ID, reference ID)`. A calculation of the product stores these,
-    /// or a tool of its manufacturer; they reach the download like any active
-    /// value.
+    /// or a tool of its manufacturer, and they stay with the project.
     pub(crate) fn hidden_active_edits(&self) -> Vec<(String, String)> {
         // Without a dynamic section nothing selects references, so every one
         // of them is active.
@@ -3527,6 +3571,7 @@ mod tests {
 
     use super::*;
     use crate::runtime::configuration::{ProductConfiguration, effective_com_objects};
+    use crate::runtime::evaluation::ParameterSource;
     use crate::runtime::parser::{parse_application_program, parse_application_program_from_file};
     use crate::runtime::presentation::FormPresentation;
     use std::path::Path;
@@ -4057,6 +4102,29 @@ mod tests {
             .expect("selected product");
 
         Device::from_product(Arc::new(selected), None, None)
+    }
+
+    #[test]
+    fn a_value_on_a_page_that_is_never_shown_is_stored() {
+        const LEVEL: &str = "M-00FA_A-3_P-12";
+
+        fn level(device: &Device) -> (String, ParameterValue) {
+            let evaluated = device.evaluate(&[]).expect("the configuration is valid");
+            let stored = evaluated.parameter_overlays().filter(|overlay| overlay.id == LEVEL).last();
+            let stored = stored.expect("the level is stored");
+            let ParameterSource::Reference(reference) = stored.source else { panic!("{:?}", stored.source) };
+
+            (reference.into_owned(), stored.value.into_owned())
+        }
+
+        // Off: nobody sees the reference, and its value is the one to store,
+        // not the 5 that the parameter starts with.
+        let mut device = switched_channel_device();
+        assert!(!device.is_param_ref_visible("M-00FA_A-3_P-12_R-13"));
+        assert_eq!(level(&device), ("M-00FA_A-3_P-12_R-13".to_owned(), ParameterValue::Integer(99)));
+
+        device.set_parameter_value("M-00FA_A-3_P-10", ParameterValue::Integer(3));
+        assert_eq!(level(&device), ("M-00FA_A-3_P-12_R-12".to_owned(), ParameterValue::Integer(5)));
     }
 
     #[test]
@@ -4631,7 +4699,6 @@ mod tests {
     #[test]
     fn evaluated_overlays_borrow_values_and_keep_programming_separate_from_edits() {
         use crate::runtime::evaluation::ParameterSource;
-        use std::borrow::Cow;
 
         let selected = SelectedProduct::from_document(
             parse_application_program(ALLOCATOR_REPEAT_FIXTURE).expect("repeat fixture"),
