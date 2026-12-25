@@ -1,47 +1,19 @@
 //! Project planning tests.
 use std::collections::{BTreeMap, BTreeSet};
 use zweidraehte_client::security::KeyringDevice;
-use zweidraehte_download::provider::{ProcedureParameter, ProcedureParameterValue, ResolvedKeyMaterial};
+use zweidraehte_download::provider::{ProcedureParameter, ProcedureParameterValue};
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_project::{
-    CredentialCommitment, DeviceProgrammingRecord, KeyEpoch, KeyId, KeyKind, KeyMetadata, KeyOrigin as AccessKeyOrigin,
-    KeyScope, MutableProjectState, ProjectDeviceId,
+    DeviceProgrammingRecord, KeyId, KeyKind, KeyOrigin as AccessKeyOrigin, KeyScope, MutableProjectState,
+    ProjectDeviceId,
 };
 use zweidraehte_proto::address::IndividualAddress;
 
+use super::application_may_send;
 use super::session::ProjectCommissioningSession;
 use super::*;
-use super::{application_may_send, reject_deployed_group_key_change};
 use zweidraehte_project::{DeviceProgrammingStatus, ProjectStore};
-
-#[test]
-fn a_loaded_group_key_blocks_another_key_for_the_same_net() {
-    use zweidraehte_project::{KeyEncoding, KeyOrigin, KeyState};
-
-    let mut metadata = KeyMetadata {
-        id: KeyId { kind: KeyKind::GroupKey, scope: KeyScope::Group("floor:room".into()) },
-        epoch: Some(KeyEpoch(7)),
-        origin: KeyOrigin::Generated,
-        encoding: KeyEncoding::Hex,
-        state: KeyState::Active,
-        fingerprint: [9; 32],
-    };
-    let proof = CredentialCommitment::from_metadata(&metadata).expect("deployed group key");
-
-    let mut state = MutableProjectState::new("state".into());
-    state
-        .programming
-        .insert("receiver".into(), DeviceProgrammingRecord { loaded_credentials: vec![proof], ..Default::default() });
-
-    let material = |metadata| ResolvedKeyMaterial::default().with_provenance(vec![metadata]);
-
-    assert!(reject_deployed_group_key_change(Some(&state), &material(metadata.clone())).is_ok());
-
-    metadata.fingerprint = [10; 32];
-
-    assert!(reject_deployed_group_key_change(Some(&state), &material(metadata)).is_err());
-}
 
 #[test]
 fn an_unloaded_application_removes_a_sender_from_regenerated_siat() {
@@ -124,7 +96,7 @@ area 1 bench {
     let catalog = std::sync::Arc::new(r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="planning" Version="1"><MaskVersions>
       <MaskVersion Id="MV-0705" MaskVersion="1797" Name="System 7" ManagementModel="BimM112" MediumTypeRefId="MT-0"><HawkConfigurationData>
         <Features><Feature Name="FirstAppObjectIdx" Value="3"/></Features>
-        <Resources><Resource Name="ManagementStyle"><Location AddressSpace="Constant" StartAddress="2"/><ResourceType Length="1"/></Resource><Resource Name="GroupObjectTable"><Location AddressSpace="StandardMemory" StartAddress="16896"/><ResourceType Length="31" Flavour="GroupObjectTable_M112"/><AccessRights Read="Configuration" Write="Configuration"/></Resource></Resources>
+        <Resources><Resource Name="ManagementStyle"><Location AddressSpace="Constant" StartAddress="2"/><ResourceType Length="1"/></Resource><Resource Name="GroupAssociationTable" Access="remote"><Location AddressSpace="StandardMemory" StartAddress="17152"/><ResourceType Length="31" Flavour="AssociationTable_M112"/><AccessRights Read="Configuration" Write="Configuration"/></Resource><Resource Name="GroupObjectTable"><Location AddressSpace="StandardMemory" StartAddress="16896"/><ResourceType Length="31" Flavour="GroupObjectTable_M112"/><AccessRights Read="Configuration" Write="Configuration"/></Resource></Resources>
       </HawkConfigurationData></MaskVersion></MaskVersions></MasterData></KNX>"#.parse::<MasterData>().expect("catalog parses"));
     let catalogs = ProjectMasterData::with_installation(catalog.clone());
 
@@ -266,9 +238,8 @@ fn status_and_batch_share_evaluation_and_secure_peer_scope() {
     // The sender's sequence number is known, so the load reads no peer.
     assert!(keys.secure_peers().is_empty());
 
-    // The builder's full download of the same device builds offline. Its
-    // Master Data declares no association table, so the builder writes
-    // neither group tables nor their keys.
+    // The builder's full download of the same device builds offline, with the
+    // key of its group address in the table for it.
     let built = planned.device.download_build(&id, None).expect("the download builds offline");
     assert_eq!(built.mask_id, "MV-0705");
 
@@ -288,7 +259,7 @@ fn status_and_batch_share_evaluation_and_secure_peer_scope() {
             .image
             .iter()
             .flat_map(|image| image.segments())
-            .all(|segment| !segment.data().windows(16).any(|bytes| bytes == [0x33; 16]))
+            .any(|segment| segment.data().windows(16).any(|bytes| bytes == [0x33; 16]))
     );
 
     // Its load is rehearsed as the secured one it is, every control of it.
@@ -1046,8 +1017,7 @@ fn a_changed_tool_key_is_loaded_through_the_old_one_which_is_then_forgotten() {
     let held =
         |keyring: &Keyring| plan_with(keyring).devices()[0].starting_state(&BTreeMap::new()).loaded_key.key().copied();
     let retired = || {
-        let count =
-            |store: &ProjectStore| store.keys().expect("keys").retired_tool_keys(id.as_str()).map(|it| it.len());
+        let count = |store: &ProjectStore| store.keys().expect("keys").retired(&tool_key).map(|it| it.len());
         session.inspect(count).expect("store").expect("they read")
     };
 
@@ -1079,4 +1049,94 @@ fn a_changed_tool_key_is_loaded_through_the_old_one_which_is_then_forgotten() {
     let old = zweidraehte_project::LoadedKeyRecord::Key { fingerprint: SecretBytes::from(OLD).fingerprint() };
     assert_eq!(material.held_tool_key(old), Some(&OLD));
     assert_eq!(material.held_tool_key(zweidraehte_project::LoadedKeyRecord::Unknown), Some(&NEW));
+}
+
+/// The key of a group address is changed while two devices have it. Each gets
+/// the new one with its own load, and it stays open until both have.
+#[test]
+fn a_changed_group_key_stays_open_until_every_device_is_loaded_with_it() {
+    use zweidraehte_download::state::DeviceProgrammingState;
+    use zweidraehte_download::{LoadError, LoadOutcome};
+    use zweidraehte_project::KeyMaterialSource;
+
+    let fixture = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, fixture.project.source()).expect("source");
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let [receiver, sender] = ["receiver", "sender"].map(|id| ProjectDeviceId::new(id).expect("literals"));
+    let key = KeyId { scope: KeyScope::Group("lighting".into()), kind: KeyKind::GroupKey };
+    let enter = |digits: &str| {
+        let mut store = session.store.lock().expect("nothing panicked");
+        let mut keys = store.keys_mut().expect("initialized keys");
+        let origin = AccessKeyOrigin::Manual;
+        keys.enter(key.clone(), None, &digits.repeat(16), origin, true).expect("a group key can be changed");
+    };
+    // The keyring has the first key throughout.
+    let plan = |id: &ProjectDeviceId| {
+        let keyring = Keyring::new("bench".into(), "test".into(), "test".into())
+            .with_group_keys(BTreeMap::from([(0x0801, [0x33; 16])]));
+        let batch = session.inspect(|store| {
+            ProjectPlanner::for_store(&fixture.project, store, &fixture.products, Some(&keyring))
+                .with_master_data(&fixture.catalogs)
+                .plan(std::slice::from_ref(id), BatchSelection::Selected, ProjectTask::Update)
+                .expect("plan")
+        });
+
+        batch.expect("store").devices.remove(0)
+    };
+    let load = |id: &ProjectDeviceId, result| {
+        let outcome = LoadOutcome {
+            state: DeviceProgrammingState {
+                individual_address_loaded: true,
+                medium_config_loaded: true,
+                application_program_loaded: true,
+                parameters_loaded: true,
+                communication_part_loaded: true,
+                ..Default::default()
+            },
+            warnings: Vec::new(),
+            supplied_access_key: None,
+            supplied_fdsk: None,
+            coupler_lengths: Vec::new(),
+            result,
+        };
+        persistence::record_outcome(&session.store, &plan(id), &outcome).expect("journaled");
+    };
+    // The devices with the old key, and how many old keys there are.
+    let open = || {
+        let open = session.inspect(|store| {
+            let devices = store.devices_with_other_group_key("lighting").expect("the keys read");
+            (devices, store.keys().expect("keys").retired(&key).expect("they read").len())
+        });
+        open.expect("store")
+    };
+
+    enter("33");
+    // The first load is of the whole application, whatever is out of date.
+    load(&receiver, Ok(()));
+    load(&sender, Ok(()));
+    for id in [&receiver, &sender] {
+        assert_eq!(plan(id).status(), DeviceProgrammingStatus::ALL);
+    }
+    assert_eq!(open(), (vec![], 0));
+
+    enter("44");
+    for id in [&receiver, &sender] {
+        assert_eq!(plan(id).options(), DownloadOptions::GROUP_COMMUNICATION, "{id} gets it with the least there is");
+    }
+    assert_eq!(open(), (vec![receiver.clone(), sender.clone()], 1));
+
+    load(&receiver, Ok(()));
+    assert_eq!(plan(&receiver).status(), DeviceProgrammingStatus::ALL);
+    assert_eq!(open(), (vec![sender.clone()], 1));
+
+    // Nobody can tell which one it has now.
+    load(&sender, Err(LoadError::Unsupported("the fixture was unplugged".into())));
+    assert_eq!(open(), (vec![sender.clone()], 1));
+
+    load(&sender, Ok(()));
+    assert_eq!(open(), (vec![], 0));
 }

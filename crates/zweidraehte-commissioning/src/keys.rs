@@ -117,9 +117,15 @@ impl<'a> KeyResolver<'a> {
             if policy != NetSecurityPolicy::Plain {
                 key = take_project_secret(source.read(&id, None)?, &mut provenance)?;
 
-                let imported = keyring
+                let mut imported = keyring
                     .and_then(|keys| keys.group_key(u16::from_be_bytes(address.0)))
                     .map(|key| SecretBytes::new(key.as_slice()));
+
+                // A keyring from before a change has the key that was replaced,
+                // as with tool keys.
+                if imported.is_some() && imported != key && is_retired(source, &id, imported.as_ref())? {
+                    imported = None;
+                }
                 merge_imported_secret(
                     &mut key,
                     imported,
@@ -235,8 +241,7 @@ impl<'a> KeyResolver<'a> {
 
         let mut fdsk = take_project_secret(fdsk_record, &mut provenance)?;
         let mut tool_key = take_project_secret(tool_record, &mut provenance)?;
-        let retired: Vec<_> =
-            source.retired_tool_keys(device_id.as_str())?.into_iter().map(|record| record.value).collect();
+        let retired: Vec<_> = source.retired(&tool_id)?.into_iter().map(|record| record.value).collect();
         let imported_scope = imported_device_scope(serial, address);
         merge_imported_secret(
             &mut fdsk,
@@ -426,6 +431,11 @@ impl<'a> KeyResolver<'a> {
     }
 }
 
+/// Whether `key` is one that `id` had before its present one.
+pub(super) fn is_retired(source: &dyn KeyMaterialSource, id: &KeyId, key: Option<&SecretBytes>) -> Result<bool> {
+    Ok(source.retired(id)?.iter().any(|record| Some(&record.value) == key))
+}
+
 fn take_project_secret(record: Option<KeyRecord>, provenance: &mut Vec<KeyMetadata>) -> Result<Option<SecretBytes>> {
     let Some(record) = record else { return Ok(None) };
     record.value.key16_ref().map_err(KeyStoreError::from)?;
@@ -549,7 +559,11 @@ mod tests {
             Ok(self.0.iter().find(|record| record.metadata.id == *id && record.metadata.epoch == epoch).cloned())
         }
 
-        fn retired_tool_keys(&self, _device: &str) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+        fn retired(&self, _id: &KeyId) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+            Ok(Vec::new())
+        }
+
+        fn replaced(&self) -> core::result::Result<Vec<KeyId>, KeyStoreError> {
             Ok(Vec::new())
         }
     }

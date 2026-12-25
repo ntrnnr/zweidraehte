@@ -316,7 +316,8 @@ fn a_tool_key_that_is_not_loaded_yet_comes_with_the_one_that_is() {
     let project = import(&original, None, &directory, "project");
 
     let store = ProjectStore::open(&project).expect("the project opens");
-    let retired = store.keys().expect("it has keys").retired_tool_keys("kuechentaster").expect("they read");
+    let id = KeyId { scope: KeyScope::Device("kuechentaster".into()), kind: KeyKind::ToolKey };
+    let retired = store.keys().expect("it has keys").retired(&id).expect("they read");
     assert_eq!(retired.iter().map(|key| key.value.as_slice()[0]).collect::<Vec<_>>(), [0x10]);
     let record = store.state().and_then(|state| state.programming("kuechentaster")).expect("ETS has loaded it");
     assert_eq!(record.loaded_key, LoadedKeyRecord::Key { fingerprint: retired[0].metadata.fingerprint });

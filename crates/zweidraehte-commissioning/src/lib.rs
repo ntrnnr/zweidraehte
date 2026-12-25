@@ -42,8 +42,8 @@ use zweidraehte_download::provider::{GroupObjectProtection, ResolvedKeyMaterial}
 use zweidraehte_download::{DownloadOptions, ImageRange};
 use zweidraehte_ets_files::product::ParameterLocation;
 use zweidraehte_project::{
-    AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEpoch, KeyId, KeyKind,
-    KeyMaterialSource, KeyMetadata, KeyRecord, KeyScope, KeyStoreError, LoadedKeyRecord, LoadedPart,
+    AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, DeviceProgrammingStatus, KeyEpoch, KeyId,
+    KeyMaterialSource, KeyMetadata, KeyRecord, KeyStoreError, LoadedKeyRecord, LoadedPart,
     MembershipRole as ProjectMembershipRole, MutableProjectState, NetId, NetSecurityPolicy as ProjectSecurityPolicy,
     ProjectDeviceId, format_serial,
 };
@@ -699,10 +699,6 @@ impl ProjectPlanner<'_> {
         for id in selected.iter().collect::<BTreeSet<_>>() {
             let device = evaluated.remove(id).expect("selected device was evaluated");
 
-            if task.loads_application() {
-                reject_deployed_group_key_change(self.state, device.device.key_material())?;
-            }
-
             devices.push(device);
         }
 
@@ -721,7 +717,11 @@ impl KeyMaterialSource for EmptyKeyMaterialSource {
         Ok(None)
     }
 
-    fn retired_tool_keys(&self, _device: &str) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+    fn retired(&self, _id: &KeyId) -> core::result::Result<Vec<KeyRecord>, KeyStoreError> {
+        Ok(Vec::new())
+    }
+
+    fn replaced(&self) -> core::result::Result<Vec<KeyId>, KeyStoreError> {
         Ok(Vec::new())
     }
 }
@@ -1097,8 +1097,9 @@ fn credential_commitments(material: &ResolvedKeyMaterial) -> Vec<CredentialCommi
         material.provenance().iter().filter_map(CredentialCommitment::from_metadata).collect();
     credentials.sort_by(|a, b| a.id.cmp(&b.id));
 
-    // Matching project and keyring sources can corroborate one credential.
-    credentials.dedup();
+    // A project and a keyring can have the same credential. A keyring knows no
+    // epochs, so the one of the project, which comes first, says more.
+    credentials.dedup_by(|a, b| a.id == b.id);
 
     credentials
 }
@@ -1282,28 +1283,6 @@ impl PlacedDevice<'_> {
             }
         }
     }
-}
-
-/// Refuse to load a group key that differs from the one a device holds for
-/// the same net: key rotation is not implemented.
-fn reject_deployed_group_key_change(state: Option<&MutableProjectState>, material: &ResolvedKeyMaterial) -> Result<()> {
-    let Some(state) = state else { return Ok(()) };
-
-    for current in credential_commitments(material).iter().filter(|current| current.id.kind == KeyKind::GroupKey) {
-        let changed = state
-            .programming
-            .values()
-            .any(|record| record.loaded_credentials.iter().any(|old| old.id == current.id && old != current));
-        if changed {
-            let KeyScope::Group(net) = &current.id.scope else { continue };
-
-            return Err(Error::Unsupported(ErrorDetail::new(format!(
-                "active deployed group key for net `{net}` changed; key rotation is not implemented"
-            ))));
-        }
-    }
-
-    Ok(())
 }
 
 #[cfg(test)]

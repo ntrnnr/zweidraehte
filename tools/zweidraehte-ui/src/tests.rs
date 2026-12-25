@@ -2114,7 +2114,7 @@ fn a_tool_key_is_changed_and_waits_for_the_next_download() {
 
     assert!(has_text(&harness, "The device still uses the previous key"));
     let editor = harness.state_mut().editor_mut();
-    assert!(editor.has_replaced_tool_key(&actuator()).expect("the keys read"));
+    assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), [actuator()]);
     let stored = editor.stored_keys(&[key]).expect("the keys read").remove(0).expect("it is there");
     assert_eq!(stored.text.as_str().map(str::len), Ok(32));
     assert_ne!(stored.text.as_str(), Ok(old));

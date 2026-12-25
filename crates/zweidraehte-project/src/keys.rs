@@ -31,14 +31,20 @@ impl KeyKind {
     /// one is put right. An IP Secure password is written by the next load. So
     /// is a tool key, but the device only takes it from whoever knows the one
     /// it holds, so the old one stays in the project as [`KeyState::Retired`]
-    /// until then. The other keys are in use between devices: a new group key
-    /// would silence every device that is not loaded with it.
-    // TODO: changing the group keys and the backbone key of loaded devices,
-    // which needs an order in which all of them are loaded.
+    /// until then. A group key is in use between devices, which understand each
+    /// other again when all of them are loaded with the new one. The new one is
+    /// another epoch, and the record of each device says which epoch it has.
+    // TODO: changing the backbone key of loaded routers, which needs an order in
+    // which all of them are loaded.
     pub const fn is_replaceable(self) -> bool {
         matches!(
             self,
-            Self::Fdsk | Self::ToolKey | Self::AccessKey | Self::DeviceAuthenticationCode | Self::IpPasswordHash
+            Self::Fdsk
+                | Self::ToolKey
+                | Self::GroupKey
+                | Self::AccessKey
+                | Self::DeviceAuthenticationCode
+                | Self::IpPasswordHash
         )
     }
 

@@ -11,9 +11,11 @@ use std::path::{Path, PathBuf};
 use fs4::FileExt;
 use thiserror::Error;
 
-use super::key_store::{KeyStoreError, ProjectKeyStore, ProjectKeys};
-use crate::state::{MutableProjectState, ProjectEvent};
+use super::key_store::{KeyMaterialSource, KeyStoreError, ProjectKeyStore, ProjectKeys};
+use crate::keys::{KeyId, KeyKind, KeyMetadata, KeyScope};
+use crate::state::{CredentialCommitment, MutableProjectState, ProjectEvent};
 use crate::syntax::{AuthoredProject, ParseError};
+use crate::{ProjectDevice, ProjectDeviceId};
 
 const STATE_DIRECTORY: &str = ".zweidraehte";
 const SNAPSHOT_FILE: &str = "snapshot.json";
@@ -174,6 +176,31 @@ impl ProjectStore {
         self.state.as_ref()
     }
 
+    /// The devices that were loaded with another key for `net` than the project
+    /// has for it now. They and those with the present key do not understand
+    /// each other.
+    ///
+    /// One that is not in use is left out: nobody waits for it.
+    pub fn devices_with_other_group_key(&self, net: &str) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
+        let id = KeyId { scope: KeyScope::Group(net.to_owned()), kind: KeyKind::GroupKey };
+        let (Some(keys), Some(state)) = (&self.keys, &self.state) else { return Ok(Vec::new()) };
+        let Some(current) = keys.read(&id, None)? else { return Ok(Vec::new()) };
+
+        // A key that came from a keyring alone was recorded without an epoch.
+        let without_epoch = KeyMetadata { epoch: None, ..current.metadata.clone() };
+        let current = [&current.metadata, &without_epoch].map(CredentialCommitment::from_metadata);
+        let has_other = |device: &&ProjectDevice| {
+            let record = state.programming(device.id.as_str());
+            let loaded = record.and_then(|record| record.loaded_credentials.iter().find(|loaded| loaded.id == id));
+
+            loaded.is_some_and(|loaded| !current.iter().flatten().any(|current| current == loaded))
+        };
+
+        let devices = self.authored.devices.values().filter(|device| device.is_on_bus());
+
+        Ok(devices.filter(has_other).map(|device| device.id.clone()).collect())
+    }
+
     /// Whether keys and mutable state have the same identity and recovery has
     /// completed. Secure sending adapters enforce this at reservation time.
     pub fn secure_state_ready(&self) -> bool {
@@ -268,6 +295,11 @@ impl ProjectWriter {
 
     pub fn keys(&self) -> Option<&ProjectKeyStore> {
         self.store.keys()
+    }
+
+    /// See [`ProjectStore::devices_with_other_group_key`].
+    pub fn devices_with_other_group_key(&self, net: &str) -> Result<Vec<ProjectDeviceId>, KeyStoreError> {
+        self.store.devices_with_other_group_key(net)
     }
 
     pub fn keys_mut(&mut self) -> Option<ProjectKeys<'_>> {

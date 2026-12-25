@@ -126,8 +126,8 @@ pub struct DeviceProgrammingRecord {
     #[serde(default)]
     pub loaded_builds: BTreeMap<LoadedPart, [u8; 32]>,
     /// The project credentials the loaded builds carried (tool key, group
-    /// keys), by identity and commitment. A group key that differs from one
-    /// a device holds needs a key rotation.
+    /// keys), by identity and commitment. A device with a group key of an
+    /// earlier epoch does not understand those with the present one.
     #[serde(default)]
     pub loaded_credentials: Vec<CredentialCommitment>,
     /// What the last download that loaded parameters recorded for the next

@@ -1,14 +1,15 @@
 //! Journal validation and replay belong to the writer. Shared snapshots and
 //! evidence retain their serialization without exposing mutation operations.
 
-use crate::keys::KeyKind;
 use crate::state::{CredentialCommitment, MutableProjectState, ProjectEvent};
 
 impl MutableProjectState {
     /// Refuse a programming record whose credential commitments are
-    /// malformed, or whose group key differs from one any device was loaded
-    /// with: key rotation is not supported. Refuse a chosen entry width
-    /// other than the two a device can have.
+    /// malformed. Refuse a chosen entry width other than the two a device can
+    /// have.
+    ///
+    /// Two devices can be on record with different keys for one group address:
+    /// that is what a changed key looks like until both are loaded.
     pub(super) fn validate_event(&self, event: &ProjectEvent) -> Result<(), String> {
         if let ProjectEvent::ChooseAssociationEntrySize { size, .. } = event
             && !matches!(size, 2 | 4)
@@ -18,21 +19,7 @@ impl MutableProjectState {
 
         let ProjectEvent::RecordProgrammingState { record, .. } = event else { return Ok(()) };
 
-        let proofs = &record.loaded_credentials;
-        CredentialCommitment::validate_set(proofs)?;
-
-        for proof in proofs.iter().filter(|proof| proof.id.kind == KeyKind::GroupKey) {
-            if self
-                .programming
-                .values()
-                .flat_map(|record| &record.loaded_credentials)
-                .any(|old| old.id == proof.id && old != proof)
-            {
-                return Err("conflicting deployed group-key commitments; key rotation is unsupported".into());
-            }
-        }
-
-        Ok(())
+        CredentialCommitment::validate_set(&record.loaded_credentials)
     }
 
     pub(super) fn apply(&mut self, event: &ProjectEvent) {
@@ -97,7 +84,7 @@ impl MutableProjectState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::{KeyId, KeyScope};
+    use crate::keys::{KeyId, KeyKind, KeyScope};
     use crate::state::DeviceProgrammingRecord;
 
     fn group_key(commitment: u8) -> CredentialCommitment {
@@ -160,12 +147,12 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_group_key_cannot_be_recorded() {
+    fn a_device_has_one_key_for_a_group_address() {
         let mut state = MutableProjectState::new("state".into());
         state.apply(&record(vec![group_key(7)]));
 
-        assert!(state.validate_event(&record(vec![group_key(7)])).is_ok());
-        assert!(state.validate_event(&record(vec![group_key(8)])).is_err());
+        assert!(state.validate_event(&record(vec![group_key(8)])).is_ok(), "it was changed");
+        assert!(state.validate_event(&record(vec![group_key(7), group_key(8)])).is_err());
     }
 
     #[test]

@@ -742,7 +742,7 @@ impl<'p> Export<'p> {
             }
             // The project got another one since. The file has a place for both.
             Some(LoadedKeyRecord::Key { fingerprint }) => {
-                let retired = keys.retired_tool_keys(source.id.as_str())?;
+                let retired = keys.retired(&id)?;
                 let held = retired.iter().find(|record| record.metadata.fingerprint == fingerprint);
 
                 held.map(|record| record.value.key16_ref().map(Secret::key)).transpose().map_err(KeyStoreError::from)?

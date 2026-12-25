@@ -29,9 +29,13 @@ pub trait KeyMaterialSource {
     fn list(&self) -> Result<Vec<KeyMetadata>, KeyStoreError>;
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError>;
 
-    /// The tool keys of `device` that were replaced since it was last loaded,
-    /// the oldest first. The device may still hold any of them.
-    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError>;
+    /// The keys that `id` had before its present one, the oldest first, for as
+    /// long as a device may still hold any of them. Only tool keys and group
+    /// keys have some.
+    fn retired(&self, id: &KeyId) -> Result<Vec<KeyRecord>, KeyStoreError>;
+
+    /// What has [`Self::retired`] keys.
+    fn replaced(&self) -> Result<Vec<KeyId>, KeyStoreError>;
 
     /// The FDSK of the logical device `device`: the one stored for it, or else
     /// the certificate for its `serial` number, where that is known.
@@ -57,17 +61,18 @@ pub trait KeyMaterialTransaction {
     fn put(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
     /// Overwrite a credential with another one, where [`KeyKind::is_replaceable`]
-    /// says that it can be. A tool key stays as a retired one; see
-    /// [`KeyMaterialSource::retired_tool_keys`].
+    /// says that it can be. A tool key and a group key stay as retired ones; see
+    /// [`KeyMaterialSource::retired`]. A group key takes the next epoch, whatever
+    /// the record says.
     fn replace_credential(&mut self, record: KeyRecord) -> Result<(), KeyStoreError>;
 
     /// Forget a credential, where [`KeyKind::is_removable`] says that the
     /// project can do without it. One that is not there is none to forget.
     fn remove_credential(&mut self, id: &KeyId) -> Result<(), KeyStoreError>;
 
-    /// Forget the tool keys of `device` that were replaced, once it holds the
-    /// present one.
-    fn forget_retired_tool_keys(&mut self, device: &str) -> Result<(), KeyStoreError>;
+    /// Forget what [`KeyMaterialSource::retired`] has for `id`, once every
+    /// device holds the present key.
+    fn forget_retired(&mut self, id: &KeyId) -> Result<(), KeyStoreError>;
 
     /// Give a device the tool key `tool_key` and forget its FDSK, for
     /// another device that replaces it: what the project held for the old
@@ -257,6 +262,32 @@ impl KeyFile {
 
         stored.map(|stored| (stored, epoch))
     }
+
+    /// See [`KeyMaterialSource::retired`].
+    fn retired(&self, id: &KeyId) -> Result<Vec<KeyRecord>, KeyStoreError> {
+        let mut retired = match (&id.scope, id.kind) {
+            (KeyScope::Device(name), KeyKind::ToolKey) => {
+                let keys = self.device.get(name).into_iter().flat_map(|keys| &keys.retired_tool_key);
+                keys.map(|(number, key)| (*number, key)).collect()
+            }
+            (KeyScope::Group(name), KeyKind::GroupKey) => {
+                let epochs = self.group.get(name).into_iter().flat_map(|keys| &keys.epochs);
+                let retired = epochs.filter(|(_, key)| key.state == KeyState::Retired);
+
+                retired
+                    .map(|(epoch, key)| Ok((parse_epoch(name, epoch)?, key)))
+                    .collect::<Result<Vec<_>, KeyStoreError>>()?
+            }
+            _ => Vec::new(),
+        };
+        // Epochs are stored by their digits, and 10 comes before 2 there.
+        retired.sort_by_key(|(number, _)| *number);
+
+        retired
+            .into_iter()
+            .map(|(number, key)| decode_record(id.clone(), Some(KeyEpoch(number)), key.clone()))
+            .collect()
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -430,15 +461,17 @@ impl<'a> ProjectKeys<'a> {
         self.committed
     }
 
-    /// Forget the tool keys of `device` that were replaced, once it holds the
-    /// present one. Returns whether there was any.
-    pub fn forget_retired_tool_keys(&mut self, device: &str) -> Result<bool, KeyStoreError> {
+    /// Forget the keys that `ids` had before their present ones, once every
+    /// device holds those. Returns whether there was any.
+    pub fn forget_retired(&mut self, ids: &[KeyId]) -> Result<bool, KeyStoreError> {
+        let replaced = self.replaced()?;
+
         // Nearly every load comes by here with nothing to forget, and need not
         // write the file for that.
-        if self.retired_tool_keys(device)?.is_empty() {
+        if !ids.iter().any(|id| replaced.contains(id)) {
             return Ok(false);
         }
-        self.transaction(|transaction| transaction.forget_retired_tool_keys(device))?;
+        self.transaction(|transaction| ids.iter().try_for_each(|id| transaction.forget_retired(id)))?;
 
         Ok(true)
     }
@@ -567,7 +600,8 @@ impl<'a> ProjectKeys<'a> {
     ///
     /// Another credential in its place is a conflict, unless `replaces` says
     /// that it is to go. It can only do so where
-    /// [`KeyKind::is_replaceable`] allows it.
+    /// [`KeyKind::is_replaceable`] allows it. A group key that replaces another
+    /// one takes the next epoch, and not `epoch`.
     pub fn enter(
         &mut self,
         id: KeyId,
@@ -581,12 +615,29 @@ impl<'a> ProjectKeys<'a> {
 
         self.transaction(|transaction| {
             if replaces {
-                transaction.replace_credential(record)?
-            } else {
-                transaction.put(record)?
+                return transaction.replace_credential(record);
             }
+            transaction.put(record)?;
 
             active.map_or(Ok(()), |(id, epoch)| transaction.set_active_epoch(&id, epoch))
+        })
+    }
+
+    /// Replace the keys of `groups` with new random ones, all of them or none.
+    /// Those without a key get one, too.
+    pub fn renew_group_keys<'g>(&mut self, groups: impl IntoIterator<Item = &'g str>) -> Result<(), KeyStoreError> {
+        let records: Vec<_> = groups
+            .into_iter()
+            .map(|group| {
+                let id = KeyId { scope: KeyScope::Group(group.to_owned()), kind: KeyKind::GroupKey };
+                let key = random_key()?;
+
+                Ok(record(id, None, KeyOrigin::Generated, KeyEncoding::Hex, KeyState::Active, key))
+            })
+            .collect::<Result<_, KeyStoreError>>()?;
+
+        self.transaction(|transaction| {
+            records.into_iter().try_for_each(|record| transaction.replace_credential(record))
         })
     }
 
@@ -944,9 +995,7 @@ impl KeyMaterialSource for ProjectKeyStore {
 
         for (group, keys) in file.group {
             for (epoch, key) in keys.epochs {
-                let epoch = epoch
-                    .parse::<u32>()
-                    .map_err(|_| KeyStoreError::Malformed(format!("group `{group}` has invalid epoch `{epoch}`")))?;
+                let epoch = parse_epoch(&group, &epoch)?;
                 result.push(
                     decode_record(
                         KeyId { scope: KeyScope::Group(group.clone()), kind: KeyKind::GroupKey },
@@ -1001,7 +1050,7 @@ impl KeyMaterialSource for ProjectKeyStore {
     }
 
     fn read(&self, id: &KeyId, epoch: Option<KeyEpoch>) -> Result<Option<KeyRecord>, KeyStoreError> {
-        let file = self.decoded()?;
+        let file = decode_scope(&self.document, &id.scope)?;
         let Some((stored, resolved_epoch)) = file.stored(id, epoch) else { return Ok(None) };
 
         let record = decode_record(id.clone(), resolved_epoch, stored.clone())?;
@@ -1015,11 +1064,19 @@ impl KeyMaterialSource for ProjectKeyStore {
         Ok(Some(record))
     }
 
-    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError> {
-        let id = KeyId { scope: KeyScope::Device(device.to_owned()), kind: KeyKind::ToolKey };
-        let retired = self.decoded()?.device.remove(device).unwrap_or_default().retired_tool_key;
+    fn retired(&self, id: &KeyId) -> Result<Vec<KeyRecord>, KeyStoreError> {
+        decode_scope(&self.document, &id.scope)?.retired(id)
+    }
 
-        retired.into_iter().map(|(number, key)| decode_record(id.clone(), Some(KeyEpoch(number)), key)).collect()
+    fn replaced(&self) -> Result<Vec<KeyId>, KeyStoreError> {
+        let file = self.decoded()?;
+        let devices = file.device.iter().filter(|(_, keys)| !keys.retired_tool_key.is_empty());
+        let devices = devices.map(|(name, _)| KeyId { scope: KeyScope::Device(name.clone()), kind: KeyKind::ToolKey });
+        let is_retired = |key: &StoredKey| key.state == KeyState::Retired;
+        let groups = file.group.iter().filter(|(_, keys)| keys.epochs.values().any(is_retired));
+        let groups = groups.map(|(name, _)| KeyId { scope: KeyScope::Group(name.clone()), kind: KeyKind::GroupKey });
+
+        Ok(devices.chain(groups).collect())
     }
 }
 
@@ -1032,8 +1089,12 @@ impl KeyMaterialSource for ProjectKeys<'_> {
         self.store.read(id, epoch)
     }
 
-    fn retired_tool_keys(&self, device: &str) -> Result<Vec<KeyRecord>, KeyStoreError> {
-        self.store.retired_tool_keys(device)
+    fn retired(&self, id: &KeyId) -> Result<Vec<KeyRecord>, KeyStoreError> {
+        self.store.retired(id)
+    }
+
+    fn replaced(&self) -> Result<Vec<KeyId>, KeyStoreError> {
+        self.store.replaced()
     }
 }
 
@@ -1068,6 +1129,37 @@ impl DocumentTransaction<'_> {
         Ok(())
     }
 
+    /// Make `next` the key of `group`, as the next epoch. The one before stays,
+    /// since the devices hold it until they are loaded.
+    fn replace_group_key(&mut self, group: &str, mut next: KeyRecord) -> Result<(), KeyStoreError> {
+        let id = next.metadata.id.clone();
+        let keys = decode_scope(self.document, &id.scope)?.group.remove(group);
+        let active = keys.as_ref().map(|keys| KeyEpoch(keys.active_epoch));
+
+        let mut last = 0;
+        let mut again = None;
+        for (epoch, key) in keys.iter().flat_map(|keys| &keys.epochs) {
+            let epoch = parse_epoch(group, epoch)?;
+            last = last.max(epoch);
+            if decode_record(id.clone(), None, key.clone())?.value == next.value {
+                again = Some(KeyEpoch(epoch));
+            }
+        }
+
+        // One that was there before gets its epoch back. The devices that were
+        // not loaded in between are then up to date again.
+        let epoch = again.unwrap_or(KeyEpoch(last + 1));
+        next.metadata.epoch = Some(epoch);
+        // Later steps read the document, which has to name an active epoch.
+        self.set_active_epoch(&id, epoch)?;
+        self.write(&next)?;
+
+        match active.filter(|active| *active != epoch) {
+            Some(before) if last > 0 => self.retire(&id, before),
+            _ => Ok(()),
+        }
+    }
+
     /// Keep the tool key that `next` is about to replace: the device takes the
     /// new one only from whoever knows the one it holds.
     fn retire_tool_key(&mut self, device: &str, next: &KeyRecord) -> Result<(), KeyStoreError> {
@@ -1081,7 +1173,8 @@ impl DocumentTransaction<'_> {
         // is loaded. One that is taken into use again is not a retired one.
         let mut last = 0;
         let mut again = Vec::new();
-        for (number, key) in &decode_document(self.document)?.device.remove(device).unwrap_or_default().retired_tool_key
+        for (number, key) in
+            &decode_scope(self.document, &id.scope)?.device.remove(device).unwrap_or_default().retired_tool_key
         {
             last = *number;
             if decode_record(id.clone(), None, key.clone())?.value == next.value {
@@ -1121,18 +1214,29 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
             return Err(KeyStoreError::Malformed(format!("a {} may not be replaced", kind_name(kind))));
         }
 
-        if let KeyId { scope: KeyScope::Device(device), kind: KeyKind::ToolKey } = &record.metadata.id {
-            self.retire_tool_key(device, &record)?;
+        match (&record.metadata.id.scope, kind) {
+            (KeyScope::Device(device), KeyKind::ToolKey) => self.retire_tool_key(device, &record)?,
+            (KeyScope::Group(group), KeyKind::GroupKey) => {
+                let group = group.clone();
+
+                return self.replace_group_key(&group, record);
+            }
+            _ => {}
         }
 
         self.write(&record)
     }
 
-    fn forget_retired_tool_keys(&mut self, device: &str) -> Result<(), KeyStoreError> {
-        let devices = explicit_table(&mut self.document["device"])?;
-
-        if let Some(keys) = devices.get_mut(device) {
-            explicit_table(keys)?.remove("retired_tool_key");
+    fn forget_retired(&mut self, id: &KeyId) -> Result<(), KeyStoreError> {
+        for retired in decode_scope(self.document, &id.scope)?.retired(id)? {
+            match (&id.scope, retired.metadata.epoch) {
+                (KeyScope::Group(_), Some(epoch)) => self.remove(id, epoch)?,
+                (KeyScope::Device(device), _) => {
+                    let keys = &mut explicit_table(&mut self.document["device"])?[device.as_str()];
+                    explicit_table(keys)?.remove("retired_tool_key");
+                }
+                _ => {}
+            }
         }
 
         Ok(())
@@ -1179,7 +1283,7 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
         }
 
         // The new device never held any of them.
-        self.forget_retired_tool_keys(&device)
+        self.forget_retired(&tool_key.metadata.id)
     }
 
     fn set_active_epoch(&mut self, id: &KeyId, epoch: KeyEpoch) -> Result<(), KeyStoreError> {
@@ -1213,8 +1317,32 @@ impl KeyMaterialTransaction for DocumentTransaction<'_> {
     }
 }
 
-fn decode_document(document: &DocumentMut) -> Result<KeyFile, KeyStoreError> {
-    toml_edit::de::from_str(&document.to_string())
+/// The keys of `scope` in `document`, and none of the others. Planning a device
+/// reads the key of each of its group addresses, and a transaction can have a
+/// step for each of a thousand. That one would take half a minute if every step
+/// decoded the whole file.
+fn decode_scope(document: &DocumentMut, scope: &KeyScope) -> Result<KeyFile, KeyStoreError> {
+    let (section, name) = match scope {
+        KeyScope::Device(name) => ("device", Some(name.clone())),
+        KeyScope::SerialNumber(serial) => ("certificate", Some(serial_digits(serial))),
+        KeyScope::Group(name) => ("group", Some(name.clone())),
+        KeyScope::IpInterface(name) | KeyScope::IpUser { interface: name, .. } => ("ip_interface", Some(name.clone())),
+        KeyScope::IpBackbone => ("ip_backbone", None),
+        KeyScope::Project => ("project", None),
+    };
+
+    let mut part = DocumentMut::new();
+    for (key, item) in document.iter().filter(|(key, item)| item.is_value() || *key == section) {
+        let Some(name) = name.as_ref().filter(|_| key == section) else {
+            part.insert(key, item.clone());
+            continue;
+        };
+        if let Some(keys) = item.get(name.as_str()) {
+            part.insert(key, Item::Table(Table::from_iter([(name.as_str(), keys.clone())])));
+        }
+    }
+
+    toml_edit::de::from_str(&part.to_string())
         .map_err(|error| KeyStoreError::Malformed(format!("keys.toml transaction: {error}")))
 }
 
@@ -1223,7 +1351,7 @@ fn read_document_record(
     id: &KeyId,
     epoch: Option<KeyEpoch>,
 ) -> Result<Option<KeyRecord>, KeyStoreError> {
-    let file = decode_document(document)?;
+    let file = decode_scope(document, &id.scope)?;
 
     if matches!(id.scope, KeyScope::Group(_)) && epoch.is_none() {
         return Err(KeyStoreError::Malformed("a group-key record needs an epoch".into()));
@@ -1454,6 +1582,10 @@ fn derive_from_password(kind: KeyKind, password: &str) -> Result<[u8; 16], KeySt
         KeyKind::IpPasswordHash => Ok(derive_ip_user_password_hash(password)),
         other => Err(KeyStoreError::Malformed(format!("a {} cannot be spelled as a password", kind_name(other)))),
     }
+}
+
+fn parse_epoch(group: &str, value: &str) -> Result<u32, KeyStoreError> {
+    value.parse().map_err(|_| KeyStoreError::Malformed(format!("group `{group}` has invalid epoch `{value}`")))
 }
 
 fn parse_ip_user_id(interface: &str, value: &str) -> Result<NonZeroU8, KeyStoreError> {
@@ -2126,7 +2258,7 @@ mod tests {
             keys.enter(id.clone(), None, &digits.repeat(16), KeyOrigin::Manual, true).expect("a key can be changed")
         };
         let retired = |keys: &ProjectKeys<'_>| -> Vec<u8> {
-            let retired = keys.retired_tool_keys("button").expect("they read");
+            let retired = keys.retired(&id).expect("they read");
             assert!(retired.iter().all(|key| key.metadata.state == KeyState::Retired));
             retired.iter().map(|key| key.value.as_slice()[0]).collect()
         };
@@ -2146,14 +2278,55 @@ mod tests {
         assert_eq!(store.read(&id, None).expect("it reads").expect("it is there").value.as_slice()[0], 0x11);
 
         let mut keys = ProjectKeys::new(&mut store);
-        assert!(keys.forget_retired_tool_keys("button").expect("they can go"));
-        assert!(!keys.forget_retired_tool_keys("button").expect("there is none"));
+        assert!(keys.forget_retired(std::slice::from_ref(&id)).expect("they can go"));
+        assert!(!keys.forget_retired(std::slice::from_ref(&id)).expect("there is none"));
         assert!(!fs::read_to_string(&path).expect("the file is there").contains("retired"));
         assert_eq!(keys.read(&id, None).expect("it reads").expect("it is there").value.as_slice()[0], 0x11);
 
         keys.enter(id.clone(), None, &"44".repeat(16), KeyOrigin::Manual, true).expect("a key can be changed");
         keys.replace_device("button").expect("another device takes its place");
-        assert!(keys.retired_tool_keys("button").expect("they read").is_empty(), "it never held them");
+        assert!(keys.retired(&id).expect("they read").is_empty(), "it never held them");
+    }
+
+    #[test]
+    fn a_replaced_group_key_takes_the_next_epoch() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let mut store = ProjectKeyStore::create(directory.path().join("keys.toml"), "state").expect("store is made");
+        let id = KeyId { scope: KeyScope::Group("lighting".into()), kind: KeyKind::GroupKey };
+        let mut keys = ProjectKeys::new(&mut store);
+        let enter = |keys: &mut ProjectKeys<'_>, digits: &str| {
+            // Whoever enters it need not know which epoch is next.
+            keys.enter(id.clone(), Some(KeyEpoch(1)), &digits.repeat(16), KeyOrigin::Manual, true)
+                .expect("a key can be changed")
+        };
+        let state = |keys: &ProjectKeys<'_>| {
+            let active = keys.read(&id, None).expect("it reads").expect("it is there");
+            let retired = keys.retired(&id).expect("they read");
+            let epoch = |key: &KeyRecord| key.metadata.epoch.expect("a group key has one").0;
+
+            (epoch(&active), active.value.as_slice()[0], retired.iter().map(epoch).collect::<Vec<_>>())
+        };
+
+        enter(&mut keys, "11");
+        assert_eq!(state(&keys), (1, 0x11, vec![]), "there was none before it");
+        enter(&mut keys, "11");
+        assert_eq!(state(&keys), (1, 0x11, vec![]), "it is the same one");
+        enter(&mut keys, "22");
+        assert_eq!(state(&keys), (2, 0x22, vec![1]));
+        enter(&mut keys, "11");
+        assert_eq!(state(&keys), (1, 0x11, vec![2]), "it is the one that the devices still have");
+
+        for _ in 3..=10 {
+            keys.renew_group_keys(["lighting"]).expect("a key can be made anew");
+        }
+        assert_eq!((state(&keys).0, state(&keys).2), (10, (1..10).collect()));
+
+        assert!(keys.forget_retired(std::slice::from_ref(&id)).expect("they can go"));
+        assert_eq!((state(&keys).0, state(&keys).2), (10, vec![]));
+        keys.renew_group_keys(["lighting", "heating"]).expect("a key can be made anew");
+        assert_eq!((state(&keys).0, state(&keys).2), (11, vec![10]));
+        assert_eq!(keys.replaced().expect("they read"), std::slice::from_ref(&id), "the other one had no key before");
+        assert_eq!(keys.materialize_group_keys(["heating"]).expect("nothing to do"), 0);
     }
 
     #[test]

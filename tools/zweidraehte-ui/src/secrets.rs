@@ -71,7 +71,9 @@ impl StoredKeys {
 
         if let Item::Device(id) = item {
             // If the file cannot be read, that is said above.
-            self.has_replaced_tool_key = session.editor().has_replaced_tool_key(id).unwrap_or_default();
+            let key = EditableKey::DeviceToolKey(id.clone());
+            let devices = session.editor().devices_with_other_key(&key).unwrap_or_default();
+            self.has_replaced_tool_key = !devices.is_empty();
         }
     }
 

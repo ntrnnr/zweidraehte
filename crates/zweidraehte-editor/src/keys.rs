@@ -1,10 +1,10 @@
 //! The project's keys as an operator enters them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU8;
 
 use zweidraehte_project::{
-    KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, KeyStoreError, NetId,
+    KeyEpoch, KeyId, KeyKind, KeyMaterialSource, KeyMetadata, KeyOrigin, KeyScope, KeyStoreError, NetId, ProjectDevice,
     ProjectDeviceId, ProjectKeys, ProjectStore, SpelledCredential, parse_access_key, parse_fdsk, parse_key16,
     parse_password,
 };
@@ -161,6 +161,22 @@ fn masked_record(metadata: &KeyMetadata) -> String {
     )
 }
 
+/// Who has the keys of some nets; see [`ProjectEditor::group_key_holders`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupKeyHolders {
+    /// The devices of the project that are to be loaded.
+    pub devices: Vec<ProjectDeviceId>,
+    /// Those that were not loaded yet at the address they have now. They get the
+    /// keys once somebody gives them the address.
+    pub unprogrammed: Vec<ProjectDeviceId>,
+    /// The external senders, which the project does not load.
+    pub senders: BTreeSet<String>,
+    /// The devices with a connection that a program on a computer uses these
+    /// nets through. It is the program that has the keys, from a keyring.
+    pub interfaces: BTreeSet<ProjectDeviceId>,
+}
+
 /// A certificate of the project, and the device it is for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -200,12 +216,75 @@ impl ProjectEditor {
         Ok(stored)
     }
 
-    /// Whether the tool key of `device` was changed and no load has written the
-    /// new one to the device yet.
-    pub fn has_replaced_tool_key(&self, device: &ProjectDeviceId) -> Result<bool> {
-        let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(false) };
+    /// The devices that `target` was changed for and that no load has given the
+    /// new one yet. Those a password or a certificate is of are not known.
+    ///
+    /// The previous key is kept for as long as there is such a device, so
+    /// without one nothing else has to be read.
+    pub fn devices_with_other_key(&self, target: &EditableKey) -> Result<Vec<ProjectDeviceId>> {
+        let retired = ProjectStore::open_keys(self.path())?.map(|keys| keys.retired(&target.id())).transpose()?;
+        if retired.is_none_or(|keys| keys.is_empty()) {
+            return Ok(Vec::new());
+        }
 
-        Ok(!keys.retired_tool_keys(device.as_str())?.is_empty())
+        match target {
+            EditableKey::DeviceToolKey(device) => Ok(vec![device.clone()]),
+            EditableKey::GroupKey { net, .. } => {
+                Ok(ProjectStore::open(self.path())?.devices_with_other_group_key(net.as_str())?)
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Who has the keys of `nets`, or gets them with its next load. The devices
+    /// of one net follow each other, so that loading them in this order
+    /// interrupts each net only for a short time.
+    pub fn group_key_holders(&self, nets: &BTreeSet<NetId>) -> Result<GroupKeyHolders> {
+        let project = self.project();
+        let store = ProjectStore::open(self.path())?;
+        let is_at_its_address = |device: &ProjectDevice| {
+            let record = store.state().and_then(|state| state.programming(device.id.as_str()));
+            let loaded = record.filter(|record| record.individual_address_loaded);
+
+            loaded.is_some_and(|record| record.individual_address == device.address.map(|address| address.0))
+        };
+        let mut holders = GroupKeyHolders::default();
+
+        for net in nets {
+            let is_linked = |device: &&ProjectDevice| {
+                let mut links = device.objects.values().flat_map(|object| &object.memberships);
+
+                links.any(|link| link.net == *net)
+            };
+            for device in project.devices.values().filter(|device| device.is_on_bus()).filter(is_linked) {
+                let devices = match is_at_its_address(device) {
+                    true => &mut holders.devices,
+                    false => &mut holders.unprogrammed,
+                };
+                if !devices.contains(&device.id) {
+                    devices.push(device.id.clone());
+                }
+            }
+
+            // Nothing in the project loads these. They need the key by hand, or
+            // from a keyring that is exported again.
+            let senders = project.external_senders.values().filter(|sender| sender.nets.contains(net));
+            holders.senders.extend(senders.map(|sender| sender.id.clone()));
+            for device in project.devices.values().filter(|device| device.is_on_bus()) {
+                if device.details.interfaces.values().any(|interface| interface.nets.contains(net)) {
+                    holders.interfaces.insert(device.id.clone());
+                }
+            }
+        }
+
+        Ok(holders)
+    }
+
+    /// Replace the group keys of `nets` with new random ones, all or none. The
+    /// devices get them with their next load; see
+    /// [`Self::devices_with_other_key`].
+    pub fn renew_group_keys(&mut self, nets: &BTreeSet<NetId>) -> Result<()> {
+        self.edit_keys(|keys| keys.renew_group_keys(nets.iter().map(NetId::as_str)))
     }
 
     /// The certificate that stands in for `target` by the serial number of the
@@ -278,8 +357,9 @@ impl ProjectEditor {
     /// can be: see [`EditableKey::is_replaceable`].
     ///
     /// A tool key is only changed in the project by this. The device gets it
-    /// with its next load, and until then the project keeps the one before; see
-    /// [`Self::has_replaced_tool_key`].
+    /// with its next load, and until then the project keeps the one before. It is
+    /// the same with a group key and all of its devices. See
+    /// [`Self::devices_with_other_key`].
     pub fn replace_key(&mut self, target: &EditableKey, input: &str) -> Result<()> {
         self.store_key(target, input, true)
     }

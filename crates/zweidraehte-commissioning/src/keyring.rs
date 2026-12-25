@@ -4,6 +4,7 @@
 //! replacement precedes forward-only sequence observations; separate files do
 //! not form an atomic transaction.
 
+use super::keys::is_retired;
 use super::revision::FileRevision;
 use super::session::LockedProjectStore;
 use crate::ErrorDetail;
@@ -149,17 +150,7 @@ impl KeyringImportPlan {
                 ));
             }
 
-            // A keyring from before a change has the key that was replaced. The
-            // project knows it already, and it does not undo the change.
-            let is_replaced = |key: &[u8; 16]| -> Result<bool> {
-                let retired = keys.retired_tool_keys(device.id.as_str())?;
-
-                Ok(retired.iter().any(|record| record.value.as_slice() == key))
-            };
-
-            if let Some(tool_key) = imported.tool_key()
-                && !is_replaced(tool_key)?
-            {
+            if let Some(tool_key) = imported.tool_key() {
                 records.push(imported_key_record(
                     KeyId { scope: KeyScope::Device(device.id.to_string()), kind: KeyKind::ToolKey },
                     None,
@@ -302,6 +293,16 @@ impl KeyringImportPlan {
                 active_epochs.push((id, epoch));
             }
         }
+
+        // A keyring from before a change has the key that was replaced. The
+        // project knows it already, and it does not undo the change.
+        let mut news = Vec::with_capacity(records.len());
+        for record in records {
+            if !is_retired(keys, &record.metadata.id, Some(&record.value))? {
+                news.push(record);
+            }
+        }
+        let records = news;
 
         // Reject disagreements during preview; the transaction repeats the check
         // before committing, so no frontend has to interpret a key conflict itself.

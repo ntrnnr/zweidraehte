@@ -290,8 +290,9 @@ fn loaded_parts(options: DownloadOptions) -> Vec<LoadedPart> {
 /// makes the whole application current. A failed load forgets the digests
 /// of every part it touched, since the device may hold anything there now.
 /// It also keeps the group keys it carried for the group communication it
-/// touched: the device may hold them already, so the rotation guard must
-/// see them as loaded.
+/// touched, since the device may hold them already. Where the device had
+/// another key for the same group address, that one stays on record: until a
+/// load completes, it may have either, and is not done with the change.
 pub(crate) fn record_load(
     record: &mut DeviceProgrammingRecord,
     address: IndividualAddress,
@@ -309,10 +310,14 @@ pub(crate) fn record_load(
         };
     }
 
-    if !completed && options.intersects(DownloadOptions::GROUP_COMMUNICATION | DownloadOptions::FULL_APPLICATION) {
+    let writes_group_keys =
+        options.intersects(DownloadOptions::GROUP_COMMUNICATION | DownloadOptions::FULL_APPLICATION);
+
+    if !completed && writes_group_keys {
         for exposed in credentials.iter().filter(|credential| credential.id.kind == KeyKind::GroupKey) {
-            record.loaded_credentials.retain(|old| old.id != exposed.id);
-            record.loaded_credentials.push(exposed.clone());
+            if record.loaded_credentials.iter().all(|old| old.id != exposed.id) {
+                record.loaded_credentials.push(exposed.clone());
+            }
         }
 
         // Commitments stay ordered by key, as every record keeps them.
@@ -329,7 +334,17 @@ pub(crate) fn record_load(
             record.loaded_builds.insert(LoadedPart::Application, *application);
         }
 
-        record.loaded_credentials = credentials;
+        // Parameters alone leave the group keys in the device as they are, which
+        // need not be those of the project any more.
+        let is_group_key = |credential: &CredentialCommitment| credential.id.kind == KeyKind::GroupKey;
+        let kept: Vec<_> = record.loaded_credentials.drain(..).filter(is_group_key).collect();
+
+        record.loaded_credentials = if writes_group_keys {
+            credentials
+        } else {
+            credentials.into_iter().filter(|credential| !is_group_key(credential)).chain(kept).collect()
+        };
+        record.loaded_credentials.sort_by(|a, b| a.id.cmp(&b.id));
     }
 }
 
@@ -470,17 +485,31 @@ mod tests {
         let blind = commitment(KeyKind::GroupKey, KeyScope::Group("blind".into()), 2);
         let tool = commitment(KeyKind::ToolKey, KeyScope::Device("relay".into()), 3);
         let mut record = loaded();
-        record.loaded_credentials = vec![commitment(KeyKind::GroupKey, KeyScope::Group("light".into()), 9)];
+        let old_light = commitment(KeyKind::GroupKey, KeyScope::Group("light".into()), 9);
+        record.loaded_credentials = vec![old_light.clone()];
 
         // Parameters alone write no group keys.
-        let carried = vec![light.clone(), blind.clone(), tool];
+        let carried = vec![light.clone(), blind.clone(), tool.clone()];
         record_load(&mut record, ADDRESS, DownloadOptions::PARAMETERS, false, &digests(1, 1, 1), carried.clone());
 
         assert_eq!(record.loaded_credentials[0].commitment, [9; 32]);
 
-        record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, false, &digests(1, 1, 1), carried);
+        // Not even when they are loaded to the end.
+        let carried_again = carried.clone();
+        record_load(&mut record, ADDRESS, DownloadOptions::PARAMETERS, true, &digests(1, 1, 1), carried_again);
+        let mut left = record.loaded_credentials.clone();
+        left.retain(|credential| credential.id.kind == KeyKind::GroupKey);
+        assert_eq!(left, std::slice::from_ref(&old_light));
+        assert!(record.loaded_credentials.contains(&tool));
 
-        assert_eq!(record.loaded_credentials, [blind, light]);
+        let again = carried.clone();
+        record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, false, &digests(1, 1, 1), again);
+        let mut left = record.loaded_credentials.clone();
+        left.retain(|credential| credential.id.kind == KeyKind::GroupKey);
+        assert_eq!(left, [blind, old_light], "it may still have the old one");
+
+        record_load(&mut record, ADDRESS, DownloadOptions::GROUP_COMMUNICATION, true, &digests(1, 1, 1), carried);
+        assert!(record.loaded_credentials.contains(&light), "now it has the new one");
     }
 
     #[test]

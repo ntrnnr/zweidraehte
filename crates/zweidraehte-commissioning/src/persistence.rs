@@ -117,26 +117,42 @@ pub(super) fn record_outcome(
     store.store_device_images(&device, &images)?;
     store.record(event)?;
 
-    forget_replaced_tool_keys(&mut store, &device, loaded_key)
+    forget_replaced_keys(&mut store, &device, loaded_key)
 }
 
-/// Forget the tool keys that were replaced, once `device` is on record with the
-/// one that the project has now. That it holds this one does not depend on how
-/// the rest of the load went.
+/// Forget the keys that were replaced and that no device holds any more, now
+/// that `device` was loaded.
 ///
-/// It comes after the record: a record that names a key nobody has would lock
-/// the project out of the device.
-fn forget_replaced_tool_keys(
+/// That it holds the project's tool key does not depend on how the rest of the
+/// load went. This comes after the record: one that names a tool key nobody has
+/// would lock the project out of the device.
+fn forget_replaced_keys(
     store: &mut zweidraehte_project::ProjectWriter,
     device: &str,
     loaded_key: LoadedKeyRecord,
 ) -> Result<()> {
-    let LoadedKeyRecord::Key { fingerprint } = loaded_key else { return Ok(()) };
-    let Some(mut keys) = store.keys_mut() else { return Ok(()) };
+    let mut done = Vec::new();
 
-    let id = KeyId { scope: KeyScope::Device(device.to_owned()), kind: KeyKind::ToolKey };
-    if keys.read(&id, None)?.is_some_and(|current| current.metadata.fingerprint == fingerprint) {
-        keys.forget_retired_tool_keys(device)?;
+    for id in store.keys().map(|keys| keys.replaced()).transpose()?.unwrap_or_default() {
+        let is_open = match &id.scope {
+            KeyScope::Group(net) => !store.devices_with_other_group_key(net)?.is_empty(),
+            KeyScope::Device(owner) if owner == device => {
+                let current = store.keys().map(|keys| keys.read(&id, None)).transpose()?.flatten();
+                let current = current.map(|key| LoadedKeyRecord::Key { fingerprint: key.metadata.fingerprint });
+
+                current != Some(loaded_key)
+            }
+            // It is up to the load of that device.
+            _ => true,
+        };
+
+        if !is_open {
+            done.push(id);
+        }
+    }
+
+    if let Some(mut keys) = store.keys_mut() {
+        keys.forget_retired(&done)?;
     }
 
     Ok(())

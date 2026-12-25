@@ -5,8 +5,9 @@ use std::fs;
 
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
-    AuthoredProject, IpServiceSecurity, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts,
-    SegmentRef,
+    AuthoredProject, CredentialCommitment, DeviceProgrammingRecord, IpServiceSecurity, KeyEpoch, KeyKind,
+    KeyMaterialSource, NetId, NetSecurityPolicy, ObjectFlagOverrides, ObjectPriority, ObjectTexts, ProjectEvent,
+    ProjectStore, SegmentRef,
 };
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
@@ -337,6 +338,55 @@ fn a_project_without_a_key_store_gets_one_with_its_first_key() {
     assert_eq!(editor.stored_keys(std::slice::from_ref(&key)).expect("there is no file"), [None]);
     editor.persist_key(&key, "0000BEEF").expect("the store is made");
     assert!(editor.stored_keys(&[key]).expect("the keys read")[0].is_some());
+}
+
+/// Whoever has a group key is known before it is changed, and afterwards who
+/// still has the previous one.
+#[test]
+fn new_group_keys_name_everybody_who_needs_them() {
+    let (_directory, mut editor) = bench();
+    let lights: NetId = NetId::new("lights").expect("literal is an identifier");
+    let nets = BTreeSet::from([lights.clone()]);
+    let key = EditableKey::GroupKey { net: lights, epoch: KeyEpoch(1) };
+    editor.save(None).expect("the save makes the keys");
+    let stored = |editor: &ProjectEditor| {
+        let stored = editor.stored_keys(std::slice::from_ref(&key)).expect("the keys read").remove(0);
+        stored.expect("a secured net has a key").text
+    };
+    let before = stored(&editor);
+
+    let holders = editor.group_key_holders(&nets).expect("the project reads");
+    assert_eq!((holders.devices, holders.unprogrammed), (vec![], vec![id("button"), id("relay")]));
+
+    // The button is loaded with the key, and the relay at another address.
+    let store = ProjectStore::open(editor.path()).expect("the project opens");
+    let metadata = store.keys().expect("it has keys").list().expect("they read").into_iter();
+    let commitment = metadata.filter_map(|key| CredentialCommitment::from_metadata(&key));
+    let loaded: Vec<_> = commitment.filter(|loaded| loaded.id.kind == KeyKind::GroupKey).collect();
+    let mut writer = store.into_writer().expect("nobody else writes");
+    writer.begin_mutation().expect("the state can be written");
+    for (device, address) in [("button", [0x11, 10]), ("relay", [0x11, 99])] {
+        let record = DeviceProgrammingRecord {
+            individual_address_loaded: true,
+            individual_address: Some(address),
+            loaded_credentials: loaded.clone(),
+            ..Default::default()
+        };
+        writer.record(ProjectEvent::RecordProgrammingState { device: device.into(), record }).expect("it is recorded");
+    }
+    drop(writer);
+
+    let holders = editor.group_key_holders(&nets).expect("the project reads");
+    assert_eq!((holders.devices, holders.unprogrammed), (vec![id("button")], vec![id("relay")]));
+    assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), []);
+
+    editor.renew_group_keys(&nets).expect("a group key can be changed");
+    assert_ne!(stored(&editor), before);
+    assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), [id("button"), id("relay")]);
+
+    // Neither has to be loaded for the key that it has.
+    editor.replace_key(&key, before.as_str().expect("it is text")).expect("the change is taken back");
+    assert_eq!(editor.devices_with_other_key(&key).expect("the keys read"), []);
 }
 
 #[test]
