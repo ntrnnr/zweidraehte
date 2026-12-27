@@ -96,6 +96,13 @@ fn field<'h>(harness: &'h Harness<'_, App>, text: &str) -> egui_kittest::Node<'h
     field.unwrap_or_else(|| panic!("there is a field {text}"))
 }
 
+/// Fold an outermost field, which also brings those below it into sight.
+fn fold(harness: &mut Harness<'_, App>, text: &str) {
+    let layer = field(harness, text).rect();
+    // The caret in front of it.
+    click_at(harness, egui::pos2(layer.left() + 8.0 + 4.0, layer.center().y));
+}
+
 #[test]
 fn the_list_tells_telegrams_from_what_happened_to_the_connection() {
     let harness = monitor(Theme::Light, [
@@ -153,10 +160,7 @@ fn a_folded_field_stays_folded_with_the_next_telegram() {
     click_entry(&mut harness, "1");
     let all = harness.query_all_by_role(Role::TreeItem).count();
 
-    let layer = field(&harness, "Link layer").rect();
-    // The caret in front of it.
-    let caret = egui::pos2(layer.left() + 8.0 + 4.0, layer.center().y);
-    click_at(&mut harness, caret);
+    fold(&mut harness, "Link layer");
     let folded = harness.query_all_by_role(Role::TreeItem).count();
     assert!(folded < all, "{folded} of {all}");
 
@@ -263,7 +267,7 @@ fn the_monitor_draws_in_both_themes() {
 
     for (theme, language, name) in [(Theme::Light, Language::English, "light"), (Theme::Dark, Language::German, "dark")]
     {
-        let mut harness = monitor(theme, []);
+        let (_project, mut harness) = monitor_with_house(theme);
         set_language(language);
         harness.state().monitor().take(vec![server("Line", false)]);
         record(&mut harness, [
@@ -272,14 +276,99 @@ fn the_monitor_draws_in_both_themes() {
             raw(&[0xBC, 0x11, 0x05, 0x0A, 0x03, 0xE1, 0x00, 0x81, 0x38]),
             raw(&[0xCC]),
             Event::FramesLost(None),
+            kitchen_light(&[0x81]),
+            kitchen_light(&[0x80, 0x0C, 0x33]),
             raw(&[0xBC, 0x11, 0x05, 0x0A, 0x03, 0xE1, 0x00, 0x81, 0x00]),
             Event::Disconnected(Arc::new(BusError::Disconnected)),
         ]);
-        click_entry(&mut harness, "2");
+        click_entry(&mut harness, "6");
         field(&harness, "Priority").click();
         harness.run();
 
         let picture = harness.render().expect("the adapter draws");
         picture.save(directory.join(format!("monitor-{name}.png"))).expect("the directory can be written to");
     }
+}
+
+// ================================================================================
+// Names and values
+// ================================================================================
+
+const READABLE_TYPES: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1"><DatapointTypes>
+  <DatapointType Id="DPT-1" Number="1" SizeInBit="1" Text="1-bit"><DatapointSubtypes>
+    <DatapointSubtype Id="DPST-1-1" Number="1" Name="DPT_Switch" Text="switch">
+      <Format><Bit Id="F-1" Cleared="Off" Set="On"/></Format>
+    </DatapointSubtype>
+  </DatapointSubtypes></DatapointType>
+</DatapointTypes></MasterData></KNX>"#;
+
+/// `A_GroupValue_Write` to the kitchen light, from the button in the kitchen.
+fn kitchen_light(value: &[u8]) -> Event {
+    let header = [0x29, 0x00, 0xBC, 0xE0, 0x11, 0x0A, 0x08, 0x01, value.len() as u8, 0x00];
+
+    Event::Frame(Frame::new([&header, value].concat(), Some(BusMedium::Tp1)))
+}
+
+/// The monitor beside the open house, whose data types can be read.
+fn monitor_with_house<'a>(theme: Theme) -> (Project, Harness<'a, App>) {
+    let project = house(0);
+    fs::write(project.path.with_file_name("types.xml"), READABLE_TYPES).expect("a new file can be written");
+    let mut harness = window(theme, Some(&project));
+    wait_for_types(&mut harness);
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+
+    (project, harness)
+}
+
+/// The rows of the monitor. The main window behind it has rows as well.
+fn telegrams(harness: &Harness<'_, App>) -> Vec<String> {
+    rows(harness).into_iter().filter(|row| row.contains("A_GroupValue_Write")).collect()
+}
+
+#[test]
+fn the_open_project_gives_names_and_data_types() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [
+        kitchen_light(&[0x81]),
+        // Longer than the data type, and from and to somebody unknown.
+        kitchen_light(&[0x80, 0x0C, 0x33]),
+        switch(1),
+    ]);
+
+    assert_eq!(telegrams(&harness), [
+        "1 1.1.10 Kitchen button 1/0/1 Kitchen light A_GroupValue_Write On",
+        "2 1.1.10 Kitchen button 1/0/1 Kitchen light A_GroupValue_Write The value does not fit the data type",
+        "3 1.1.5 1/2/3 A_GroupValue_Write 01",
+    ]);
+
+    click_entry(&mut harness, "1");
+    field(&harness, "Source: 1.1.10 Kitchen button");
+    field(&harness, "Destination: 1/0/1 Kitchen light");
+    fold(&mut harness, "Link layer");
+    field(&harness, "Value: On");
+    field(&harness, "Data type: 1.001");
+}
+
+#[test]
+fn an_edit_and_the_choice_of_no_project_change_what_is_shown() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [kitchen_light(&[0x80])]);
+    click_entry(&mut harness, "1");
+
+    // Not saved, and there at once: in the list and in the selected telegram.
+    let net = "kitchen_light".parse().expect("literal is an identifier");
+    harness.state_mut().editor_mut().rename_net(&net, "Ceiling").expect("the net can be renamed");
+    harness.run();
+    assert_eq!(telegrams(&harness), ["1 1.1.10 Kitchen button 1/0/1 Ceiling A_GroupValue_Write Off"]);
+    field(&harness, "Destination: 1/0/1 Ceiling");
+
+    harness.get_by_label_contains("Names: house").click();
+    harness.run();
+    harness.get_by_label("None").click();
+    harness.run();
+    assert_eq!(telegrams(&harness), ["1 1.1.10 1/0/1 A_GroupValue_Write 00"]);
+    fold(&mut harness, "Link layer");
+    field(&harness, "Value: 0x00");
 }

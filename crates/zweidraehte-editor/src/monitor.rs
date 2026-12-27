@@ -29,8 +29,10 @@ use zweidraehte_client::{
 
 use crate::interface::target_label;
 
+mod directory;
 mod recording;
 
+pub use directory::Directory;
 pub use recording::{Entry, Event, Frame, Recording, Source};
 
 /// How many entries a capture keeps. The oldest go first.

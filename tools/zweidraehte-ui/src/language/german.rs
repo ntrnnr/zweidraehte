@@ -114,6 +114,10 @@ pub const TEXTS: Texts = Texts {
     monitor_start: "Starten",
     monitor_stop: "Anhalten",
     monitor_clear: "Leeren",
+    monitor_names: |project| format!("Namen: {project}"),
+    monitor_names_help: "Das Projekt, aus dem die Namen und Datentypen stammen",
+    monitor_names_automatic: "Aktuelles Projekt",
+    monitor_names_none: "Keine",
     monitor_stopped: "Angehalten",
     monitor_connecting: "Verbindung wird aufgebaut",
     monitor_receiving: "Empfang läuft",
@@ -158,6 +162,7 @@ pub const TEXTS: Texts = Texts {
         FindingKind::Refused => "Die Anfrage wurde abgelehnt".to_owned(),
         FindingKind::ReservedBitsSet => "Reservierte Bits sind gesetzt".to_owned(),
         FindingKind::UndefinedValue => "Der Wert ist nicht definiert".to_owned(),
+        FindingKind::OtherDataType => "Der Wert passt nicht zum Datentyp".to_owned(),
         FindingKind::NotUnderstood => "Der Inhalt ist nicht bekannt".to_owned(),
         // One that was added since is said in the words of the library.
         other => other.to_string(),

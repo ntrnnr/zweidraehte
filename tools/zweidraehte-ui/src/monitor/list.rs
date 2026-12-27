@@ -15,7 +15,7 @@ use zweidraehte_dissect::{Destination, Severity, Value};
 use zweidraehte_editor::error_message;
 use zweidraehte_editor::monitor::{Entry, Event, Recording};
 
-use super::dissect;
+use super::names::Names;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
 
@@ -59,7 +59,7 @@ impl List {
     ///
     /// The list follows its end until it is scrolled up, and again once it is
     /// scrolled down to the end.
-    pub fn show(&mut self, ui: &mut Ui, recording: &Recording) -> Option<u64> {
+    pub fn show(&mut self, ui: &mut Ui, recording: &Recording, names: &Names) -> Option<u64> {
         if recording.is_empty() {
             ui.centered_and_justified(|ui| ui.weak(texts().monitor_empty));
             return None;
@@ -79,7 +79,7 @@ impl List {
             .stick_to_bottom(true)
             .animate_scrolling(false)
             .cell_layout(Layout::left_to_right(Align::Center));
-        for width in [70.0, 100.0, 90.0, 130.0, 230.0] {
+        for width in [70.0, 100.0, 200.0, 220.0, 210.0] {
             table = table.column(Column::initial(width).at_least(30.0).clip(true));
         }
         table = table.column(Column::remainder().at_least(80.0).clip(true));
@@ -114,7 +114,7 @@ impl List {
             body.rows(ROW_HEIGHT, recording.len(), |mut drawn| {
                 let index = drawn.index();
                 let number = recording.dropped() + index as u64;
-                let row = describe(number, recording.get(index).expect("the table has a row for each entry"));
+                let row = describe(number, recording.get(index).expect("the table has a row for each entry"), names);
                 let is_selected = self.selected == Some(number);
                 drawn.set_selected(is_selected);
 
@@ -210,17 +210,18 @@ fn index_of(recording: &Recording, number: u64) -> Option<usize> {
 
 /// The cells of entry `number`: number, time, source, destination, service and
 /// value.
-fn describe(number: u64, entry: &Entry) -> Row {
+fn describe(number: u64, entry: &Entry, names: &Names) -> Row {
     let number = (number + 1).to_string();
     let time = DateTime::<Local>::from(entry.time).format("%H:%M:%S%.3f").to_string();
     let nobody = || (String::new(), String::new());
 
     let ((source, destination), service, value, severity) = match &entry.event {
         Event::Frame(telegram) => {
-            let dissection = dissect(telegram);
+            let dissection = names.dissect(telegram);
             let summary = dissection.summary;
-            let source = summary.source.map(|address| address.to_string()).unwrap_or_default();
-            let destination = summary.destination.map(describe_destination).unwrap_or_default();
+            let source = summary.source.map(|address| names.individual(address)).unwrap_or_default();
+            let destination =
+                summary.destination.map(|destination| describe_destination(destination, names)).unwrap_or_default();
 
             // What is wrong with a telegram matters more than its value, which
             // then may be wrong as well.
@@ -228,7 +229,7 @@ fn describe(number: u64, entry: &Entry) -> Row {
             let worst = worst.filter(|finding| finding.kind.severity() > Severity::Note);
             let value = match worst {
                 Some(finding) => (texts().finding)(&finding.kind),
-                None => summary.value.as_ref().map(describe_value).unwrap_or_default(),
+                None => summary.value_text.or(summary.value.as_ref().map(describe_value)).unwrap_or_default(),
             };
 
             ((source, destination), summary.service.into_owned(), value, worst.map(|finding| finding.kind.severity()))
@@ -249,10 +250,10 @@ fn describe(number: u64, entry: &Entry) -> Row {
     Row { cells: [number, time, source, destination, service, value], severity }
 }
 
-fn describe_destination(destination: Destination) -> String {
+fn describe_destination(destination: Destination, names: &Names) -> String {
     match destination {
-        Destination::Individual(address) => address.to_string(),
-        Destination::Group(address) => address.to_string(),
+        Destination::Individual(address) => names.individual(address),
+        Destination::Group(address) => names.group(address),
         Destination::Broadcast => texts().monitor_broadcast.to_owned(),
         Destination::SystemBroadcast => texts().monitor_system_broadcast.to_owned(),
         Destination::PollGroup(group) => (texts().monitor_poll_group)(group),

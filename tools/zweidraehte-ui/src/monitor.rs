@@ -12,12 +12,13 @@
 //!
 //! It needs no project, and draws itself also while the main window is hidden.
 //!
-//! TODO: Names, data types and keys from a project or a keyring; a filter; and
-//! copying a telegram.
+//! TODO: Keys from a project or a keyring; a filter; and copying a telegram.
 
 mod fields;
 mod list;
+mod names;
 
+use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime};
 
@@ -27,9 +28,9 @@ use eframe::egui::{
 };
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, SecureCredentials};
-use zweidraehte_dissect::{Dissection, Medium, dissect_cemi};
-use zweidraehte_editor::error_message;
+use zweidraehte_dissect::{Dissection, Dissector, Medium, Values};
 use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Frame as Telegram, Recording, capture_target};
+use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
 use crate::icons;
@@ -38,6 +39,7 @@ use crate::logo::window_icon;
 use crate::theme::Palette;
 use fields::Fields;
 use list::List;
+use names::Names;
 
 /// How long an interface in bus monitor mode may deliver nothing before the
 /// window says so, as it looks as if nothing worked.
@@ -64,6 +66,7 @@ struct Monitor {
     credentials: Option<SecureCredentials>,
     credential_form: Option<CredentialForm>,
 
+    names: Names,
     capture: Capture,
     list: List,
     /// The number of the telegram whose fields are shown. It stays when the
@@ -103,6 +106,18 @@ impl MonitorWindow {
     pub fn open(&mut self, context: &Context) {
         if std::mem::replace(&mut self.lock().is_open, true) {
             context.send_viewport_cmd_to(Self::id(), ViewportCommand::Focus);
+        }
+    }
+
+    /// Take names and data types from one of the open `projects`, of which
+    /// `shown` is the one in the main window. This is called with every frame
+    /// of that one.
+    pub fn know<'a>(&self, context: &Context, projects: impl Iterator<Item = &'a Session>, shown: Option<&Path>) {
+        let mut monitor = self.lock();
+
+        if monitor.names.update(projects, shown) {
+            monitor.dissect_again();
+            context.request_repaint_of(Self::id());
         }
     }
 
@@ -162,6 +177,27 @@ impl Monitor {
         self.credential_form = None;
     }
 
+    /// Show the fields of the selected telegram as they are called now.
+    fn dissect_again(&mut self) {
+        let Some((number, _)) = self.fields else { return };
+
+        // One that the recording has dropped stays as it was.
+        if let Some(fields) = self.fields_of(number) {
+            self.fields = Some((number, fields));
+        }
+    }
+
+    /// The fields of entry `number`. `None` if it is no telegram, or gone.
+    fn fields_of(&self, number: u64) -> Option<Fields> {
+        let recording = self.capture.recording();
+        let index = usize::try_from(number.checked_sub(recording.dropped())?).ok()?;
+
+        match &recording.get(index)?.event {
+            Event::Frame(telegram) => Some(Fields::new(self.names.dissect(telegram))),
+            _ => None,
+        }
+    }
+
     fn mode(&self) -> CaptureMode {
         self.mode.unwrap_or(CaptureMode::Telegrams)
     }
@@ -207,7 +243,7 @@ impl Monitor {
         let details = Frame::new().fill(palette.surface);
         Panel::bottom("telegram").resizable(true).default_size(300.0).min_size(120.0).frame(details).show(ui, |ui| {
             match &mut self.fields {
-                Some((_, fields)) => fields.show(ui, &mut self.layout),
+                Some((_, fields)) => fields.show(ui, &mut self.layout, &self.names),
                 None => {
                     ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
                 }
@@ -215,14 +251,9 @@ impl Monitor {
         });
 
         CentralPanel::default().frame(details).show(ui, |ui| {
-            let recording = self.capture.recording();
-            let Some(number) = self.list.show(ui, recording) else { return };
+            let Some(number) = self.list.show(ui, self.capture.recording(), &self.names) else { return };
 
-            let entry = usize::try_from(number - recording.dropped()).ok().and_then(|index| recording.get(index));
-            self.fields = match entry.map(|entry| &entry.event) {
-                Some(Event::Frame(telegram)) => Some((number, Fields::new(dissect(telegram)))),
-                _ => None,
-            };
+            self.fields = self.fields_of(number).map(|fields| (number, fields));
         });
     }
 
@@ -282,6 +313,8 @@ impl Monitor {
                 self.list = List::default();
                 self.fields = None;
             }
+
+            self.names.show_menu(ui);
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let state = match state {
@@ -370,7 +403,7 @@ fn is_router(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { routing: Some(_), .. })
 }
 
-fn dissect(telegram: &Telegram) -> Dissection {
+fn dissect(telegram: &Telegram, values: &impl Values) -> Dissection {
     let medium = match telegram.medium {
         Some(BusMedium::Tp1) => Medium::Tp1,
         Some(BusMedium::Pl110) => Medium::Pl110,
@@ -379,7 +412,7 @@ fn dissect(telegram: &Telegram) -> Dissection {
         _ => Medium::Unknown,
     };
 
-    dissect_cemi(&telegram.octets, medium)
+    Dissector::default().with_values(values).dissect_cemi(&telegram.octets, medium)
 }
 
 #[cfg(test)]

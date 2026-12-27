@@ -9877,6 +9877,7 @@ dependencies = [
  "zip",
  "zweidraehte-client",
  "zweidraehte-commissioning",
+ "zweidraehte-dissect",
  "zweidraehte-download",
  "zweidraehte-ets-files",
  "zweidraehte-project",

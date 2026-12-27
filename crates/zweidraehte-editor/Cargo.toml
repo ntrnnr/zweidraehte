@@ -26,6 +26,7 @@ toml = "1.1.3"
 serde = { workspace = true, features = ["derive"] }
 zweidraehte-util = { version = "0.1.0", path = "../zweidraehte-util", default-features = false, features = ["secrets"] }
 log.workspace = true
+zweidraehte-dissect = { version = "0.1.0", path = "../zweidraehte-dissect" }
 
 [dev-dependencies]
 quickcheck = "1.1.0"

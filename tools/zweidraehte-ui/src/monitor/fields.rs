@@ -11,6 +11,7 @@ use eframe::egui::{
 };
 use zweidraehte_dissect::{Dissection, Field, FieldKey, FieldValue, Severity};
 
+use super::names::Names;
 use crate::hex::Hex;
 use crate::icons;
 use crate::language::texts;
@@ -56,7 +57,7 @@ impl Fields {
         Self { dissection, selected: None, hidden, reveals_field: false, revealed_octet: None }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
+    pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
         let palette = Palette::from_ui(ui);
 
         // As wide as sixteen octets and their letters.
@@ -75,7 +76,7 @@ impl Fields {
                 ui.add(Label::new(RichText::new(text).color(colour)).wrap());
             }
 
-            self.show_tree(ui, layout);
+            self.show_tree(ui, layout, names);
         });
     }
 
@@ -112,7 +113,7 @@ impl Fields {
         rest.iter().fold(&self.dissection.layers[*first], |field, index| &field.children[*index])
     }
 
-    fn show_tree(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
+    fn show_tree(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
         let palette = Palette::from_ui(ui);
         let mut rows = Vec::new();
         collect(&self.dissection.layers, &mut Vec::new(), &|field| !layout.folded.contains(&field.key), &mut rows);
@@ -134,7 +135,7 @@ impl Fields {
                 }
 
                 for row in &rows[in_sight] {
-                    let text = self.text_of(ui, &palette, row.field);
+                    let text = self.text_of(ui, &palette, row.field, names);
                     let spoken = text.text.clone();
                     let galley = ui.painter().layout_job(text);
 
@@ -192,7 +193,7 @@ impl Fields {
 
     /// The bits of the field if it has only some of an octet, its name and its
     /// value.
-    fn text_of(&self, ui: &Ui, palette: &Palette, field: &Field) -> LayoutJob {
+    fn text_of(&self, ui: &Ui, palette: &Palette, field: &Field, names: &Names) -> LayoutJob {
         let body = TextStyle::Body.resolve(ui.style());
         let mut text = LayoutJob::default();
 
@@ -202,10 +203,15 @@ impl Fields {
         }
 
         if field.value == FieldValue::None {
-            text.append(field.label, 0.0, TextFormat::simple(body, palette.text));
+            text.append(&field.label, 0.0, TextFormat::simple(body, palette.text));
         } else {
             text.append(&format!("{}: ", field.label), 0.0, TextFormat::simple(body.clone(), palette.text_weak));
-            text.append(&field.shown_value().to_string(), 0.0, TextFormat::simple(body, palette.text));
+            let value = match field.value {
+                FieldValue::Individual(address) => names.individual(address),
+                FieldValue::Group(address) => names.group(address),
+                _ => field.shown_value().to_string(),
+            };
+            text.append(&value, 0.0, TextFormat::simple(body, palette.text));
         }
 
         text

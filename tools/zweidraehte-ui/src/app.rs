@@ -459,6 +459,11 @@ impl App {
         }
         self.show_running_question(ui);
         self.show_closing_question(ui);
+        let shown = match self.page {
+            Page::Project(index) => Some(self.projects[index].session().editor().path()),
+            _ => None,
+        };
+        self.monitor.know(ui.ctx(), self.projects.iter().map(Workspace::session), shown);
         self.monitor.show(ui.ctx(), self.settings.colour());
 
         let palette = Palette::from_ui(ui);

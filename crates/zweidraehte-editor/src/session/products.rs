@@ -83,6 +83,7 @@ pub(super) struct Products {
     answers: Vec<Receiver<Answer>>,
     /// The newest one read so far.
     vocabulary: Option<Vocabulary>,
+    vocabulary_revision: u64,
     /// Whether the documents named in the settings were read.
     has_read_documents: bool,
     loads: BTreeMap<ProjectDeviceId, Load>,
@@ -201,6 +202,13 @@ impl Session {
         self.products.vocabulary.as_ref().map(Vocabulary::datapoint_types)
     }
 
+    /// Counts up whenever a newer document replaces what
+    /// [`datapoint_types`](Self::datapoint_types) returns, so that a front end
+    /// knows when to derive its views again.
+    pub fn vocabulary_revision(&self) -> u64 {
+        self.products.vocabulary_revision
+    }
+
     /// The types of functions that the building can have, by the same
     /// document. There are none while no document was read.
     pub fn function_types(&self) -> &[FunctionType] {
@@ -305,7 +313,7 @@ impl Session {
     }
 
     fn poll_answers(&mut self) -> bool {
-        let Products { packages, reading, answers, vocabulary, .. } = &mut self.products;
+        let Products { packages, reading, answers, vocabulary, vocabulary_revision, .. } = &mut self.products;
         let mut has_news = false;
 
         answers.retain(|answer| {
@@ -319,6 +327,7 @@ impl Session {
                     Ok(Answer::Vocabulary(found)) => {
                         if vocabulary.as_ref().is_none_or(|known| found.is_newer_than(known)) {
                             *vocabulary = Some(found);
+                            *vocabulary_revision += 1;
                             has_news = true;
                         }
                     }
