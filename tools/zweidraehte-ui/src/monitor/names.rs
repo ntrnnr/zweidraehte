@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use eframe::egui::{Ui, ViewportId};
+use eframe::egui::Ui;
 use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::Dissection;
 use zweidraehte_editor::Session;
@@ -33,27 +33,30 @@ struct Basis {
 #[derive(Default)]
 pub struct Names {
     choice: Choice,
-    /// The projects that are open, by the last frame of the main window.
+    /// The projects that are open.
     projects: Vec<PathBuf>,
     shown_last: Option<PathBuf>,
+    /// The project in front is `shown_last`, and the monitor is a part of it.
+    is_in_project: bool,
     basis: Option<Basis>,
     directory: Directory,
+    revision: u64,
 }
 
 impl Names {
-    /// Look at the open projects, of which `shown` is the one in the main
-    /// window. Returns whether anything is called differently now.
-    pub fn update<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, shown: Option<&Path>) -> bool {
+    /// Look at the open projects, and at the one `in_front`.
+    pub fn update<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
         let path = |session: &&'a Session| session.editor().path();
         let projects: Vec<&Session> = projects.collect();
 
         if !projects.iter().map(path).eq(self.projects.iter().map(PathBuf::as_path)) {
             self.projects = projects.iter().map(|session| path(session).to_owned()).collect();
         }
-        if let Some(shown) = shown
-            && self.shown_last.as_deref() != Some(shown)
+        self.is_in_project = in_front.is_some();
+        if let Some(project) = in_front
+            && self.shown_last.as_deref() != Some(project)
         {
-            self.shown_last = Some(shown.to_owned());
+            self.shown_last = Some(project.to_owned());
         }
 
         // A project that was chosen and closed since has no names to give. They
@@ -65,20 +68,27 @@ impl Names {
             vocabulary: session.vocabulary_revision(),
         });
         if basis == self.basis {
-            return false;
+            return;
         }
 
         self.basis = basis;
         self.directory = source
             .map(|session| Directory::new(session.editor().project(), session.datapoint_types()))
             .unwrap_or_default();
+        self.revision += 1;
+    }
 
-        true
+    /// Counts up whenever something may be called differently.
+    pub fn revision(&self) -> u64 {
+        self.revision
     }
 
     /// The project to take the names from.
     fn source(&self) -> Option<&Path> {
-        match &self.choice {
+        // In a project everything is called as it is there.
+        let choice = if self.is_in_project { &Choice::Automatic } else { &self.choice };
+
+        match choice {
             Choice::None => None,
             Choice::Project(path) => Some(path),
             Choice::Automatic => {
@@ -90,9 +100,10 @@ impl Names {
     }
 
     /// A button that says which project it is, with the others in its menu.
-    /// There is none while there is nothing to choose from.
+    /// There is none where there is nothing to choose: without a project, and
+    /// within one.
     pub fn show_menu(&mut self, ui: &mut Ui) {
-        if self.projects.is_empty() {
+        if self.is_in_project || self.projects.is_empty() {
             return;
         }
 
@@ -112,8 +123,8 @@ impl Names {
         .on_hover_text(texts().monitor_names_help);
 
         if self.choice != before {
-            // The projects are with the main window.
-            ui.ctx().request_repaint_of(ViewportId::ROOT);
+            // The names change with the next frame.
+            ui.ctx().request_repaint();
         }
     }
 

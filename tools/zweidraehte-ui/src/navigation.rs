@@ -20,10 +20,13 @@ pub enum View {
     Trades,
     /// The products that devices can be added of.
     Catalog,
+    /// The traffic on the bus. It is no part of the project, and has no tree.
+    Monitor,
 }
 
 impl View {
-    pub const ALL: [Self; 5] = [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Trades, Self::Catalog];
+    pub const ALL: [Self; 6] =
+        [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Trades, Self::Catalog, Self::Monitor];
 
     pub fn label(self) -> &'static str {
         match self {
@@ -32,6 +35,7 @@ impl View {
             Self::GroupAddresses => texts().group_addresses,
             Self::Trades => texts().trades,
             Self::Catalog => texts().catalog,
+            Self::Monitor => texts().monitor,
         }
     }
 
@@ -42,6 +46,7 @@ impl View {
             Self::GroupAddresses => icons::GROUP_ADDRESSES,
             Self::Trades => icons::TRADE,
             Self::Catalog => icons::CATALOG,
+            Self::Monitor => icons::MONITOR,
         }
     }
 }

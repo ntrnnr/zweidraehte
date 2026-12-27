@@ -60,8 +60,9 @@ impl Fields {
     pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
         let palette = Palette::from_ui(ui);
 
-        // As wide as sixteen octets and their letters.
-        Panel::right("octets").resizable(true).default_size(600.0).min_size(160.0).frame(Frame::new()).show(ui, |ui| {
+        // As wide as sixteen octets and their letters, where there is room.
+        let width = (ui.available_width() * 0.55).min(600.0);
+        Panel::right("octets").resizable(true).default_size(width).min_size(160.0).frame(Frame::new()).show(ui, |ui| {
             self.show_octets(ui, layout);
         });
 

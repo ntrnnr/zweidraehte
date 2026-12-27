@@ -1,5 +1,5 @@
-//! The monitor window. The harness has no second window and draws it inside
-//! of the first one. Nothing here opens an interface or searches for one.
+//! The monitor, in its tab and in a pane of a project. Nothing here opens an
+//! interface or searches for one.
 
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode};
@@ -47,7 +47,7 @@ fn monitor<'a>(theme: Theme, events: impl IntoIterator<Item = Event>) -> Harness
 }
 
 fn record(harness: &mut Harness<'_, App>, events: impl IntoIterator<Item = Event>) {
-    harness.state().monitor().record(events);
+    harness.state_mut().monitor_mut().record(events);
     // Where a new row is, is known only in the frame after its first one.
     harness.run_steps(2);
     harness.run();
@@ -191,12 +191,31 @@ fn the_list_follows_its_end_until_it_is_scrolled_up() {
     assert!(rows(&harness).last().expect("there are rows").starts_with("203 "));
 }
 
+#[test]
+fn a_view_that_is_opened_later_starts_at_the_end() {
+    let mut harness = window(Theme::Light, None);
+    record(&mut harness, (0..200).map(|_| switch(0)));
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(2);
+    harness.run();
+    assert!(rows(&harness).last().expect("there are rows").starts_with("200 "));
+
+    // It goes on following, also what came while another tab was in front.
+    harness.get_by_role_and_label(Role::Tab, "Settings").click();
+    harness.run();
+    record(&mut harness, (0..50).map(|_| switch(0)));
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(2);
+    harness.run();
+    assert!(rows(&harness).last().expect("there are rows").starts_with("250 "));
+}
+
 /// The oldest entries go from the front of the list. Whoever reads further
 /// down does not lose the place.
 #[test]
 fn rows_in_sight_stay_when_older_ones_are_dropped() {
     let mut harness = window(Theme::Light, None);
-    harness.state().monitor().limit(100);
+    harness.state_mut().monitor_mut().limit(100);
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run();
     record(&mut harness, (0..100).map(|_| switch(0)));
@@ -223,7 +242,7 @@ fn a_secured_interface_asks_for_its_password() {
     let start = format!("{} Start", icons::RUNNING);
     assert!(harness.get_by_role_and_label(Role::Button, &start).accesskit_node().is_disabled());
 
-    harness.state().monitor().take(vec![server("Secured server", true)]);
+    harness.state_mut().find(vec![server("Secured server", true)]);
     harness.get_by_label_contains("Choose an interface").click();
     harness.run_steps(20);
     harness.get_by_label_contains("Secured server").click();
@@ -247,7 +266,7 @@ fn a_router_is_not_expected_to_have_bus_monitor_mode() {
         *routing = Some("224.0.23.12".parse().expect("literal is an address"));
     }
 
-    harness.state().monitor().take(vec![router]);
+    harness.state_mut().find(vec![router]);
     harness.get_by_label_contains("Choose an interface").click();
     harness.run_steps(20);
     harness.get_by_label_contains("Line router").click();
@@ -269,7 +288,7 @@ fn the_monitor_draws_in_both_themes() {
     {
         let (_project, mut harness) = monitor_with_house(theme);
         set_language(language);
-        harness.state().monitor().take(vec![server("Line", false)]);
+        harness.state_mut().find(vec![server("Line", false)]);
         record(&mut harness, [
             Event::Connected(Source::new("KNX/IP tunnel 192.0.2.1:3671", CaptureMode::BusMonitor)),
             switch(1),
@@ -287,6 +306,16 @@ fn the_monitor_draws_in_both_themes() {
 
         let picture = harness.render().expect("the adapter draws");
         picture.save(directory.join(format!("monitor-{name}.png"))).expect("the directory can be written to");
+
+        harness.get_by_role_and_label(Role::Tab, "house").click();
+        harness.run();
+        press(&mut harness, &(texts().view_named)(texts().buildings));
+        harness.get_all_by_label_contains("Monitor").last().expect("the menu is open").click();
+        harness.run_steps(3);
+        harness.run();
+        click_entry(&mut harness, "6");
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-pane-{name}.png"))).expect("the directory can be written to");
     }
 }
 
@@ -322,7 +351,6 @@ fn monitor_with_house<'a>(theme: Theme) -> (Project, Harness<'a, App>) {
     (project, harness)
 }
 
-/// The rows of the monitor. The main window behind it has rows as well.
 fn telegrams(harness: &Harness<'_, App>) -> Vec<String> {
     rows(harness).into_iter().filter(|row| row.contains("A_GroupValue_Write")).collect()
 }
@@ -371,4 +399,61 @@ fn an_edit_and_the_choice_of_no_project_change_what_is_shown() {
     assert_eq!(telegrams(&harness), ["1 1.1.10 1/0/1 A_GroupValue_Write 00"]);
     fold(&mut harness, "Link layer");
     field(&harness, "Value: 0x00");
+}
+
+/// Show the monitor in the upper pane of the project in front.
+fn show_in_pane(harness: &mut Harness<'_, App>) {
+    press(harness, "View: Buildings");
+    harness.get_all_by_label_contains("Monitor").last().expect("the menu is open").click();
+    harness.run();
+}
+
+#[test]
+fn a_pane_of_a_project_shows_the_same_recording() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    show_in_pane(&mut harness);
+    record(&mut harness, [kitchen_light(&[0x81])]);
+
+    // The other pane is still there, and can be told apart by its view.
+    let line = "1 1.1.10 Kitchen button 1/0/1 Kitchen light A_GroupValue_Write 01";
+    assert_eq!(telegrams(&harness), [line]);
+    harness.get_by_label("View: Group addresses");
+    assert!(harness.query_by_label_contains("Names: ").is_none(), "they are those of the project");
+    click_entry(&mut harness, "1");
+    assert!(harness.query_by_label_contains("Select a telegram").is_none());
+
+    // The tab has the telegram as well, and a selection of its own.
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(2);
+    harness.run();
+    assert_eq!(telegrams(&harness), [line]);
+    harness.get_by_label_contains("Select a telegram");
+
+    // What is chosen there means nothing to the project.
+    harness.get_by_label_contains("Names: house").click();
+    harness.run();
+    harness.get_by_label("None").click();
+    harness.run();
+    assert_eq!(telegrams(&harness), ["1 1.1.10 1/0/1 A_GroupValue_Write 01"]);
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run_steps(2);
+    harness.run();
+    assert_eq!(telegrams(&harness), [line]);
+
+    // Cleared in one place, it is gone in the other.
+    harness.get_by_label_contains("Clear").click();
+    harness.run();
+    assert!(telegrams(&harness).is_empty());
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    assert!(telegrams(&harness).is_empty());
+
+    // The pane can be split, closed and given another view like any other.
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    press(&mut harness, "View: Monitor");
+    harness.get_all_by_label_contains("Topology").last().expect("the menu is open").click();
+    harness.run();
+    harness.get_by_label("View: Topology");
 }

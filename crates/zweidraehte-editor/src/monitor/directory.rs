@@ -11,7 +11,8 @@ use zweidraehte_project::{AuthoredProject, Labels};
 /// The names of a project by their addresses, and how to read the values of
 /// its group addresses.
 ///
-/// This is a copy: the window of the monitor draws itself without the project.
+/// It is made once for each state of the project, since a list looks up every
+/// address it shows with every frame.
 ///
 /// TODO: Keys, also those of a keyring file.
 #[derive(Debug, Clone, Default)]

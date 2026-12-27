@@ -2,7 +2,7 @@
 //! in both themes, and drawn into a picture.
 
 use std::collections::BTreeSet;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -393,22 +393,25 @@ fn panes_split_again_and_again_and_close() {
         harness.get_by_role_and_label(Role::Button, &format!("View: {view}"));
     }
 
-    // The fifth view comes with the next split. With every view on screen, the
+    // The other views come with the next splits. With every view on screen, the
     // one after that shows the same place twice.
-    for (count, button) in [(5, "Split pane below"), (6, "Split pane to the right")] {
-        let buttons: Vec<_> = harness.get_all_by_role_and_label(Role::Button, button).collect();
+    harness.set_size(egui::vec2(1920.0, 1200.0));
+    harness.run();
+    for count in 5..=7 {
+        let buttons: Vec<_> = harness.get_all_by_label_contains("Split pane ").collect();
         let has_room = |button: &&egui_kittest::Node<'_>| !button.accesskit_node().is_disabled();
         buttons.iter().find(has_room).expect("one of them is large enough").click();
         drop(buttons);
         harness.run();
         assert_eq!(open_panes(&harness), count);
-        assert_eq!(harness.query_all_by_label("View: Catalog").count(), 1);
+        let views: HashSet<_> =
+            harness.query_all_by_label_contains("View: ").filter_map(|view| view.accesskit_node().label()).collect();
+        assert_eq!(views.len(), count.min(6));
     }
-    assert_eq!(harness.query_all_by_label_contains("View: ").count(), 6);
 
-    harness.get_all_by_role_and_label(Role::Button, "Close pane").next().expect("there are six").click();
+    harness.get_all_by_role_and_label(Role::Button, "Close pane").next().expect("there are seven").click();
     harness.run();
-    assert_eq!(open_panes(&harness), 5);
+    assert_eq!(open_panes(&harness), 6);
 
     harness.get_by_label_contains("Split view").click();
     harness.run();

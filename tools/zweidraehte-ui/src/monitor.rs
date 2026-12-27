@@ -1,4 +1,4 @@
-//! The window that shows the traffic an interface sees.
+//! The traffic an interface sees.
 //!
 //! ```text
 //! +--------------------------------------------------+
@@ -10,22 +10,22 @@
 //! +------------------------------+-------------------+
 //! ```
 //!
-//! It needs no project, and draws itself also while the main window is hidden.
+//! It has a tab of its own, which needs no project, and is one of the views
+//! that a pane of a project can show.
 //!
 //! TODO: Keys from a project or a keyring; a filter; and copying a telegram.
+//! A tab that can be dragged out into a window.
 
 mod fields;
 mod list;
 mod names;
 
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::{
-    Align, Button, CentralPanel, Color32, Context, Frame, Label, Layout, Panel, RichText, Ui, ViewportBuilder,
-    ViewportCommand, ViewportId,
-};
+use eframe::egui::{Button, CentralPanel, Context, Frame, Label, Panel, RadioButton, RichText, Ui, ViewportId};
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, SecureCredentials};
 use zweidraehte_dissect::{Dissection, Dissector, Medium, Values};
@@ -35,32 +35,24 @@ use zweidraehte_editor::{Session, error_message};
 use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
 use crate::icons;
 use crate::language::texts;
-use crate::logo::window_icon;
 use crate::theme::Palette;
 use fields::Fields;
 use list::List;
 use names::Names;
 
 /// How long an interface in bus monitor mode may deliver nothing before the
-/// window says so, as it looks as if nothing worked.
+/// monitor says so, as it looks as if nothing worked.
 const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
-/// The monitor and the window it is in.
+/// How often to look what was recorded while no monitor is in sight.
+const HIDDEN_POLL: Duration = Duration::from_secs(1);
+
+/// The one recording there is, and what is recorded.
 ///
-/// It is shared with the function that draws the window, which is called
-/// whenever that one has something to draw, and not only with the main window.
+/// It goes on until it is stopped, whatever the window shows. An interface can
+/// only be listened to once, so every [`MonitorView`] shows the same.
 #[derive(Default)]
-pub struct MonitorWindow {
-    monitor: Arc<Mutex<Monitor>>,
-}
-
-#[derive(Default)]
-struct Monitor {
-    is_open: bool,
-    /// Whether to look for interfaces. Not in a test, which asks no network.
-    may_search: bool,
-    interfaces: Interfaces,
-
+pub struct Monitor {
     interface: Option<FoundInterface>,
     mode: Option<CaptureMode>,
     credentials: Option<SecureCredentials>,
@@ -68,123 +60,59 @@ struct Monitor {
 
     names: Names,
     capture: Capture,
+    /// How often the recording was cleared, for the views to notice.
+    clears: u64,
+
+    /// Whether a view was drawn since the last poll.
+    was_drawn: bool,
+    /// The same for the thread, which draws the window anew at once only if
+    /// that shows something.
+    is_in_sight: Arc<AtomicBool>,
+}
+
+/// A place that shows the recording: the tab of the monitor, or a pane of a
+/// project. Each has a selected telegram and a scroll position of its own.
+#[derive(Default)]
+pub struct MonitorView {
     list: List,
     /// The number of the telegram whose fields are shown. It stays when the
     /// recording has dropped it.
     fields: Option<(u64, Fields)>,
     /// How the fields look, over all telegrams.
     layout: fields::FieldLayout,
+    /// What of the monitor this was drawn with.
+    clears: u64,
+    names_revision: u64,
 }
 
-impl MonitorWindow {
-    fn id() -> ViewportId {
-        ViewportId::from_hash_of("monitor")
+impl Monitor {
+    /// Take what was recorded. This is called with every frame of the window.
+    pub fn poll(&mut self) {
+        self.capture.poll();
+
+        let was_drawn = std::mem::take(&mut self.was_drawn);
+        self.is_in_sight.store(was_drawn, Ordering::Relaxed);
     }
 
-    fn lock(&self) -> MutexGuard<'_, Monitor> {
-        self.monitor.lock().expect("one thread draws all windows")
+    /// Take names and data types from one of the open `projects`. The one that
+    /// is `in_front` gives its own to the monitor in it.
+    pub fn know<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
+        self.names.update(projects, in_front);
     }
 
-    /// Look for interfaces as soon as the window is open.
-    pub fn may_search(&mut self) {
-        self.lock().may_search = true;
-    }
-
-    /// Forget everything, and wait until the interface is given back.
-    ///
-    /// Dropping the window would not do: egui keeps the function that draws it,
-    /// which has a share of the monitor.
-    pub fn end(&mut self) {
-        *self.lock() = Monitor::default();
-    }
-
-    pub fn is_open(&self) -> bool {
-        self.lock().is_open
-    }
-
-    /// Open the window, or bring it to the front.
-    pub fn open(&mut self, context: &Context) {
-        if std::mem::replace(&mut self.lock().is_open, true) {
-            context.send_viewport_cmd_to(Self::id(), ViewportCommand::Focus);
-        }
-    }
-
-    /// Take names and data types from one of the open `projects`, of which
-    /// `shown` is the one in the main window. This is called with every frame
-    /// of that one.
-    pub fn know<'a>(&self, context: &Context, projects: impl Iterator<Item = &'a Session>, shown: Option<&Path>) {
-        let mut monitor = self.lock();
-
-        if monitor.names.update(projects, shown) {
-            monitor.dissect_again();
-            context.request_repaint_of(Self::id());
-        }
-    }
-
-    /// Keep the window there while it is open. This has to be called with
-    /// every frame of the main window.
-    pub fn show(&self, context: &Context, colour: Color32) {
-        if !self.is_open() {
-            return;
-        }
-
-        let builder = ViewportBuilder::default()
-            .with_app_id("zweidraehte-ui")
-            .with_title(texts().monitor)
-            .with_icon(window_icon(colour))
-            .with_inner_size([1100.0, 760.0])
-            .with_min_inner_size([720.0, 420.0]);
-        let monitor = self.monitor.clone();
-
-        context.show_viewport_deferred(Self::id(), builder, move |ui, _| {
-            let mut monitor = monitor.lock().expect("one thread draws all windows");
-            monitor.show(ui);
-
-            if ui.input(|input| input.viewport().close_requested()) {
-                monitor.close();
-                // Only the main window can take this one away.
-                ui.ctx().request_repaint_of(ViewportId::ROOT);
-            }
-        });
-    }
-
-    /// Have found `interfaces`, as if by a search.
-    #[cfg(test)]
-    pub fn take(&self, interfaces: Vec<FoundInterface>) {
-        self.lock().interfaces.take(interfaces);
+    pub fn is_running(&self) -> bool {
+        self.capture.state().is_running()
     }
 
     /// Record `events`, as if an interface had delivered them.
     #[cfg(test)]
     pub fn record(&self, events: impl IntoIterator<Item = Event>) {
-        let monitor = self.lock();
-        events.into_iter().for_each(|event| monitor.capture.record(event));
+        events.into_iter().for_each(|event| self.capture.record(event));
     }
 
     #[cfg(test)]
-    pub fn limit(&self, limit: usize) {
-        self.lock().capture = Capture::with_limit(limit);
-    }
-}
-
-impl Monitor {
-    /// Give the interface back and search no longer. What was recorded is
-    /// there again when the window is opened the next time.
-    fn close(&mut self) {
-        self.is_open = false;
-        self.capture.stop();
-        self.interfaces = Interfaces::default();
-        self.credential_form = None;
-    }
-
-    /// Show the fields of the selected telegram as they are called now.
-    fn dissect_again(&mut self) {
-        let Some((number, _)) = self.fields else { return };
-
-        // One that the recording has dropped stays as it was.
-        if let Some(fields) = self.fields_of(number) {
-            self.fields = Some((number, fields));
-        }
+    pub fn limit(&mut self, limit: usize) {
+        self.capture = Capture::with_limit(limit);
     }
 
     /// The fields of entry `number`. `None` if it is no telegram, or gone.
@@ -219,31 +147,39 @@ impl Monitor {
             return;
         };
 
-        let (context, window) = (context.clone(), context.viewport_id());
-        self.capture.start(target, self.mode(), move || context.request_repaint_of(window));
+        let (context, is_in_sight) = (context.clone(), self.is_in_sight.clone());
+        self.capture.start(target, self.mode(), move || {
+            // The thread is in no window, so it has to name the one it means.
+            if is_in_sight.load(Ordering::Relaxed) {
+                context.request_repaint_of(ViewportId::ROOT);
+            } else {
+                context.request_repaint_after_for(HIDDEN_POLL, ViewportId::ROOT);
+            }
+        });
     }
 
     // ================================================================================
     // Drawing
     // ================================================================================
 
-    fn show(&mut self, ui: &mut Ui) {
-        if self.may_search {
-            self.interfaces.start(ui.ctx());
-        }
-        self.interfaces.poll();
-        self.capture.poll();
-        self.show_credential_form(ui);
+    /// Draw the monitor with what `view` shows of it.
+    pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) {
+        self.was_drawn = true;
+        self.is_in_sight.store(true, Ordering::Relaxed);
+        let size = ui.available_size();
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.panel).inner_margin(8);
-        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui));
+        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces));
         self.show_notice(ui);
+        view.follow(self);
 
+        // A pane of a project may be low.
         let details = Frame::new().fill(palette.surface);
-        Panel::bottom("telegram").resizable(true).default_size(300.0).min_size(120.0).frame(details).show(ui, |ui| {
-            match &mut self.fields {
-                Some((_, fields)) => fields.show(ui, &mut self.layout, &self.names),
+        let height = (size.y * 0.4).clamp(80.0, 300.0);
+        Panel::bottom("telegram").resizable(true).default_size(height).min_size(60.0).frame(details).show(ui, |ui| {
+            match &mut view.fields {
+                Some((_, fields)) => fields.show(ui, &mut view.layout, &self.names),
                 None => {
                     ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
                 }
@@ -251,13 +187,20 @@ impl Monitor {
         });
 
         CentralPanel::default().frame(details).show(ui, |ui| {
-            let Some(number) = self.list.show(ui, self.capture.recording(), &self.names) else { return };
+            let Some(number) = view.list.show(ui, self.capture.recording(), &self.names) else { return };
 
-            self.fields = self.fields_of(number).map(|fields| (number, fields));
+            view.fields = self.fields_of(number).map(|fields| (number, fields));
         });
     }
 
-    fn show_credential_form(&mut self, ui: &Ui) {
+    /// Whether [`show_dialog`](Self::show_dialog) has something to ask.
+    pub fn has_dialog(&self) -> bool {
+        self.credential_form.is_some()
+    }
+
+    /// Ask for what it takes to get into the interface. There is one dialog,
+    /// however many views there are.
+    pub fn show_dialog(&mut self, ui: &Ui) {
         let Some(mut form) = self.credential_form.take() else { return };
 
         match form.show(ui) {
@@ -270,29 +213,30 @@ impl Monitor {
         }
     }
 
-    fn show_bar(&mut self, ui: &mut Ui) {
+    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         let palette = Palette::from_ui(ui);
         let state = self.capture.state();
 
-        ui.horizontal(|ui| {
+        // A narrow pane needs several lines for it.
+        ui.horizontal_wrapped(|ui| {
             // What is listened to does not change under the recording.
-            ui.add_enabled_ui(!state.is_running(), |ui| {
-                if let Some(chosen) = self.interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
+            let can_choose = !state.is_running();
+            ui.add_enabled_ui(can_choose, |ui| {
+                if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
                     self.interface = Some(chosen);
                     self.credentials = None;
                 }
-                ui.separator();
-
-                for (mode, name, help) in [
-                    (CaptureMode::Telegrams, texts().monitor_telegrams, texts().monitor_telegrams_help),
-                    (CaptureMode::BusMonitor, texts().monitor_bus, texts().monitor_bus_help),
-                ] {
-                    if ui.radio(self.mode() == mode, name).on_hover_text(help).clicked() {
-                        self.mode = Some(mode);
-                    }
-                }
             });
-            ui.separator();
+
+            for (mode, name, help) in [
+                (CaptureMode::Telegrams, texts().monitor_telegrams, texts().monitor_telegrams_help),
+                (CaptureMode::BusMonitor, texts().monitor_bus, texts().monitor_bus_help),
+            ] {
+                let choice = ui.add_enabled(can_choose, RadioButton::new(self.mode() == mode, name));
+                if choice.on_hover_text(help).clicked() {
+                    self.mode = Some(mode);
+                }
+            }
 
             if state.is_running() {
                 let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
@@ -310,25 +254,21 @@ impl Monitor {
             let clear = Button::new(format!("{} {}", icons::DELETE, texts().monitor_clear));
             if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
                 self.capture.clear();
-                self.list = List::default();
-                self.fields = None;
+                self.clears += 1;
             }
 
             self.names.show_menu(ui);
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let state = match state {
-                    CaptureState::Connecting => texts().monitor_connecting,
-                    CaptureState::Receiving => texts().monitor_receiving,
-                    CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
-                    CaptureState::Stopping => texts().monitor_stopping,
-                    _ => texts().monitor_stopped,
-                };
-                let recording = self.capture.recording();
-                let count = (texts().monitor_count)(recording.len(), recording.dropped());
-
-                ui.add(Label::new(RichText::new(format!("{state} · {count}")).color(palette.text_weak)).truncate());
-            });
+            let state = match state {
+                CaptureState::Connecting => texts().monitor_connecting,
+                CaptureState::Receiving => texts().monitor_receiving,
+                CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
+                CaptureState::Stopping => texts().monitor_stopping,
+                _ => texts().monitor_stopped,
+            };
+            let recording = self.capture.recording();
+            let count = (texts().monitor_count)(recording.len(), recording.dropped());
+            ui.label(RichText::new(format!("{state} · {count}")).color(palette.text_weak));
         });
     }
 
@@ -385,6 +325,26 @@ impl Monitor {
                 self.start(ui.ctx());
             }
         });
+    }
+}
+
+impl MonitorView {
+    /// Catch up with what happened to `monitor`, maybe in another view.
+    fn follow(&mut self, monitor: &Monitor) {
+        if std::mem::replace(&mut self.clears, monitor.clears) != monitor.clears {
+            self.list = List::default();
+            self.fields = None;
+        }
+
+        // The fields as they are called now. Those of a telegram that the
+        // recording has dropped stay as they were.
+        let revision = monitor.names.revision();
+        if std::mem::replace(&mut self.names_revision, revision) != revision
+            && let Some((number, _)) = self.fields
+            && let Some(fields) = monitor.fields_of(number)
+        {
+            self.fields = Some((number, fields));
+        }
     }
 }
 

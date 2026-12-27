@@ -75,8 +75,6 @@ pub const RUNNING: &str = regular::PLAY;
 pub const ASKS: &str = regular::HAND_POINTING;
 pub const SUCCEEDED: &str = regular::CHECK_CIRCLE;
 
-pub const MONITOR: &str = regular::PULSE;
-
 pub const FOLLOW_SYSTEM: &str = regular::CIRCLE_HALF;
 pub const LIGHT: &str = regular::SUN;
 pub const DARK: &str = regular::MOON;
@@ -115,6 +113,7 @@ pub const PROJECT: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
 pub const BUILDINGS: Icon = Icon::filled(fill::BUILDINGS, Tint::Slate);
 pub const TOPOLOGY: Icon = Icon::outline(regular::TREE_STRUCTURE, Tint::Blue);
 pub const GROUP_ADDRESSES: Icon = Icon::outline(regular::SQUARES_FOUR, Tint::Blue);
+pub const MONITOR: Icon = Icon::outline(regular::PULSE, Tint::Green);
 pub const CATALOG: Icon = Icon::filled(fill::BOOK_OPEN, Tint::Brown);
 pub const SEARCH_FOLDER: Icon = Icon::filled(fill::FOLDER, Tint::Amber);
 

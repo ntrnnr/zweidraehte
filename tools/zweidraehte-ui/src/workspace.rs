@@ -35,6 +35,7 @@ use crate::icons::{self, Icon};
 use crate::key_change::{Consequences, secured_nets};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
+use crate::monitor::{Monitor, MonitorView};
 use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
 use crate::operations::{self, Command, CurrentAddressForm, ListAction, OperationsView};
@@ -67,6 +68,8 @@ struct Pane {
     active_tab: usize,
     /// What was entered into the parameters in this frame.
     entered: Vec<Result<Change, String>>,
+    /// What it shows of the monitor, also while it shows something else.
+    monitor: MonitorView,
 }
 
 impl Pane {
@@ -91,6 +94,7 @@ impl Pane {
             tree,
             active_tab: 0,
             entered: Vec::new(),
+            monitor: MonitorView::default(),
             place,
         }
     }
@@ -1548,7 +1552,7 @@ impl Workspace {
     // Drawing
     // ================================================================================
 
-    pub fn show(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
+    pub fn show(&mut self, ui: &mut Ui, interfaces: &mut Interfaces, monitor: &mut Monitor) {
         self.refresh(ui);
 
         let palette = Palette::from_ui(ui);
@@ -1574,12 +1578,15 @@ impl Workspace {
                 .show(ui, |ui| self.show_rail(ui));
         }
 
-        CentralPanel::default().frame(Frame::new().fill(palette.surface)).show(ui, |ui| self.show_panes(ui));
+        CentralPanel::default()
+            .frame(Frame::new().fill(palette.surface))
+            .show(ui, |ui| self.show_panes(ui, interfaces, monitor));
 
         // A dialog has the keyboard to itself.
         if self.dialog.is_some() {
             self.show_dialog(ui);
-        } else if !interfaces.show_dialog(ui, &mut self.session)
+        } else if !monitor.has_dialog()
+            && !interfaces.show_dialog(ui, &mut self.session)
             && !self.operations.show_question(ui, &mut self.session)
         {
             self.handle_shortcuts(ui);
@@ -2105,7 +2112,7 @@ impl Workspace {
         ui.painter().hline(ui.max_rect().x_range(), bottom, palette.border_stroke());
     }
 
-    fn show_panes(&mut self, ui: &mut Ui) {
+    fn show_panes(&mut self, ui: &mut Ui, interfaces: &mut Interfaces, monitor: &mut Monitor) {
         let (panes, dividers) = self.layout.arrange(ui.available_rect_before_wrap());
         let mut action = None;
 
@@ -2115,7 +2122,12 @@ impl Workspace {
                 self.focused = pane;
             }
 
-            if let Some(done) = self.show_pane(ui, pane, area, panes.len() > 1) {
+            let done = if self.panes[&pane].place.view == View::Monitor {
+                self.show_monitor(ui, pane, area, panes.len() > 1, interfaces, monitor)
+            } else {
+                self.show_pane(ui, pane, area, panes.len() > 1)
+            };
+            if let Some(done) = done {
                 action = Some((pane, done));
             }
         }
@@ -2189,7 +2201,6 @@ impl Workspace {
     }
 
     fn show_pane(&mut self, ui: &mut Ui, id: PaneId, area: Rect, has_others: bool) -> Option<PaneAction> {
-        let palette = Palette::from_ui(ui);
         let pane = self.panes.get_mut(&id)?;
 
         let widest = (area.width() * TREE_SHARE).max(MIN_TREE_WIDTH);
@@ -2222,13 +2233,49 @@ impl Workspace {
             self.tree_width = (divide_x - area.left() + moved).clamp(MIN_TREE_WIDTH, widest);
         }
 
-        // The focused pane carries a line in the chosen colour.
-        if has_others && self.focused == id {
-            let line = Rect::from_min_size(area.min, vec2(area.width(), 2.0));
-            ui.painter().rect_filled(line, 0.0, palette.accent);
-        }
+        self.mark_focused(ui, id, area, has_others);
 
         from_tree.or(from_table)
+    }
+
+    /// A pane that shows the monitor, all across it. Only its head is that of
+    /// the others.
+    fn show_monitor(
+        &mut self,
+        ui: &mut Ui,
+        id: PaneId,
+        area: Rect,
+        has_others: bool,
+        interfaces: &mut Interfaces,
+        monitor: &mut Monitor,
+    ) -> Option<PaneAction> {
+        let pane = self.panes.get_mut(&id)?;
+
+        let widest = (area.width() * TREE_SHARE).max(MIN_TREE_WIDTH);
+        let divide_x = area.left() + self.tree_width.clamp(MIN_TREE_WIDTH, widest);
+        let head = area.with_max_y(area.top() + BAR_HEIGHT);
+
+        let switched = within(ui, ("tree", id), head.with_max_x(divide_x), |ui| show_view_selector(ui, View::Monitor));
+        let from_head = within(ui, ("table", id), head.with_min_x(divide_x), |ui| {
+            show_tabs(ui, &self.session, pane, area.size(), has_others)
+        });
+        within(ui, ("monitor", id), area.with_min_y(head.bottom()), |ui| {
+            // The panes have no gaps between their rows, but this has a bar
+            // that may take several lines.
+            ui.spacing_mut().item_spacing.y = 4.0;
+            monitor.show(ui, &mut pane.monitor, interfaces);
+        });
+        self.mark_focused(ui, id, area, has_others);
+
+        switched.map(PaneAction::Switch).or(from_head)
+    }
+
+    /// The focused pane carries a line in the chosen colour.
+    fn mark_focused(&self, ui: &Ui, id: PaneId, area: Rect, has_others: bool) {
+        if has_others && self.focused == id {
+            let line = Rect::from_min_size(area.min, vec2(area.width(), 2.0));
+            ui.painter().rect_filled(line, 0.0, Palette::from_ui(ui).accent);
+        }
     }
 }
 
@@ -2442,7 +2489,7 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
     }
 
     let title = pane.path().pop().map(|(_, label, _)| label).unwrap_or_default();
-    let tab = pane.tabs.get_mut(pane.active_tab)?;
+    let Some(tab) = pane.tabs.get_mut(pane.active_tab) else { return action };
 
     // A tab has a filter, a scroll position and column widths of its own.
     let opened = ui

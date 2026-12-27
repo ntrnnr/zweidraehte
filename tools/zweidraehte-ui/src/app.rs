@@ -4,8 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use eframe::egui::{
-    Align, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel, Rect, RichText, Sense, Stroke,
-    StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, pos2, vec2,
+    Align, CentralPanel, Context, CornerRadius, FontId, Frame, Label, Layout, Margin, Panel, Rect, RichText, Sense,
+    Stroke, StrokeKind, Ui, UiBuilder, ViewportCommand, WidgetInfo, accesskit, pos2, vec2,
 };
 use eframe::{Storage, get_value, set_value};
 use rfd::AsyncFileDialog;
@@ -19,7 +19,7 @@ use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name}
 use crate::importing::{Import, ImportAction};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
-use crate::monitor::MonitorWindow;
+use crate::monitor::{Monitor, MonitorView};
 use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{icon_button, message_bar};
@@ -36,6 +36,8 @@ const BAR_HEIGHT: f32 = 46.0;
 enum Page {
     Home,
     Settings,
+    /// The traffic on the bus, which needs no project.
+    Monitor,
     Project(usize),
 }
 
@@ -72,7 +74,8 @@ pub struct App {
     recent: RecentProjects,
     settings: Settings,
     interfaces: Interfaces,
-    monitor: MonitorWindow,
+    monitor: Monitor,
+    monitor_view: MonitorView,
     picker: FilePicker<Purpose>,
     import: Import,
     export: Export,
@@ -103,7 +106,8 @@ impl App {
             projects: Vec::new(),
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
-            monitor: MonitorWindow::default(),
+            monitor: Monitor::default(),
+            monitor_view: MonitorView::default(),
             picker: FilePicker::default(),
             import: Import::default(),
             export: Export::default(),
@@ -118,18 +122,23 @@ impl App {
     /// Look for interfaces from now on, and show what is found at once.
     pub fn search_interfaces(&mut self, context: &Context) {
         self.interfaces.start(context);
-        self.monitor.may_search();
     }
 
     /// Give the interface back that the monitor listens to, before the program
     /// ends.
     pub fn end_monitor(&mut self) {
-        self.monitor.end();
+        self.monitor = Monitor::default();
     }
 
     #[cfg(test)]
-    pub fn monitor(&self) -> &MonitorWindow {
-        &self.monitor
+    pub fn monitor_mut(&mut self) -> &mut Monitor {
+        &mut self.monitor
+    }
+
+    /// Have found `interfaces`, as if by a search.
+    #[cfg(test)]
+    pub fn find(&mut self, interfaces: Vec<zweidraehte_client::FoundInterface>) {
+        self.interfaces.take(interfaces);
     }
 
     #[cfg(test)]
@@ -459,12 +468,7 @@ impl App {
         }
         self.show_running_question(ui);
         self.show_closing_question(ui);
-        let shown = match self.page {
-            Page::Project(index) => Some(self.projects[index].session().editor().path()),
-            _ => None,
-        };
-        self.monitor.know(ui.ctx(), self.projects.iter().map(Workspace::session), shown);
-        self.monitor.show(ui.ctx(), self.settings.colour());
+        self.monitor.poll();
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.title).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });
@@ -485,6 +489,12 @@ impl App {
             self.do_for_export(&ui.ctx().clone(), action);
         }
 
+        let in_front = match self.page {
+            Page::Project(index) => Some(self.projects[index].session().editor().path()),
+            _ => None,
+        };
+        self.monitor.know(self.projects.iter().map(Workspace::session), in_front);
+
         match self.page {
             Page::Home => match home::show(ui, &self.recent) {
                 Some(HomeAction::Pick) => self.pick_project(&ui.ctx().clone()),
@@ -496,12 +506,18 @@ impl App {
 
             Page::Settings => self.settings.show(ui),
 
+            Page::Monitor => {
+                CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+                    self.monitor.show(ui, &mut self.monitor_view, &mut self.interfaces);
+                });
+            }
+
             // Each project has scroll positions and pane sizes of its own.
             Page::Project(index) => {
                 let project = &mut self.projects[index];
                 let name = project.session().editor().path().to_path_buf();
 
-                ui.push_id(&name, |ui| project.show(ui, &mut self.interfaces));
+                ui.push_id(&name, |ui| project.show(ui, &mut self.interfaces, &mut self.monitor));
                 if project.take_export_request() {
                     let has_unsaved_edits = project.has_unsaved_edits();
                     self.export.ask(&name, self.settings.converter_key(), has_unsaved_edits);
@@ -509,6 +525,7 @@ impl App {
                 }
             }
         }
+        self.monitor.show_dialog(ui);
     }
 
     fn show_problem(&mut self, ui: &mut Ui) {
@@ -525,8 +542,10 @@ impl App {
             if window_tab(ui, self.page == Page::Settings, icons::SETTINGS, texts().settings, None).is_some() {
                 self.page = Page::Settings;
             }
-            if window_tab(ui, self.monitor.is_open(), icons::MONITOR, texts().monitor, None).is_some() {
-                self.monitor.open(ui.ctx());
+            // It goes on in the background, which is to be seen from anywhere.
+            let icon = if self.monitor.is_running() { icons::RUNNING } else { icons::MONITOR.glyph };
+            if window_tab(ui, self.page == Page::Monitor, icon, texts().monitor, None).is_some() {
+                self.page = Page::Monitor;
             }
 
             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {

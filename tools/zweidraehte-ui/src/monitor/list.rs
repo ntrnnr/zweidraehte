@@ -29,6 +29,9 @@ pub struct List {
     /// others are dropped.
     selected: Option<u64>,
     reveal: bool,
+    /// Whether the list was drawn with entries before. It starts at its end,
+    /// also where there is a long recording already.
+    has_started: bool,
     scroll: Scroll,
 }
 
@@ -88,6 +91,8 @@ impl List {
             && let Some(index) = self.selected.and_then(|number| index_of(recording, number))
         {
             table = table.scroll_to_row(index, None);
+        } else if !std::mem::replace(&mut self.has_started, true) {
+            table = table.scroll_to_row(recording.len() - 1, Some(Align::BOTTOM));
         } else if let Some(offset) = self.scroll.offset_after(recording.dropped()) {
             table = table.vertical_scroll_offset(offset);
         }
