@@ -84,7 +84,7 @@ pub enum BusError {
     #[error("no device is in programming mode")]
     ProgrammingDeviceNotFound,
 
-    #[error("{0} devices are in programming mode")]
+    #[error("{0} answers to the search for the device in programming mode; only one device may answer")]
     MultipleProgrammingDevices(usize),
 
     #[error("programming-mode address write did not verify as {0}")]

@@ -724,7 +724,11 @@ impl<'s, 'l, D: ToolAccess, N: NetworkConfiguration, C: LoadCallbacks> Addressin
                     waited += PROGRAMMING_MODE_SCAN;
                     self.way.unanswered();
                 }
-                Err(devices) => return Err(LoadError::MultipleDevicesInProgrammingMode { count: devices.len() }),
+                Err(devices) => {
+                    let addresses = devices.into_iter().map(|device| device.address).collect();
+
+                    return Err(LoadError::MultipleDevicesInProgrammingMode { addresses });
+                }
             }
         }
     }

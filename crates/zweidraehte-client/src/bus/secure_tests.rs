@@ -378,6 +378,57 @@ async fn broadcast_scan_waits_through_negative_local_confirmation() {
     device.await.expect("mock device runs to completion");
 }
 
+/// The addresses a programming-mode scan reports when `answers` arrive.
+async fn scanned_addresses(answers: Vec<Vec<u8>>) -> Vec<IndividualAddress> {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let devices = tokio::spawn(async move {
+        let request = mock.recv().await;
+        mock.confirm(&request);
+
+        for answer in &answers {
+            mock.indicate(answer);
+        }
+
+        // The connector stays open until the collection window has elapsed.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+    });
+
+    let found = bus
+        .network_management()
+        .read_individual_addresses(AddressTarget::ProgrammingMode, Duration::from_secs(1))
+        .await
+        .expect("the scan completes");
+    devices.await.expect("mock devices run to completion");
+
+    found
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_scan_leaves_out_link_layer_repetitions_only() {
+    let answer = |address| {
+        frames::build_broadcast_frame(address, ApciCode::IndividualAddressResponse, APCI_ONLY_MSG_LEN, |_| {})
+    };
+    let repeated = |address| {
+        let mut frame = answer(address);
+        frame[offsets::MSG_CONTROL] &= !0x20;
+        frame
+    };
+    let other = IndividualAddress::new(1, 1, 43);
+
+    // The repetitions of one answer are not further devices.
+    let found = scanned_addresses(vec![answer(device_ia()), repeated(device_ia()), repeated(device_ia())]).await;
+    assert_eq!(found, [device_ia()]);
+
+    // A repetition whose original was lost still reports its device.
+    let found = scanned_addresses(vec![answer(device_ia()), repeated(other)]).await;
+    assert_eq!(found, [device_ia(), other]);
+
+    // Two answers of their own are two devices with the same address.
+    let found = scanned_addresses(vec![answer(device_ia()), answer(device_ia())]).await;
+    assert_eq!(found, [device_ia(), device_ia()]);
+}
+
 #[tokio::test(start_paused = true)]
 async fn successful_secure_sync_selects_fdsk_without_probing_dd0() {
     let (bus, mut mock, _) = secure_bus(SecurityEntry::secure_with_fdsk(FDSK, SERIAL));

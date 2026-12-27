@@ -22,7 +22,7 @@ use zweidraehte_proto::crypto::scf::{SecureServiceType, SecurityControlField};
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 use zweidraehte_proto::messages::apdu::secure::{self, SyncResRef};
 use zweidraehte_proto::messages::knx::{
-    ApciCode, DestinationAddress, KnxMessageBuffer, Tpci, decode_apci_code, offsets,
+    ApciCode, DestinationAddress, KnxMessageBuffer, Repetition, Tpci, decode_apci_code, offsets,
 };
 use zweidraehte_proto::transport::{BasicConnection, ConnectionState, TlAction, TlEvent, TlStyle, process_event};
 use zweidraehte_proto::{dpt::InterfaceObjectType, pid};
@@ -1445,7 +1445,7 @@ impl<C: KnxConnector> BusTask<C> {
                 }
             }
             Some(Pending::Scan { matcher, deadline, mut collected, tx }) => {
-                if matcher.matches(internal) {
+                if matcher.matches(internal) && !repeats_collected(&collected, internal) {
                     collected.push(internal.to_vec());
                 }
 
@@ -2295,4 +2295,31 @@ fn unwrap_managed(
 /// A deadline that never fires, for the disabled select arm.
 fn far_future() -> Instant {
     Instant::now() + Duration::from_secs(86400 * 365)
+}
+
+/// Whether `frame` is the link layer's repetition of an answer that a scan
+/// already has.
+///
+/// Two answers from one address mean two devices with that address, so a scan
+/// keeps both. The client "shall not evaluate Layer-2 repetitions" as such a
+/// second answer (03/05/02 §2.2, NM_IndividualAddress_Read). A repeated frame
+/// whose original never arrived is the only trace of its device and is kept.
+fn repeats_collected(collected: &[Vec<u8>], frame: &[u8]) -> bool {
+    /// The repeat flag of the control octet.
+    const REPEAT_FLAG: u8 = 0x20;
+
+    if KnxMessageBuffer::from_buffer(frame).ctrl_field().r() != Repetition::WasRepeated {
+        return false;
+    }
+
+    // The repetition differs from its original in the repeat flag alone.
+    let same_but_for_flag = |original: &Vec<u8>| {
+        original.len() == frame.len()
+            && original.iter().zip(frame).enumerate().all(|(index, (original, repeated))| {
+                let ignored = if index == offsets::MSG_CONTROL { REPEAT_FLAG } else { 0 };
+                (original ^ repeated) & !ignored == 0
+            })
+    };
+
+    collected.iter().any(same_but_for_flag)
 }

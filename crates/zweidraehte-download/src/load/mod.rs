@@ -411,6 +411,26 @@ impl core::fmt::Display for LoadWarning {
     }
 }
 
+/// The addresses that answered, each once and with the number of its answers
+/// if there were several: `15.15.255 (2 answers), 1.1.9`.
+fn answers_by_address(addresses: &[IndividualAddress]) -> String {
+    let mut counts: Vec<(IndividualAddress, usize)> = Vec::new();
+
+    for &address in addresses {
+        match counts.iter_mut().find(|(counted, _)| *counted == address) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((address, 1)),
+        }
+    }
+
+    let parts: Vec<_> = counts
+        .into_iter()
+        .map(|(address, count)| if count == 1 { address.to_string() } else { format!("{address} ({count} answers)") })
+        .collect();
+
+    parts.join(", ")
+}
+
 /// Why a load stopped.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
@@ -465,8 +485,11 @@ pub enum LoadError {
     /// The caller cancelled the wait for the programming button.
     #[error("waiting for the programming button was cancelled")]
     ProgrammingModeWaitCancelled,
-    #[error("{count} devices are in programming mode; only one may be")]
-    MultipleDevicesInProgrammingMode { count: usize },
+    /// More than one answer came from devices in programming mode. Holds the
+    /// address of every answer, in the order they came: equal addresses are
+    /// several devices with one address, or one device that keeps answering.
+    #[error("only one device may be in programming mode, but answers came from {}", answers_by_address(.addresses))]
+    MultipleDevicesInProgrammingMode { addresses: Vec<IndividualAddress> },
     /// Another device answers at the address the configured one should get.
     #[error("another device answers at {address}")]
     AddressOccupied { address: IndividualAddress },

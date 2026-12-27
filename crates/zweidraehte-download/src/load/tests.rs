@@ -3939,6 +3939,17 @@ fn a_download_of_the_medium_configuration_alone_addresses_nothing() {
 }
 
 #[test]
+fn an_ambiguous_programming_mode_names_the_addresses_that_answered() {
+    let sensor = IndividualAddress::new(1, 1, 9);
+    let error = LoadError::MultipleDevicesInProgrammingMode { addresses: vec![FACTORY, sensor, FACTORY] };
+
+    assert_eq!(
+        error.to_string(),
+        "only one device may be in programming mode, but answers came from 15.15.255 (2 answers), 1.1.9",
+    );
+}
+
+#[test]
 fn an_occupied_address_or_ambiguous_programming_mode_stops_before_writing() {
     let mut network = Network { programming: vec![FACTORY], present: vec![TARGET], ..Default::default() };
     let outcome =
@@ -3952,7 +3963,10 @@ fn an_occupied_address_or_ambiguous_programming_mode_stops_before_writing() {
     let outcome =
         load_network(&mut network, &mut Fake::new(0x0012), DownloadOptions::individual_address(), Default::default());
 
-    assert_eq!(outcome.result, Err(LoadError::MultipleDevicesInProgrammingMode { count: 2 }));
+    assert_eq!(
+        outcome.result,
+        Err(LoadError::MultipleDevicesInProgrammingMode { addresses: vec![FACTORY, IndividualAddress::new(1, 1, 9)] })
+    );
 
     assert!(!network.calls.iter().any(|call| call.starts_with("write")));
 }
@@ -7284,7 +7298,7 @@ fn the_operator_puts_an_interface_without_a_button_into_programming_mode() {
         &mut callbacks,
     );
 
-    assert_eq!(outcome.result, Err(LoadError::MultipleDevicesInProgrammingMode { count: 2 }));
+    assert_eq!(outcome.result, Err(LoadError::MultipleDevicesInProgrammingMode { addresses: vec![FACTORY, FACTORY] }));
     assert_eq!(network.calls.last().map(String::as_str), Some("local programming mode off"));
     assert!(!network.local_programming);
 
