@@ -142,15 +142,7 @@ impl IpTunnelConnector {
     /// protocol tolerates as a repeat), and received frames land in queues
     /// before this returns.
     async fn drive_once(&mut self) -> Result<Option<ConnectorInfo>> {
-        while let Some(packet) = self.outbox.front() {
-            let endpoint = if is_tunnel_packet(packet) {
-                data_endpoint(self.server, self.session.data_endpoint())
-            } else {
-                self.server
-            };
-            self.socket.send_to(packet, SocketAddr::V4(endpoint)).await?;
-            self.outbox.pop_front();
-        }
+        self.flush().await?;
 
         let mut buf = [0u8; MAX_PACKET_SIZE];
         let effects = match self.session.next_deadline() {
@@ -171,7 +163,33 @@ impl IpTunnelConnector {
             }
         };
 
-        Ok(self.process_effects(effects))
+        let opened = self.process_effects(effects);
+
+        // There is no next step after a failure, and a server that ended the
+        // connection waits for the answer (03/08/02 §5.5). That it cannot be
+        // sent is no news then: the failure is what gets reported.
+        if self.fatal.is_some()
+            && let Err(error) = self.flush().await
+        {
+            log::debug!("The end of the connection was not answered: {error}");
+        }
+
+        Ok(opened)
+    }
+
+    /// Send what the session wants sent.
+    async fn flush(&mut self) -> Result<()> {
+        while let Some(packet) = self.outbox.front() {
+            let endpoint = if is_tunnel_packet(packet) {
+                data_endpoint(self.server, self.session.data_endpoint())
+            } else {
+                self.server
+            };
+            self.socket.send_to(packet, SocketAddr::V4(endpoint)).await?;
+            self.outbox.pop_front();
+        }
+
+        Ok(())
     }
 
     fn map_error(&self, err: SessionError) -> Error {
@@ -327,6 +345,52 @@ mod tests {
             assert_eq!(secured_service(at, kind).await, cause, "{secured:?}, {kind:?}");
             serving.await.expect("the server ran");
         }
+    }
+
+    /// A server that ends the connection gets its answer, although nothing is
+    /// received any more after it.
+    #[tokio::test]
+    async fn a_server_that_ends_the_connection_is_answered() {
+        use zweidraehte_proto::address::IndividualAddress;
+        use zweidraehte_proto::messages::knxip::substructs::{CRD, TunnelingCRD};
+        use zweidraehte_proto::messages::knxip::{ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder};
+        use zweidraehte_proto::util::packets::{SerializablePacket, SerializeBuffer};
+
+        fn octets(packet: &impl SerializablePacket) -> Vec<u8> {
+            let mut octets = vec![0; packet.bytes_len()];
+            let mut slice: &mut [u8] = &mut octets;
+            slice.serialize(packet);
+
+            octets
+        }
+
+        let server = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+        let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        let serving = tokio::spawn(async move {
+            let here = HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() };
+            let mut datagram = [0u8; 64];
+            let (_, client) = server.recv_from(&mut datagram).await.expect("a CONNECT_REQUEST");
+
+            let crd = CRD::Tunnel(TunnelingCRD::new(IndividualAddress::new(1, 1, 250)));
+            let accepted = ConnectResponseBuilder::new(7, ConnectionStatus::NoError, here, Some(crd));
+            server.send_to(&octets(&accepted), client).await.expect("an answer");
+            server.send_to(&octets(&DisconnectRequestBuilder::new(7, here)), client).await.expect("a request");
+
+            // The client may ask for the features of its tunnel before.
+            loop {
+                let (length, _) = server.recv_from(&mut datagram).await.expect("a datagram");
+
+                if peek_service_type(&datagram[..length]) == Ok(KNXnetIPServiceType::DisconnectResponse) {
+                    break;
+                }
+            }
+        });
+
+        assert!(matches!(IpTunnelConnector::connect(at).await.err(), Some(Error::Disconnected)));
+
+        let answered = tokio::time::timeout(std::time::Duration::from_secs(5), serving).await;
+        answered.expect("the server is answered").expect("the server ran");
     }
 
     #[test]

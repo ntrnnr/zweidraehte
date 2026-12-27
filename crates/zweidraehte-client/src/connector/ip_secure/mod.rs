@@ -298,10 +298,7 @@ impl IpSecureTunnelConnector {
     /// next timer. Cancel-safe: a frame leaves the outbox only once
     /// written whole, and `read` loses no data when dropped.
     async fn drive_once(&mut self) -> Result<()> {
-        while let Some(frame) = self.outbox.front() {
-            self.stream.write_all(frame).await?;
-            self.outbox.pop_front();
-        }
+        self.flush().await?;
 
         let mut buf = [0u8; 1024];
 
@@ -340,6 +337,25 @@ impl IpSecureTunnelConnector {
                     self.tunnel_effects(effects);
                 }
             }
+        }
+
+        // There is no next step after a failure, and a server that ended the
+        // tunnel waits for the answer (03/08/02 §5.5). That it cannot be sent
+        // is no news then: the failure is what gets reported.
+        if self.fatal.is_some()
+            && let Err(error) = self.flush().await
+        {
+            log::debug!("The end of the connection was not answered: {error}");
+        }
+
+        Ok(())
+    }
+
+    /// Write what is to be sent. A frame leaves the outbox only once written.
+    async fn flush(&mut self) -> Result<()> {
+        while let Some(frame) = self.outbox.front() {
+            self.stream.write_all(frame).await?;
+            self.outbox.pop_front();
         }
 
         Ok(())
@@ -393,10 +409,7 @@ impl KnxConnector for IpSecureTunnelConnector {
             if let Some(result) = self.completions.pop_front() {
                 // The completion comes as the frame is queued; it is
                 // written before the call returns.
-                while let Some(frame) = self.outbox.front() {
-                    self.stream.write_all(frame).await?;
-                    self.outbox.pop_front();
-                }
+                self.flush().await?;
 
                 return result.map_err(|error| self.map_error(Fatal::Tunnel(error)));
             }
@@ -440,10 +453,7 @@ impl KnxConnector for IpSecureTunnelConnector {
         let effects = self.secure.close(Instant::now());
         self.secure_effects(effects);
 
-        while let Some(frame) = self.outbox.pop_front() {
-            self.stream.write_all(&frame).await?;
-        }
-
+        self.flush().await?;
         self.stream.shutdown().await?;
 
         Ok(())
