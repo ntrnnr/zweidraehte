@@ -38,7 +38,7 @@ impl Dissection {
             write!(f, "{bits} ")?;
         }
 
-        f.write_str(field.label)?;
+        f.write_str(&field.label)?;
         if field.value != FieldValue::None {
             write!(f, ": {}", field.shown_value())?;
         }

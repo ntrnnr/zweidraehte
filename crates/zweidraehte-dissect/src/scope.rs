@@ -7,8 +7,11 @@ use std::mem;
 use zweidraehte_proto::address::IndividualAddress;
 
 use crate::dissect::Dissect;
-use crate::field::{BitRange, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary};
+use crate::field::{
+    BitRange, Destination, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary, Value,
+};
 use crate::finding::{Finding, FindingKind};
+use crate::values::{DecodedValue, Undecoded, Values};
 
 /// A stretch of a source that is being turned into fields.
 ///
@@ -20,6 +23,7 @@ use crate::finding::{Finding, FindingKind};
 pub(crate) struct Scope<'a> {
     octets: &'a [u8],
     source: usize,
+    values: &'a dyn Values,
     /// Bits.
     at: usize,
     end: usize,
@@ -31,10 +35,11 @@ pub(crate) struct Scope<'a> {
 
 impl<'a> Scope<'a> {
     /// Takes a whole frame apart.
-    pub fn dissect_frame(frame: &'a [u8], content: &impl Dissect) -> Dissection {
+    pub fn dissect_frame(frame: &'a [u8], values: &'a dyn Values, content: &impl Dissect) -> Dissection {
         let mut scope = Self {
             octets: frame,
             source: 0,
+            values,
             at: 0,
             end: frame.len() * 8,
             fields: Vec::new(),
@@ -159,6 +164,78 @@ impl<'a> Scope<'a> {
         self.octets("reserved", "Reserved", bits / 8);
     }
 
+    /// The value of a group service, which is `bits` long.
+    ///
+    /// It is a field of its parts if somebody knows the type of the group
+    /// address, and octets otherwise.
+    pub fn group_value(&mut self, bits: usize, value: Value) {
+        const KEY: &str = "group.value";
+        const LABEL: &str = "Value";
+
+        let decoded = match self.summary.destination {
+            Some(Destination::Group(group)) => self.values.decode(group, &value),
+            _ => Err(Undecoded::UnknownType),
+        };
+        // The parts have to be where they are said to be, whoever says it.
+        let decoded = decoded.and_then(|decoded| {
+            let width: usize = decoded.parts.iter().map(|part| part.width).sum();
+            let fits = match value {
+                Value::Short(_) => width <= bits,
+                Value::Octets(_) => width == bits,
+            };
+
+            if fits { Ok((decoded, bits - width)) } else { Err(Undecoded::WrongLength) }
+        });
+
+        match decoded {
+            Ok((decoded, unused)) => self.decoded_value(KEY, LABEL, bits, unused, decoded),
+            Err(reason) => {
+                match &value {
+                    Value::Short(value) => self.hex(KEY, LABEL, bits, *value),
+                    Value::Octets(octets) => self.octets(KEY, LABEL, octets.len()),
+                }
+                if reason == Undecoded::WrongLength {
+                    self.finding_here(FindingKind::OtherDataType);
+                }
+            }
+        }
+        self.summary.value = Some(value);
+    }
+
+    fn decoded_value(
+        &mut self,
+        key: &'static str,
+        label: &'static str,
+        bits: usize,
+        unused: usize,
+        decoded: DecodedValue,
+    ) {
+        let DecodedValue { data_type, text, parts } = decoded;
+        self.summary.value_text = Some(text.clone());
+        let value = FieldValue::Text(text.into());
+
+        // A single part is the value itself.
+        if parts.len() <= 1 {
+            self.push(key, label, bits, value);
+        } else {
+            self.sized_group(bits, key, label, value, |scope| {
+                // A type may have fewer bits than the service has room for.
+                if unused > 0 {
+                    scope.reserved(unused);
+                }
+                for part in parts {
+                    let label = match part {
+                        _ if part.is_reserved => Cow::Borrowed("Reserved"),
+                        _ if part.name.is_empty() => Cow::Borrowed(label),
+                        _ => Cow::Owned(part.name),
+                    };
+                    scope.push("group.value.part", label, part.width, FieldValue::Text(part.text.into()));
+                }
+            });
+        }
+        self.push("group.data_type", "Data type", 0, FieldValue::Text(data_type.into()));
+    }
+
     /// Hides the value of the last field.
     pub fn mark_secret(&mut self) {
         if let Some(field) = self.fields.last_mut() {
@@ -222,6 +299,7 @@ impl<'a> Scope<'a> {
         let mut inner = Scope {
             octets: self.octets,
             source: self.source,
+            values: self.values,
             at: start,
             end: end.min(self.end),
             fields: Vec::new(),
@@ -237,7 +315,7 @@ impl<'a> Scope<'a> {
         let len = self.at - start;
         self.fields.push(Field {
             key: FieldKey::new(key),
-            label,
+            label: Cow::Borrowed(label),
             value,
             at: (len > 0).then(|| BitRange::new(self.source, start, len)),
             is_secret: false,
@@ -298,7 +376,7 @@ impl<'a> Scope<'a> {
 
     // ------------------------------------------------------------------------
 
-    fn push(&mut self, key: &'static str, label: &'static str, bits: usize, value: FieldValue) {
+    fn push(&mut self, key: &'static str, label: impl Into<Cow<'static, str>>, bits: usize, value: FieldValue) {
         debug_assert!(self.at + bits <= self.end, "{key} is outside of its frame");
 
         // Callers check the length first. Should one forget to, the field gets
@@ -307,7 +385,14 @@ impl<'a> Scope<'a> {
         let at = (len > 0).then(|| BitRange::new(self.source, self.at, len));
         self.at += len;
 
-        self.fields.push(Field { key: FieldKey::new(key), label, value, at, is_secret: false, children: Vec::new() });
+        self.fields.push(Field {
+            key: FieldKey::new(key),
+            label: label.into(),
+            value,
+            at,
+            is_secret: false,
+            children: Vec::new(),
+        });
     }
 
     fn peek(&self, bits: usize) -> u64 {

@@ -50,6 +50,8 @@ pub struct Summary {
     pub priority: Option<Priority>,
     /// The value of a group service.
     pub value: Option<Value>,
+    /// What it means, if the datapoint type of the group address is known.
+    pub value_text: Option<String>,
 }
 
 /// Whom a telegram is for.
@@ -80,8 +82,9 @@ pub enum Value {
 #[non_exhaustive]
 pub struct Field {
     pub key: FieldKey,
-    /// The term of the standard, which is not translated.
-    pub label: &'static str,
+    /// The term of the standard, which is not translated, or what a datapoint
+    /// type calls a part of a value.
+    pub label: Cow<'static, str>,
     pub value: FieldValue,
     /// `None` for something that is derived and has no bits of its own.
     pub at: Option<BitRange>,

@@ -228,7 +228,7 @@ fn accepted_frames_are_read_as_the_stack_reads_them(
 /// A front end refers to fields by their key and shows the label for it.
 #[test]
 fn a_key_has_one_label() {
-    let mut labels: HashMap<_, HashSet<&str>> = HashMap::new();
+    let mut labels: HashMap<_, HashSet<_>> = HashMap::new();
 
     for (_, tpdus) in common::SERVICES {
         for tpdu in *tpdus {
@@ -237,7 +237,7 @@ fn a_key_has_one_label() {
 
             for dissection in [check_cemi(&common::cemi(&tpdu, is_group)), check_tp1(&common::tp1(&tpdu, is_group))] {
                 for field in all_fields(&dissection) {
-                    labels.entry(field.key).or_default().insert(field.label);
+                    labels.entry(field.key).or_default().insert(field.label.clone());
                 }
             }
         }

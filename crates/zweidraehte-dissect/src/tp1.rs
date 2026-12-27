@@ -4,17 +4,10 @@ use zweidraehte_proto::encoding::tp1::calculate_tp1_checksum;
 use zweidraehte_proto::messages::knx::{Ctrl1Field, Ctrl2Field, FrameType};
 
 use crate::dissect::Dissect;
-use crate::field::{Dissection, FieldValue};
+use crate::field::FieldValue;
 use crate::finding::FindingKind;
 use crate::link::{AddressFlags, Addresses, LengthOctet, LinkHeader, PollHeader};
 use crate::scope::Scope;
-
-/// Takes a frame apart as it is on TP1, with its check octet.
-///
-/// An acknowledgement is a frame of one octet.
-pub fn dissect_tp1(frame: &[u8]) -> Dissection {
-    Scope::dissect_frame(frame, &RawFrame)
-}
 
 /// A frame of any kind. The control field tells them apart (03/02/02 §2.2.2,
 /// Figure 28).

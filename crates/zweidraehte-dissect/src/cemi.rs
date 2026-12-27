@@ -10,7 +10,7 @@ use zweidraehte_proto::util::packets::ParseBuffer;
 
 use crate::contents::{Access, PropertyData, PropertyId, ReturnCode};
 use crate::dissect::Dissect;
-use crate::field::{Dissection, FieldValue};
+use crate::field::FieldValue;
 use crate::finding::FindingKind;
 use crate::link::{Addresses, LengthOctet, LinkHeader, PollHeader};
 use crate::scope::Scope;
@@ -29,14 +29,9 @@ pub enum Medium {
     Unknown,
 }
 
-/// Takes a cEMI message apart, as a KNXnet/IP or USB interface delivers it.
-pub fn dissect_cemi(message: &[u8], medium: Medium) -> Dissection {
-    Scope::dissect_frame(message, &Message { medium })
-}
-
 /// A message of any kind, which its first octet tells.
-struct Message {
-    medium: Medium,
+pub(crate) struct Message {
+    pub medium: Medium,
 }
 
 impl Dissect for Message {

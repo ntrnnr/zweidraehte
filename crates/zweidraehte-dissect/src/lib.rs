@@ -18,6 +18,9 @@
 //! println!("{dissection}");
 //! ```
 //!
+//! A [`Dissector`] also reads the values of group services, given somebody who
+//! knows the datapoint types of the group addresses: see [`Values`].
+//!
 //! # What can be relied on
 //!
 //! - No input panics. What cannot be understood is shown as octets, with a
@@ -37,6 +40,7 @@ mod apdu;
 mod cemi;
 mod contents;
 mod dissect;
+mod dissector;
 mod field;
 mod finding;
 mod link;
@@ -45,8 +49,10 @@ mod render;
 mod scope;
 mod tp1;
 mod tpdu;
+mod values;
 
-pub use cemi::{Medium, dissect_cemi};
+pub use cemi::Medium;
+pub use dissector::{Dissector, dissect_cemi, dissect_tp1};
 pub use field::{BitRange, Destination, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary, Value};
 pub use finding::{Finding, FindingKind, Severity};
-pub use tp1::dissect_tp1;
+pub use values::{DecodedValue, Undecoded, ValuePart, Values};

@@ -9,14 +9,10 @@ use crate::scope::Scope;
 impl Dissect for GroupValue<'_> {
     fn dissect(&self, scope: &mut Scope<'_>) {
         match *self {
-            GroupValue::Short(value) => {
-                scope.hex("group.value", "Value", 6, value);
-                scope.summary.value = Some(Value::Short(value));
-            }
+            GroupValue::Short(value) => scope.group_value(6, Value::Short(value)),
             GroupValue::Full(octets) => {
                 scope.reserved(6);
-                scope.octets("group.value", "Value", octets.len());
-                scope.summary.value = Some(Value::Octets(octets.to_vec()));
+                scope.group_value(octets.len() * 8, Value::Octets(octets.to_vec()));
             }
         }
     }

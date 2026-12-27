@@ -48,6 +48,7 @@ impl Dissect for Tpdu {
             scope.finding(FindingKind::CutOff);
             // A part of a value looks like another value.
             scope.summary.value = None;
+            scope.summary.value_text = None;
         }
     }
 }

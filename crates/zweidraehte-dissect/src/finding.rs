@@ -43,6 +43,9 @@ pub enum FindingKind {
     ReservedBitsSet,
     /// A value that the standard does not define at this place.
     UndefinedValue,
+    /// The value has another length than the datapoint type of its group
+    /// address.
+    OtherDataType,
     /// A message code, control octet or service whose contents are not known
     /// here.
     NotUnderstood,
@@ -68,6 +71,7 @@ impl FindingKind {
             | Self::SurplusOctets
             | Self::NotConfirmed
             | Self::Refused
+            | Self::OtherDataType
             | Self::UndefinedValue => Severity::Warning,
             Self::CutOff
             | Self::WrongChecksum { .. }
@@ -98,6 +102,7 @@ impl fmt::Display for FindingKind {
             Self::Refused => f.write_str("The request was refused"),
             Self::ReservedBitsSet => f.write_str("Reserved bits are set"),
             Self::UndefinedValue => f.write_str("The value is not defined"),
+            Self::OtherDataType => f.write_str("The value does not fit the data type"),
             Self::NotUnderstood => f.write_str("The contents are not understood"),
         }
     }
