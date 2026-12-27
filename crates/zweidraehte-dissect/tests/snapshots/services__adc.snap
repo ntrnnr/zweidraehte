@@ -1,0 +1,24 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_ADC_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_ADC_Read [9-11]
+  .... ..01 10.. .... APCI: A_ADC_Read (0x6) [9-10]
+  ..00 0100 Channel: 4 [10]
+  Number of readings: 1 [11]
+
+== A_ADC_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_ADC_Response [9-13]
+  .... ..01 11.. .... APCI: A_ADC_Response (0x7) [9-10]
+  ..00 0100 Channel: 4 [10]
+  Number of readings: 1 [11]
+  Sum: 300 [12-13]

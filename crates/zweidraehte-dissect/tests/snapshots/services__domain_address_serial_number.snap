@@ -1,0 +1,44 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_DomainAddressSerialNumber_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSerialNumber_Read [9-16]
+  .... ..11 1110 1100 APCI: A_DomainAddressSerialNumber_Read (0x3EC) [9-10]
+  Serial number: 00 FA 12 34 56 78 [11-16]
+
+== A_DomainAddressSerialNumber_Response ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSerialNumber_Response [9-18]
+  .... ..11 1110 1101 APCI: A_DomainAddressSerialNumber_Response (0x3ED) [9-10]
+  Serial number: 00 FA 12 34 56 78 [11-16]
+  Domain address: AB CD [17-18]
+
+== A_DomainAddressSerialNumber_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSerialNumber_Write [9-18]
+  .... ..11 1110 1110 APCI: A_DomainAddressSerialNumber_Write (0x3EE) [9-10]
+  Serial number: 00 FA 12 34 56 78 [11-16]
+  Domain address: AB CD [17-18]
+
+== A_DomainAddressSerialNumber_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSerialNumber_Write [9-37]
+  .... ..11 1110 1110 APCI: A_DomainAddressSerialNumber_Write (0x3EE) [9-10]
+  Serial number: 00 FA 12 34 56 78 [11-16]
+  Multicast address: E0 00 17 0C [17-20]
+  Security version: 01 [21]
+  Backbone key: •••••••• [22-37]

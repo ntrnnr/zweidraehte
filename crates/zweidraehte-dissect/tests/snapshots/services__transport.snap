@@ -1,0 +1,41 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== T_Connect ==
+Transport layer: T_Connect [9]
+  1... .... Type: Control (1) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+  .... ..00 Control: Connect (0) [9]
+
+== T_Disconnect ==
+Transport layer: T_Disconnect [9]
+  1... .... Type: Control (1) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+  .... ..01 Control: Disconnect (1) [9]
+
+== T_ACK ==
+Transport layer: T_ACK [9]
+  1... .... Type: Control (1) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 01.. Sequence number: 1 [9]
+  .... ..10 Control: ACK (2) [9]
+
+== T_NAK ==
+Transport layer: T_NAK [9]
+  1... .... Type: Control (1) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 01.. Sequence number: 1 [9]
+  .... ..11 Control: NACK (3) [9]
+
+== T_Connect ==
+Transport layer: T_Connect [9]
+  1... .... Type: Control (1) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+  .... ..00 Control: Connect (0) [9]
+Behind the control telegram [10]
+  Surplus octets: 00 [10]
+! There are more octets than expected [10]

@@ -578,6 +578,10 @@ pub struct PropertyExtDescription {
     pub prop_id: u16,
     pub desc_type: u8,
     pub prop_idx: u16,
+    /// Main and sub number of the datapoint type, 0 if the device does not
+    /// declare one.
+    pub dpt_main: u16,
+    pub dpt_sub: u16,
     pub writeable: bool,
     pub pdt: u8,
     pub max_elements: u16,
@@ -599,6 +603,8 @@ impl PropertyExtDescription {
             prop_id,
             desc_type: buf[base + 7] >> 4,
             prop_idx: (((buf[base + 7] & 0x0F) as u16) << 8) | buf[base + 8] as u16,
+            dpt_main: u16::from_be_bytes([buf[base + 9], buf[base + 10]]),
+            dpt_sub: u16::from_be_bytes([buf[base + 11], buf[base + 12]]),
             writeable: buf[base + 13] & 0x80 != 0,
             pdt: buf[base + 13] & 0x3F,
             max_elements: u16::from_be_bytes([buf[base + 14], buf[base + 15]]),
@@ -824,6 +830,8 @@ mod tests {
             prop_id: 0x0C9,
             desc_type: 0,
             prop_idx: 7,
+            dpt_main: 0,
+            dpt_sub: 0,
             writeable: true,
             pdt: 0x04,
             max_elements: 3,

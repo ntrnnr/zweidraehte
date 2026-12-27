@@ -1,0 +1,50 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_UserMemory_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserMemory_Read [9-13]
+  .... ..10 1100 0000 APCI: A_UserMemory_Read (0x2C0) [9-10]
+  0001 .... Address extension: 0x1 [11]
+  .... 0011 Number of octets: 3 [11]
+  Address: 0x4000 [12-13]
+
+== A_UserMemory_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserMemory_Response [9-15]
+  .... ..10 1100 0001 APCI: A_UserMemory_Response (0x2C1) [9-10]
+  0001 .... Address extension: 0x1 [11]
+  .... 0010 Number of octets: 2 [11]
+  Address: 0x4000 [12-13]
+  Data: AA BB [14-15]
+
+== A_UserMemory_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserMemory_Response [9-13]
+  .... ..10 1100 0001 APCI: A_UserMemory_Response (0x2C1) [9-10]
+  0000 .... Address extension: 0x0 [11]
+  .... 0000 Number of octets: 0 [11]
+  Address: 0x4000 [12-13]
+! The request was refused
+
+== A_UserMemory_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserMemory_Write [9-15]
+  .... ..10 1100 0010 APCI: A_UserMemory_Write (0x2C2) [9-10]
+  0001 .... Address extension: 0x1 [11]
+  .... 0010 Number of octets: 2 [11]
+  Address: 0x4000 [12-13]
+  Data: AA BB [14-15]

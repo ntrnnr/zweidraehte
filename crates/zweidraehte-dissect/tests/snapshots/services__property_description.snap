@@ -1,0 +1,51 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_PropertyDescription_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyDescription_Read [9-13]
+  .... ..11 1101 1000 APCI: A_PropertyDescription_Read (0x3D8) [9-10]
+  Object index: 0 [11]
+  Property ID: PID_SERIAL_NUMBER (11) [12]
+  Property index: 0 [13]
+
+== A_PropertyDescription_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyDescription_Response [9-17]
+  .... ..11 1101 1001 APCI: A_PropertyDescription_Response (0x3D9) [9-10]
+  Object index: 0 [11]
+  Property ID: PID_SERIAL_NUMBER (11) [12]
+  Property index: 1 [13]
+  0... .... Write enabled: No (0) [14]
+  .0.. .... Reserved: 0x0 [14]
+  ..00 0101 Property data type: 5 [14]
+  0000 .... Reserved: 0x0 [15]
+  .... 0000 0000 0001 Maximum number of elements: 1 [15-16]
+  0011 .... Read level: 3 [17]
+  .... 1111 Write level: 15 [17]
+
+== A_PropertyDescription_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyDescription_Response [9-17]
+  .... ..11 1101 1001 APCI: A_PropertyDescription_Response (0x3D9) [9-10]
+  Object index: 0 [11]
+  Property ID: 255 [12]
+  Property index: 0 [13]
+  0... .... Write enabled: No (0) [14]
+  .0.. .... Reserved: 0x0 [14]
+  ..00 0000 Property data type: 0 [14]
+  0000 .... Reserved: 0x0 [15]
+  .... 0000 0000 0000 Maximum number of elements: 0 [15-16]
+  0000 .... Read level: 0 [17]
+  .... 0000 Write level: 0 [17]
+! The request was refused

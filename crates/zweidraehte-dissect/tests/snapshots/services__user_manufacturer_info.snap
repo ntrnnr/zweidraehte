@@ -1,0 +1,21 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_UserManufacturerInfo_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserManufacturerInfo_Read [9-10]
+  .... ..10 1100 0101 APCI: A_UserManufacturerInfo_Read (0x2C5) [9-10]
+
+== A_UserManufacturerInfo_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_UserManufacturerInfo_Response [9-13]
+  .... ..10 1100 0110 APCI: A_UserManufacturerInfo_Response (0x2C6) [9-10]
+  Manufacturer: 0xFA [11]
+  Manufacturer specific: 12 34 [12-13]

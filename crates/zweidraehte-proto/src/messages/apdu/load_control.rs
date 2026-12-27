@@ -361,6 +361,17 @@ impl RelSegment {
             0x00,
         ]
     }
+
+    /// Parse a record body (without any event octet) — the inverse of
+    /// [`Self::write`]. The CRC is left out, as a client has none to say.
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        let &[segment_type, s0, s1, s2, s3, mode, fill, _, _] = body else { return None };
+        if LoadSegment::from(segment_type) != LoadSegment::RelativeData {
+            return None;
+        }
+
+        Some(Self { requested_memory_size: u32::from_be_bytes([s0, s1, s2, s3]), mode, fill })
+    }
 }
 
 /// An *AllocAbsTaskSeg* record body (segment type 02h, 03/05/02 §3.31):
@@ -408,6 +419,72 @@ impl TaskSegment {
             application_id: application_id.get(..5)?.try_into().ok()?,
         })
     }
+}
+
+/// A parsed *TaskPtr* record body (segment type 03h), as
+/// [`LoadControlRecord::task_ptr`] writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskPointers {
+    pub init: u16,
+    pub save: u16,
+    pub pei_handler: u16,
+}
+
+impl TaskPointers {
+    /// Parse a record body (without any event octet).
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        let [init, save, pei_handler, _reserved] = segment_words(body, LoadSegment::AbsolutePointer)?;
+
+        Some(Self { init, save, pei_handler })
+    }
+}
+
+/// A parsed *TaskCtrl1* record body (segment type 04h), as
+/// [`LoadControlRecord::task_ctrl1`] writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskControl1 {
+    /// Where the list of the application's interface objects is.
+    pub address: u16,
+    pub count: u8,
+}
+
+impl TaskControl1 {
+    /// Parse a record body (without any event octet).
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        let [address, count_and_reserved, _, _] = segment_words(body, LoadSegment::TaskCtrl1)?;
+
+        Some(Self { address, count: (count_and_reserved >> 8) as u8 })
+    }
+}
+
+/// A parsed *TaskCtrl2* record body (segment type 05h), as
+/// [`LoadControlRecord::task_ctrl2`] writes it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskControl2 {
+    pub callback: u16,
+    pub object_table: u16,
+    pub segment_0: u16,
+    pub segment_1: u16,
+}
+
+impl TaskControl2 {
+    /// Parse a record body (without any event octet).
+    pub fn parse(body: &[u8]) -> Option<Self> {
+        let [callback, object_table, segment_0, segment_1] = segment_words(body, LoadSegment::TaskCtrl2)?;
+
+        Some(Self { callback, object_table, segment_0, segment_1 })
+    }
+}
+
+/// The four words after the segment type of a complete record body, if it is
+/// of the type `expected`.
+fn segment_words(body: &[u8], expected: LoadSegment) -> Option<[u16; 4]> {
+    let &[segment_type, a0, a1, b0, b1, c0, c1, d0, d1] = body else { return None };
+    if LoadSegment::from(segment_type) != expected {
+        return None;
+    }
+
+    Some([[a0, a1], [b0, b1], [c0, c1], [d0, d1]].map(u16::from_be_bytes))
 }
 
 /// Builders for the records written to `PID_LOAD_STATE_CONTROL`
@@ -831,6 +908,31 @@ mod tests {
 
         // Too short to carry the length.
         assert_eq!(AbsSegment::parse(&segment.write()[..4]), None);
+    }
+
+    #[test]
+    fn control_records_parse_as_they_were_written() {
+        let relative = RelSegment { requested_memory_size: 0x0001_0203, mode: 1, fill: 0xFF };
+        assert_eq!(RelSegment::parse(&LoadControlRecord::rel_segment(&relative)[1..]), Some(relative));
+
+        let pointers = LoadControlRecord::task_ptr(0x4001, 0x4002, 0x4003);
+        assert_eq!(
+            TaskPointers::parse(&pointers[1..]),
+            Some(TaskPointers { init: 0x4001, save: 0x4002, pei_handler: 0x4003 })
+        );
+
+        let control_1 = LoadControlRecord::task_ctrl1(0x4100, 7);
+        assert_eq!(TaskControl1::parse(&control_1[1..]), Some(TaskControl1 { address: 0x4100, count: 7 }));
+
+        let control_2 = LoadControlRecord::task_ctrl2(1, 2, 3, 4);
+        assert_eq!(
+            TaskControl2::parse(&control_2[1..]),
+            Some(TaskControl2 { callback: 1, object_table: 2, segment_0: 3, segment_1: 4 })
+        );
+
+        // Neither another type of segment nor a record that was cut off.
+        assert_eq!(TaskControl1::parse(&control_2[1..]), None);
+        assert_eq!(TaskControl2::parse(&control_2[1..9]), None);
     }
 
     #[test]

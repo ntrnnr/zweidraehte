@@ -7,6 +7,7 @@ members = [
     "crates/zweidraehte-platform",
     "crates/zweidraehte-client",
     "crates/zweidraehte-commissioning",
+    "crates/zweidraehte-dissect",
     "crates/zweidraehte-download",
     "crates/zweidraehte-editor",
     "crates/zweidraehte-ets",

@@ -1,0 +1,37 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_PropertyExtDescription_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyExtDescription_Read [9-17]
+  .... ..01 1101 0010 APCI: A_PropertyExtDescription_Read (0x1D2) [9-10]
+  Object type: Device (0) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0000 1011 Property ID: PID_SERIAL_NUMBER (11) [14-15]
+  0000 .... Description type: 0 [16]
+  .... 0000 0000 0000 Property index: 0 [16-17]
+
+== A_PropertyExtDescription_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyExtDescription_Response [9-25]
+  .... ..01 1101 0011 APCI: A_PropertyExtDescription_Response (0x1D3) [9-10]
+  Object type: Device (0) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0000 1011 Property ID: PID_SERIAL_NUMBER (11) [14-15]
+  0000 .... Description type: 0 [16]
+  .... 0000 0000 0000 Property index: 0 [16-17]
+  Datapoint type, main number: 7 [18-19]
+  Datapoint type, sub number: 1 [20-21]
+  0... .... Write enabled: No (0) [22]
+  .0.. .... Reserved: 0x0 [22]
+  ..00 0101 Property data type: 5 [22]
+  Maximum number of elements: 1 [23-24]
+  0011 .... Read level: 3 [25]
+  .... 1111 Write level: 15 [25]

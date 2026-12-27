@@ -1,0 +1,48 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_FunctionPropertyCommand ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyCommand [9-14]
+  .... ..10 1100 0111 APCI: A_FunctionPropertyCommand (0x2C7) [9-10]
+  Object index: 3 [11]
+  Property ID: 52 [12]
+  Data: 00 01 [13-14]
+
+== A_FunctionPropertyState_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyState_Read [9-14]
+  .... ..10 1100 1000 APCI: A_FunctionPropertyState_Read (0x2C8) [9-10]
+  Object index: 3 [11]
+  Property ID: 52 [12]
+  Data: 00 01 [13-14]
+
+== A_FunctionPropertyState_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyState_Response [9-14]
+  .... ..10 1100 1001 APCI: A_FunctionPropertyState_Response (0x2C9) [9-10]
+  Object index: 3 [11]
+  Property ID: 52 [12]
+  Return code: 0x00 [13]
+  Data: 00 [14]
+
+== A_FunctionPropertyState_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyState_Response [9-12]
+  .... ..10 1100 1001 APCI: A_FunctionPropertyState_Response (0x2C9) [9-10]
+  Object index: 3 [11]
+  Property ID: 52 [12]
+! The request was refused

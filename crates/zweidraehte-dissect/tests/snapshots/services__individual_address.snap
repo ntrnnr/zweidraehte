@@ -1,0 +1,31 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_IndividualAddress_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_IndividualAddress_Write [9-12]
+  .... ..00 11.. .... APCI: A_IndividualAddress_Write (0x3) [9-10]
+  ..00 0000 Reserved: 0x00 [10]
+  New address: 1.1.7 [11-12]
+
+== A_IndividualAddress_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_IndividualAddress_Read [9-10]
+  .... ..01 00.. .... APCI: A_IndividualAddress_Read (0x4) [9-10]
+  ..00 0000 Reserved: 0x00 [10]
+
+== A_IndividualAddress_Response ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_IndividualAddress_Response [9-10]
+  .... ..01 01.. .... APCI: A_IndividualAddress_Response (0x5) [9-10]
+  ..00 0000 Reserved: 0x00 [10]

@@ -68,10 +68,17 @@ create_protocol_enum!(
         LDataReq, 0x11, "L_Data.req";
         LDataCon, 0x2e, "L_Data.con";
         LDataInd, 0x29, "L_Data.ind";
+        LRawReq, 0x10, "L_Raw.req";
+        LRawCon, 0x2F, "L_Raw.con";
+        LRawInd, 0x2D, "L_Raw.ind";
+        LBusmonInd, 0x2B, "L_Busmon.ind";
+        LPollDataReq, 0x13, "L_Poll_Data.req";
+        LPollDataCon, 0x25, "L_Poll_Data.con";
         MPropReadCon, 0xFB, "M_PropRead.con";
         MPropReadReq, 0xFC, "M_PropRead.req";
         MPropWriteCon, 0xF5, "M_PropWrite.con";
         MPropWriteReq, 0xF6, "M_PropWrite.req";
+        MPropInfoInd, 0xF7, "M_PropInfo.ind";
         MResetInd, 0xF0, "M_Reset.ind";
         MResetReq, 0xF1, "M_Reset.req";
         MFuncPropCommandReq, 0xF8, "M_FuncPropCommand.req";
@@ -146,6 +153,179 @@ impl CemiMessageCode {
                 | CemiMessageCode::TDataConnectedInd
                 | CemiMessageCode::TDataConnectedCon
         )
+    }
+}
+
+create_protocol_enum!(
+    /// Error code in the data of a negative `M_PropRead.con` or
+    /// `M_PropWrite.con`, which has an element count of 0 (03/06/03
+    /// §4.1.7.3.7.2, Table 14).
+    #[derive(Eq, PartialEq, Copy, Clone)]
+    pub enum CemiErrorCode: u8 {
+        Unspecified, 0x00, "Unspecified error";
+        OutOfRange, 0x01, "Out of range";
+        OutOfMaxRange, 0x02, "Out of maximum range";
+        OutOfMinRange, 0x03, "Out of minimum range";
+        MemoryError, 0x04, "Memory error";
+        ReadOnly, 0x05, "Read only";
+        IllegalCommand, 0x06, "Illegal command";
+        VoidDatapoint, 0x07, "Void datapoint";
+        TypeConflict, 0x08, "Type conflict";
+        IndexRange, 0x09, "Property index range error";
+        TemporarilyNotWriteable, 0x0A, "Value temporarily not writeable";
+        _, "Unknown cEMI error code 0x{:x}";
+    }
+);
+
+// ============================================================================
+// ADDITIONAL INFORMATION
+// ============================================================================
+
+create_protocol_enum!(
+    /// Type of one piece of additional information (03/06/03 §4.1.4.3.1).
+    #[derive(Eq, PartialEq, Copy, Clone)]
+    pub enum AdditionalInfoType: u8 {
+        PlMedium, 0x01, "PL medium information";
+        RfMedium, 0x02, "RF medium information";
+        BusmonitorStatus, 0x03, "Busmonitor status info";
+        RelativeTimestamp, 0x04, "Timestamp relative";
+        TimeDelay, 0x05, "Time delay until sending";
+        ExtendedTimestamp, 0x06, "Extended relative timestamp";
+        BiBat, 0x07, "BiBat information";
+        RfMulti, 0x08, "RF Multi information";
+        PreamblePostamble, 0x09, "Preamble and postamble";
+        RfFastAck, 0x0A, "RF Fast Ack information";
+        Manufacturer, 0xFE, "Manufacturer specific data";
+        _, "Unknown additional information 0x{:x}";
+    }
+);
+
+/// One piece of additional information, without its type and length octets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdditionalInfo<'a> {
+    pub info_type: AdditionalInfoType,
+    pub data: &'a [u8],
+}
+
+impl AdditionalInfo<'_> {
+    /// Octets of the type and length in front of the data.
+    pub const HEADER_LEN: usize = 2;
+}
+
+/// Goes through the additional information of a cEMI frame (03/06/03
+/// §4.1.4.3), given the octets that follow the length octet `AddIL`.
+///
+/// It ends before a piece that does not fit into the rest; [`rest`](Self::rest)
+/// then holds the octets that were not understood.
+#[derive(Debug, Clone)]
+pub struct AdditionalInfoIter<'a> {
+    rest: &'a [u8],
+}
+
+impl<'a> AdditionalInfoIter<'a> {
+    pub fn new(additional_info: &'a [u8]) -> Self {
+        Self { rest: additional_info }
+    }
+
+    /// What has not been returned yet. Empty after the last piece of well
+    /// formed additional information.
+    pub fn rest(&self) -> &'a [u8] {
+        self.rest
+    }
+}
+
+impl<'a> Iterator for AdditionalInfoIter<'a> {
+    type Item = AdditionalInfo<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let [info_type, len, data @ ..] = self.rest else { return None };
+        let (data, rest) = data.split_at_checked(usize::from(*len))?;
+
+        self.rest = rest;
+
+        Some(AdditionalInfo { info_type: AdditionalInfoType::from(*info_type), data })
+    }
+}
+
+/// Status that comes with a frame in bus monitor mode
+/// ([`AdditionalInfoType::BusmonitorStatus`], 03/06/03 §4.1.5.8.1).
+///
+/// An interface need not support all of it and leaves the rest at 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct BusmonitorStatus {
+    pub frame_error: bool,
+    pub bit_error: bool,
+    pub parity_error: bool,
+    /// Bit 4, the overflow flag. The standard also calls it "don't care".
+    pub overflow: bool,
+    /// At least one frame or part of one was lost before this one.
+    pub lost: bool,
+    /// Number of the frame, modulo 8.
+    pub sequence_number: u8,
+}
+
+impl From<u8> for BusmonitorStatus {
+    fn from(status: u8) -> Self {
+        Self {
+            frame_error: status & 0x80 != 0,
+            bit_error: status & 0x40 != 0,
+            parity_error: status & 0x20 != 0,
+            overflow: status & 0x10 != 0,
+            lost: status & 0x08 != 0,
+            sequence_number: status & 0x07,
+        }
+    }
+}
+
+create_protocol_enum!(
+    /// Strength of a received RF signal in [`RfMediumInfo`].
+    #[derive(Eq, PartialEq, Copy, Clone)]
+    pub enum RfSignalStrength: u8 {
+        Void, 0b00, "Not measured";
+        Weak, 0b01, "Weak";
+        Medium, 0b10, "Medium";
+        Strong, 0b11, "Strong";
+        _, "Unknown signal strength 0x{:x}";
+    }
+);
+
+/// What an RF frame has beyond the fields of `L_Data`
+/// ([`AdditionalInfoType::RfMedium`], 03/06/03 §4.1.4.3.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RfMediumInfo {
+    /// The frame was routed by a coupler already.
+    pub route_last: bool,
+    /// Signal strength at the interface.
+    pub received_strength: RfSignalStrength,
+    /// Lowest signal strength a retransmitter saw on the way.
+    pub retransmitter_strength: RfSignalStrength,
+    pub battery_ok: bool,
+    /// The sender only transmits.
+    pub unidirectional: bool,
+    /// Serial number or domain address, according to the system broadcast
+    /// flag of control field 1.
+    pub serial_or_domain: [u8; 6],
+    /// Data Link Layer frame number, FFh for none.
+    pub frame_number: u8,
+}
+
+impl RfMediumInfo {
+    /// Octets of the information.
+    pub const LEN: usize = 8;
+
+    pub fn parse(data: &[u8]) -> Option<Self> {
+        let &[info, s0, s1, s2, s3, s4, s5, frame_number] = data else { return None };
+
+        Some(Self {
+            route_last: info & 0x80 != 0,
+            received_strength: ((info >> 4) & 0x03).into(),
+            retransmitter_strength: ((info >> 2) & 0x03).into(),
+            battery_ok: info & 0x02 != 0,
+            unidirectional: info & 0x01 != 0,
+            serial_or_domain: [s0, s1, s2, s3, s4, s5],
+            frame_number,
+        })
     }
 }
 
@@ -923,6 +1103,44 @@ pub(crate) fn write_cemi_header(frame: &mut [u8], knx_len: usize, message_code: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn additional_information_ends_before_a_piece_that_does_not_fit() {
+        // Status and timestamp, as in the example of 03/06/03 §4.1.5.8.1.
+        let mut infos = AdditionalInfoIter::new(&[0x03, 1, 0x0A, 0x04, 2, 0x12, 0x34]);
+        assert_eq!(
+            infos.next(),
+            Some(AdditionalInfo { info_type: AdditionalInfoType::BusmonitorStatus, data: &[0x0A] })
+        );
+        assert_eq!(
+            infos.next(),
+            Some(AdditionalInfo { info_type: AdditionalInfoType::RelativeTimestamp, data: &[0x12, 0x34] })
+        );
+        assert_eq!(infos.next(), None);
+        assert!(infos.rest().is_empty());
+
+        let mut cut_off = AdditionalInfoIter::new(&[0x03, 1, 0x0A, 0x04, 2, 0x12]);
+        assert_eq!(cut_off.by_ref().count(), 1);
+        assert_eq!(cut_off.rest(), &[0x04, 2, 0x12]);
+    }
+
+    #[test]
+    fn busmonitor_status_bits() {
+        let status = BusmonitorStatus::from(0b1010_1101);
+        assert!(status.frame_error && !status.bit_error && status.parity_error && !status.overflow && status.lost);
+        assert_eq!(status.sequence_number, 5);
+    }
+
+    #[test]
+    fn rf_medium_information_needs_all_octets() {
+        let info = RfMediumInfo::parse(&[0b1011_0110, 1, 2, 3, 4, 5, 6, 7]).expect("eight octets");
+        assert!(info.route_last && info.battery_ok && !info.unidirectional);
+        assert_eq!(info.received_strength, RfSignalStrength::Strong);
+        assert_eq!(info.retransmitter_strength, RfSignalStrength::Weak);
+        assert_eq!((info.serial_or_domain, info.frame_number), ([1, 2, 3, 4, 5, 6], 7));
+
+        assert_eq!(RfMediumInfo::parse(&[0; 7]), None);
+    }
 
     #[test]
     fn test_cemi_ldata_parse() {

@@ -1,0 +1,39 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_Memory_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Write [9-23]
+  .... ..10 10.. .... APCI: A_Memory_Write (0xA) [9-10]
+  ..00 1011 Number of octets: 11 [10]
+  Address: 0x0104 [11-12]
+  Load control: StartLoading [13-23]
+    0001 .... State machine: address table (1) [13]
+    .... 0001 Load event: StartLoading (1) [13]
+    Reserved: 00 00 00 00 00 00 00 00 00 00 [14-23]
+
+== A_Memory_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Write [9-23]
+  .... ..10 10.. .... APCI: A_Memory_Write (0xA) [9-10]
+  ..00 1011 Number of octets: 11 [10]
+  Address: 0x0104 [11-12]
+  Load control: AdditionalLoadControls [13-23]
+    0010 .... State machine: association table (2) [13]
+    .... 0011 Load event: AdditionalLoadControls (3) [13]
+    Segment type: AbsoluteData (0) [14]
+    Segment ID: 0 [15]
+    Start address: 0x4000 [16-17]
+    Length: 256 [18-19]
+    1111 .... Read level: 15 [20]
+    .... 1111 Write level: 15 [20]
+    Memory type: 0x03 [21]
+    Memory attributes: 0x00 [22]
+    Reserved: 0x00 [23]

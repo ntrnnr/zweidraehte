@@ -1,0 +1,80 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_PropertyValue_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Read [9-14]
+  .... ..11 1101 0101 APCI: A_PropertyValue_Read (0x3D5) [9-10]
+  Object index: 0 [11]
+  Property ID: PID_SERIAL_NUMBER (11) [12]
+  0001 .... Number of elements: 1 [13]
+  .... 0000 0000 0001 Start index: 1 [13-14]
+
+== A_PropertyValue_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Response [9-20]
+  .... ..11 1101 0110 APCI: A_PropertyValue_Response (0x3D6) [9-10]
+  Object index: 0 [11]
+  Property ID: PID_SERIAL_NUMBER (11) [12]
+  0001 .... Number of elements: 1 [13]
+  .... 0000 0000 0001 Start index: 1 [13-14]
+  Data: 00 FA 12 34 56 78 [15-20]
+
+== A_PropertyValue_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Response [9-16]
+  .... ..11 1101 0110 APCI: A_PropertyValue_Response (0x3D6) [9-10]
+  Object index: 1 [11]
+  Property ID: PID_TABLE (23) [12]
+  0001 .... Number of elements: 1 [13]
+  .... 0000 0000 0000 Start index: 0 [13-14]
+  Current number of elements: 64 [15-16]
+
+== A_PropertyValue_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Response [9-16]
+  .... ..11 1101 0110 APCI: A_PropertyValue_Response (0x3D6) [9-10]
+  Object index: 1 [11]
+  Property ID: PID_OBJECT_TYPE (1) [12]
+  0001 .... Number of elements: 1 [13]
+  .... 0000 0000 0001 Start index: 1 [13-14]
+  Data: GroupObjectTable (9) [15-16]
+
+== A_PropertyValue_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Response [9-14]
+  .... ..11 1101 0110 APCI: A_PropertyValue_Response (0x3D6) [9-10]
+  Object index: 0 [11]
+  Property ID: 255 [12]
+  0000 .... Number of elements: 0 [13]
+  .... 0000 0000 0001 Start index: 1 [13-14]
+! The request was refused [13]
+
+== A_PropertyValue_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_PropertyValue_Write [9-15]
+  .... ..11 1101 0111 APCI: A_PropertyValue_Write (0x3D7) [9-10]
+  Object index: 0 [11]
+  Property ID: PID_DEVICE_CONTROL (14) [12]
+  0001 .... Number of elements: 1 [13]
+  .... 0000 0000 0001 Start index: 1 [13-14]
+  Data: 01 [15]

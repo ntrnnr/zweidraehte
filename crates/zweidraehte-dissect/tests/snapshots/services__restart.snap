@@ -1,0 +1,54 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_Restart ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Restart [9-10]
+  .... ..11 10.. .... APCI: A_Restart (0xE) [9-10]
+  ..0. .... Response: No (0) [10]
+  ...0 000. Reserved: 0x0 [10]
+  .... ...0 Restart type: Basic restart (0) [10]
+
+== A_Restart ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Restart [9-12]
+  .... ..11 10.. .... APCI: A_Restart (0xE) [9-10]
+  ..0. .... Response: No (0) [10]
+  ...0 000. Reserved: 0x0 [10]
+  .... ...1 Restart type: Master reset (1) [10]
+  Erase code: Factory reset (2) [11]
+  Channel: 0 [12]
+
+== A_Restart_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Restart_Response [9-13]
+  .... ..11 10.. .... APCI: A_Restart_Response (0xE) [9-10]
+  ..1. .... Response: Yes (1) [10]
+  ...0 000. Reserved: 0x0 [10]
+  .... ...1 Restart type: Master reset (1) [10]
+  Error code: No error (0) [11]
+  Process time in seconds: 5 [12-13]
+
+== A_Restart_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Restart_Response [9-13]
+  .... ..11 10.. .... APCI: A_Restart_Response (0xE) [9-10]
+  ..1. .... Response: Yes (1) [10]
+  ...0 000. Reserved: 0x0 [10]
+  .... ...1 Restart type: Master reset (1) [10]
+  Error code: Unsupported erase code (2) [11]
+  Process time in seconds: 0 [12-13]
+! The request was refused [11]

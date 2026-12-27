@@ -1,0 +1,67 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_MemoryExtended_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_Write [9-16]
+  .... ..01 1111 1011 APCI: A_MemoryExtended_Write (0x1FB) [9-10]
+  Number of octets: 2 [11]
+  Address: 0x123456 [12-14]
+  Data: AA BB [15-16]
+
+== A_MemoryExtended_WriteResponse ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_WriteResponse [9-14]
+  .... ..01 1111 1100 APCI: A_MemoryExtended_WriteResponse (0x1FC) [9-10]
+  Return code: E_SUCCESS (0x00) [11]
+  Address: 0x123456 [12-14]
+
+== A_MemoryExtended_WriteResponse ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_WriteResponse [9-16]
+  .... ..01 1111 1100 APCI: A_MemoryExtended_WriteResponse (0x1FC) [9-10]
+  Return code: E_SUCCESS with CRC (0x01) [11]
+  Address: 0x123456 [12-14]
+  CRC: 0x1D0F [15-16]
+
+== A_MemoryExtended_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_Read [9-14]
+  .... ..01 1111 1101 APCI: A_MemoryExtended_Read (0x1FD) [9-10]
+  Number of octets: 2 [11]
+  Address: 0x123456 [12-14]
+
+== A_MemoryExtended_ReadResponse ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_ReadResponse [9-16]
+  .... ..01 1111 1110 APCI: A_MemoryExtended_ReadResponse (0x1FE) [9-10]
+  Return code: E_SUCCESS (0x00) [11]
+  Address: 0x123456 [12-14]
+  Data: AA BB [15-16]
+
+== A_MemoryExtended_ReadResponse ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryExtended_ReadResponse [9-14]
+  .... ..01 1111 1110 APCI: A_MemoryExtended_ReadResponse (0x1FE) [9-10]
+  Return code: E_MEMORY_ERROR (0xF1) [11]
+  Address: 0x123456 [12-14]
+! The request was refused [11]

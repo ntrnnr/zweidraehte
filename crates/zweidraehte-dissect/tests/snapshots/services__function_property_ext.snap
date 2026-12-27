@@ -1,0 +1,67 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_FunctionPropertyExtCommand ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyExtCommand [9-19]
+  .... ..01 1101 0100 APCI: A_FunctionPropertyExtCommand (0x1D4) [9-10]
+  Object type: Security (17) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0011 0011 Property ID: PID_SECURITY_MODE (51) [14-15]
+  Data: 00 01 02 03 [16-19]
+
+== A_FunctionPropertyExtState_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyExtState_Read [9-17]
+  .... ..01 1101 0101 APCI: A_FunctionPropertyExtState_Read (0x1D5) [9-10]
+  Object type: Security (17) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0011 0011 Property ID: PID_SECURITY_MODE (51) [14-15]
+  Data: 00 01 [16-17]
+
+== A_FunctionPropertyExtState_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyExtState_Response [9-18]
+  .... ..01 1101 0110 APCI: A_FunctionPropertyExtState_Response (0x1D6) [9-10]
+  Object type: Security (17) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0011 0011 Property ID: PID_SECURITY_MODE (51) [14-15]
+  Return code: E_SUCCESS (0x00) [16]
+  Data: 00 01 [17-18]
+
+== A_FunctionPropertyExtState_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyExtState_Response [9-19]
+  .... ..01 1101 0110 APCI: A_FunctionPropertyExtState_Response (0x1D6) [9-10]
+  Object type: GroupObjectTable (9) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0100 0010 Property ID: PID_GO_DIAGNOSTICS (66) [14-15]
+  Return code: E_GD_CONFIG / E_OM_CURRENT_OPERATION_MODE (0x20) [16]
+  Data: 01 00 00 [17-19]
+
+== A_FunctionPropertyExtState_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_FunctionPropertyExtState_Response [9-17]
+  .... ..01 1101 0110 APCI: A_FunctionPropertyExtState_Response (0x1D6) [9-10]
+  Object type: GroupObjectTable (9) [11-12]
+  0000 0000 0001 .... Object instance: 1 [13-14]
+  .... 0000 0100 0010 Property ID: PID_GO_DIAGNOSTICS (66) [14-15]
+  Return code: E_GD_GO_VOID (0xA1) [16]
+  Data: 01 [17]
+! The request was refused [16]

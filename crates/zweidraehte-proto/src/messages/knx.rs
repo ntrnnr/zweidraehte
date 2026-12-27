@@ -572,6 +572,12 @@ impl From<u8> for Ctrl1Field {
     }
 }
 
+impl From<Ctrl1Field> for u8 {
+    fn from(value: Ctrl1Field) -> Self {
+        value.0
+    }
+}
+
 create_protocol_enum!(
     /// TPCI Data or Control packet flag
     #[derive(Eq, PartialEq, Copy, Clone)]

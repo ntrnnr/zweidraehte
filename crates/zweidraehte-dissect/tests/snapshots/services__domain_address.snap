@@ -1,0 +1,29 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_DomainAddress_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddress_Write [9-12]
+  .... ..11 1110 0000 APCI: A_DomainAddress_Write (0x3E0) [9-10]
+  Domain address: AB CD [11-12]
+
+== A_DomainAddress_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddress_Read [9-10]
+  .... ..11 1110 0001 APCI: A_DomainAddress_Read (0x3E1) [9-10]
+
+== A_DomainAddress_Response ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddress_Response [9-12]
+  .... ..11 1110 0010 APCI: A_DomainAddress_Response (0x3E2) [9-10]
+  Domain address: AB CD [11-12]

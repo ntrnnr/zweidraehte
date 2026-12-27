@@ -1,0 +1,40 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_GroupValue_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_GroupValue_Read [9-10]
+  .... ..00 00.. .... APCI: A_GroupValue_Read (0x0) [9-10]
+  ..00 0000 Reserved: 0x00 [10]
+
+== A_GroupValue_Response ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_GroupValue_Response [9-10]
+  .... ..00 01.. .... APCI: A_GroupValue_Response (0x1) [9-10]
+  ..00 0001 Value: 0x01 [10]
+
+== A_GroupValue_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_GroupValue_Write [9-10]
+  .... ..00 10.. .... APCI: A_GroupValue_Write (0x2) [9-10]
+  ..00 0001 Value: 0x01 [10]
+
+== A_GroupValue_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_GroupValue_Write [9-12]
+  .... ..00 10.. .... APCI: A_GroupValue_Write (0x2) [9-10]
+  ..00 0000 Reserved: 0x00 [10]
+  Value: 0C 1A [11-12]

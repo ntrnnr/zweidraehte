@@ -1,0 +1,31 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_SystemNetworkParameter_Write ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_SystemNetworkParameter_Write [9-12]
+  .... ..01 1100 1010 APCI: A_SystemNetworkParameter_Write (0x1CA) [9-10]
+  Octets: 00 00 [11-12]
+! The contents are not understood [11-12]
+
+== A_Link_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_Link_Read [9-10]
+  .... ..11 1110 0101 APCI: A_Link_Read (0x3E5) [9-10]
+
+== Unknown service 3FF ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: Unknown service 3FF [9-11]
+  .... ..11 1111 1111 APCI: Unknown service 3FF (0x3FF) [9-10]
+  Octets: 01 [11]
+! The contents are not understood [11]

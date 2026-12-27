@@ -1,0 +1,16 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_MemoryBit_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_MemoryBit_Write [9-17]
+  .... ..11 1101 0000 APCI: A_MemoryBit_Write (0x3D0) [9-10]
+  0000 .... Reserved: 0x0 [11]
+  .... 0010 Number of octets: 2 [11]
+  Address: 0x4000 [12-13]
+  AND mask: F0 F0 [14-15]
+  XOR mask: 0F 01 [16-17]

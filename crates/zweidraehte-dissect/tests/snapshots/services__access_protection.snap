@@ -1,0 +1,51 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_Authorize_Request ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Authorize_Request [9-15]
+  .... ..11 1101 0001 APCI: A_Authorize_Request (0x3D1) [9-10]
+  Reserved: 0x00 [11]
+  Key: •••••••• [12-15]
+
+== A_Authorize_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Authorize_Response [9-11]
+  .... ..11 1101 0010 APCI: A_Authorize_Response (0x3D2) [9-10]
+  Access level: 3 [11]
+
+== A_Key_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Key_Write [9-15]
+  .... ..11 1101 0011 APCI: A_Key_Write (0x3D3) [9-10]
+  Access level: 2 [11]
+  Key: •••••••• [12-15]
+
+== A_Key_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Key_Response [9-11]
+  .... ..11 1101 0100 APCI: A_Key_Response (0x3D4) [9-10]
+  Access level: 2 [11]
+
+== A_Key_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Key_Response [9-11]
+  .... ..11 1101 0100 APCI: A_Key_Response (0x3D4) [9-10]
+  Access level: 255 [11]
+! The request was refused [11]

@@ -1,0 +1,59 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_Memory_Read ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Read [9-12]
+  .... ..10 00.. .... APCI: A_Memory_Read (0x8) [9-10]
+  ..00 0011 Number of octets: 3 [10]
+  Address: 0x4000 [11-12]
+
+== A_Memory_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Response [9-15]
+  .... ..10 01.. .... APCI: A_Memory_Response (0x9) [9-10]
+  ..00 0011 Number of octets: 3 [10]
+  Address: 0x4000 [11-12]
+  Data: 01 02 03 [13-15]
+
+== A_Memory_Response ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Response [9-12]
+  .... ..10 01.. .... APCI: A_Memory_Response (0x9) [9-10]
+  ..00 0000 Number of octets: 0 [10]
+  Address: 0x4000 [11-12]
+! The request was refused
+
+== A_Memory_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Write [9-15]
+  .... ..10 10.. .... APCI: A_Memory_Write (0xA) [9-10]
+  ..00 0011 Number of octets: 3 [10]
+  Address: 0x4000 [11-12]
+  Data: 01 02 03 [13-15]
+
+== A_Memory_Write ==
+Transport layer: T_Data_Connected [9]
+  0... .... Type: Data (0) [9]
+  .1.. .... Numbering: Numbered (1) [9]
+  ..00 00.. Sequence number: 0 [9]
+Application layer: A_Memory_Write [9-16]
+  .... ..10 10.. .... APCI: A_Memory_Write (0xA) [9-10]
+  ..00 0011 Number of octets: 3 [10]
+  Address: 0x4000 [11-12]
+  Data: 01 02 03 [13-15]
+  Surplus octets: FF [16]
+! There are more octets than expected [16]

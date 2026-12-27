@@ -4,6 +4,7 @@
 //! so data starts cleanly at APDU byte 2 with no APCI bit overlap.
 
 use crate::messages::knx::offsets;
+use crate::properties;
 
 // ============================================================================
 // PropertyValue (Read / Response / Write)
@@ -156,7 +157,7 @@ impl PropertyDescriptionRead {
     }
 }
 
-/// Writer for `A_PropertyDescription_Response` error case.
+/// Parser of `A_PropertyDescription_Response`, and writer for its error case.
 ///
 /// The success case uses `PropertyDescription::encode()` from the interface
 /// objects module, so only the error path needs a manual writer.
@@ -167,6 +168,24 @@ impl PropertyDescriptionResponse {
     pub const PAYLOAD_LEN: usize = 7;
     /// Message length (same for success and error — always 9 bytes of APDU).
     pub const MSG_LEN: usize = offsets::MSG_APCI + 2 + Self::PAYLOAD_LEN;
+
+    /// Parse a response from a full message buffer (03/03/07 §3.4.3.1,
+    /// Figure 43). A negative one has a type and a number of elements of 0.
+    pub fn parse(buf: &[u8]) -> Option<properties::PropertyDescriptionResponse> {
+        let payload = buf.get(offsets::MSG_APCI + 2..Self::MSG_LEN)?;
+
+        Some(properties::PropertyDescriptionResponse {
+            object_idx: u16::from(payload[0]),
+            prop_id: u16::from(payload[1]),
+            prop_idx: u16::from(payload[2]),
+            writeable: payload[3] & 0x80 != 0,
+            pdt: payload[3] & 0x3F,
+            // The upper four bits are reserved.
+            max_elements: u16::from_be_bytes([payload[4], payload[5]]) & 0x0FFF,
+            read_level: payload[6] >> 4,
+            write_level: payload[6] & 0x0F,
+        })
+    }
 
     /// Encode a negative APCI-stripped response payload.
     pub const fn encode_error_payload(object_idx: u8, prop_id: u16, prop_idx: u8) -> [u8; Self::PAYLOAD_LEN] {
@@ -184,6 +203,21 @@ impl PropertyDescriptionResponse {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn description_response_ignores_the_reserved_bits() {
+        let mut buf = [0u8; PropertyDescriptionResponse::MSG_LEN];
+        // Writeable PDT_UNSIGNED_INT, all four reserved bits set, 254 elements.
+        buf[offsets::MSG_APCI + 2..].copy_from_slice(&[1, 23, 4, 0x84, 0xF0, 0xFE, 0x32]);
+
+        let description = PropertyDescriptionResponse::parse(&buf).expect("complete response");
+        assert_eq!((description.object_idx, description.prop_id, description.prop_idx), (1, 23, 4));
+        assert!(description.writeable);
+        assert_eq!((description.pdt, description.max_elements), (4, 254));
+        assert_eq!((description.read_level, description.write_level), (3, 2));
+
+        assert!(PropertyDescriptionResponse::parse(&buf[..buf.len() - 1]).is_none());
+    }
 
     #[test]
     fn property_value_header_parse_roundtrip() {

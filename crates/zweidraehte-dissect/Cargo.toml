@@ -1,0 +1,16 @@
+[package]
+name = "zweidraehte-dissect"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Takes KNX frames apart into fields with a name, a value and a position"
+
+[dependencies]
+zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto" }
+
+[dev-dependencies]
+insta = "1.48.0"
+quickcheck = "1"
+quickcheck_macros = "1"
+zweidraehte-proto = { path = "../zweidraehte-proto", features = ["alloc"] }

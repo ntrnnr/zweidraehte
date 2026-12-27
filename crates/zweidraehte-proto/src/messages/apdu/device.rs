@@ -187,6 +187,16 @@ impl IndividualAddressSerialNumberResponse {
         }
         Some(&buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 8])
     }
+
+    /// Extract the domain address (2 octets), which is 0 on TP1. The last two
+    /// octets of the response are reserved (03/03/07 §3.2.4, Figure 13).
+    pub fn domain_address(buf: &[u8]) -> Option<[u8; 2]> {
+        if buf.len() < Self::MSG_LEN {
+            return None;
+        }
+
+        Some([buf[offsets::MSG_APCI + 8], buf[offsets::MSG_APCI + 9]])
+    }
 }
 
 /// Parser/writer for `A_IndividualAddressSerialNumber_Write`.
@@ -616,6 +626,32 @@ impl AdcResponse {
         buf[offsets::MSG_APCI + 2] = count;
         buf[offsets::MSG_APCI + 3] = (sum >> 8) as u8;
         buf[offsets::MSG_APCI + 4] = sum as u8;
+    }
+}
+
+// ============================================================================
+// UserManufacturerInfo (Response)
+// ============================================================================
+
+/// Parsed `A_UserManufacturerInfo_Response` (03/03/07 §3.5.6.5, Figure 85). The
+/// request has no payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UserManufacturerInfo {
+    /// One octet only, so no code above 255 can be told.
+    pub manufacturer: u8,
+    pub manufacturer_specific: [u8; 2],
+}
+
+impl UserManufacturerInfo {
+    /// Response: APCI(2) + manufacturer(1) + manufacturer specific(2).
+    pub const MSG_LEN: usize = offsets::MSG_APCI + 5;
+
+    pub fn parse(buf: &[u8]) -> Option<Self> {
+        let &[manufacturer, specific_0, specific_1] = buf.get(offsets::MSG_APCI + 2..Self::MSG_LEN)? else {
+            return None;
+        };
+
+        Some(Self { manufacturer, manufacturer_specific: [specific_0, specific_1] })
     }
 }
 

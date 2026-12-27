@@ -113,12 +113,51 @@ impl GroupValueWriteRequest {
 }
 
 // ============================================================================
+// Parsing
+// ============================================================================
+
+/// The value in an `A_GroupValue_Write` or `A_GroupValue_Response`, as the
+/// sender encoded it (see [`GroupValueEncoding`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum GroupValue<'a> {
+    /// The low 6 bits of the second APCI octet.
+    Short(u8),
+    /// The octets after the APCI.
+    Full(&'a [u8]),
+}
+
+impl<'a> GroupValue<'a> {
+    /// Parse the value from a full message buffer. A message that ends with
+    /// the APCI has a short value.
+    pub fn parse(buf: &'a [u8]) -> Option<Self> {
+        let short = buf.get(offsets::MSG_APCI + 1)? & 0x3F;
+
+        Some(match &buf[offsets::MSG_APDU..] {
+            [] => Self::Short(short),
+            full => Self::Full(full),
+        })
+    }
+}
+
+// ============================================================================
 // Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_is_short_when_nothing_follows_the_apci() {
+        let short = [0, 0, 0, 0, 0, 0, 0x00, 0x81];
+        assert_eq!(GroupValue::parse(&short), Some(GroupValue::Short(1)));
+
+        let full = [0, 0, 0, 0, 0, 0, 0x00, 0x80, 0x0C, 0x1A];
+        assert_eq!(GroupValue::parse(&full), Some(GroupValue::Full(&[0x0C, 0x1A])));
+
+        assert_eq!(GroupValue::parse(&full[..7]), None);
+    }
 
     /// Short-encoded write packs the low 6 bits of the value into the APCI
     /// byte without disturbing the bits the APCI code owns.

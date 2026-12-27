@@ -9832,6 +9832,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "zweidraehte-dissect"
+version = "0.1.0"
+dependencies = [
+ "insta",
+ "quickcheck",
+ "quickcheck_macros",
+ "zweidraehte-proto",
+]
+
+[[package]]
 name = "zweidraehte-download"
 version = "0.1.0"
 dependencies = [
