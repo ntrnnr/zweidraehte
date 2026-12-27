@@ -51,25 +51,22 @@ impl KnxFloat16 {
         [(self.0 >> 8) as u8, self.0 as u8]
     }
 
+    /// The value in hundredths, which is exact.
+    ///
+    /// The sign is the highest bit of the mantissa, which is a two's
+    /// complement of 12 bits (03/07/02 §3.10).
+    pub const fn hundredths(self) -> i32 {
+        let sign = if self.0 & 0x8000 != 0 { -0x800 } else { 0 };
+        let mantissa = sign + (self.0 & 0x07FF) as i32;
+        let exponent = (self.0 >> 11) & 0x0F;
+
+        // Not a shift, as the mantissa can be negative.
+        mantissa * (1 << exponent)
+    }
+
     /// Convert to f32
     pub fn to_f32(&self) -> f32 {
-        let raw = self.0;
-        // Extract sign (bit 15)
-        let sign = if raw & 0x8000 != 0 { -1.0f32 } else { 1.0f32 };
-        // Extract exponent (bits 11-14)
-        let exp = ((raw >> 11) & 0x0F) as i32;
-        // Extract mantissa (bits 0-10), with sign extension if negative
-        let mantissa = if raw & 0x8000 != 0 {
-            // Negative: mantissa is bits 0-10 as signed 11-bit value
-            let m = (raw & 0x07FF) as i16;
-            // Sign-extend from 11 bits
-            if m & 0x400 != 0 { (m | (!0x07FF_u16 as i16)) as i32 } else { -((!m & 0x07FF) + 1) as i32 }
-        } else {
-            (raw & 0x07FF) as i32
-        };
-
-        // Value = 0.01 * M * 2^E
-        sign * 0.01 * (mantissa as f32) * (1 << exp) as f32
+        self.hundredths() as f32 / 100.0
     }
 
     /// Create from f32
@@ -101,7 +98,9 @@ impl KnxFloat16 {
         }
 
         // Encode: SEEE EMMM MMMM MMMM
-        let sign_bit = if sign { 0x8000u16 } else { 0 };
+        // A value that was rounded to 0 has no sign: with one it would be
+        // the lowest mantissa.
+        let sign_bit = if mantissa < 0 { 0x8000u16 } else { 0 };
         let exp_bits = ((exp as u16) & 0x0F) << 11;
         let mantissa_bits = (mantissa as u16) & 0x07FF;
 
@@ -2454,6 +2453,29 @@ const impl PropertyDataDefinition for MaxRetryCount {
 #[cfg(test)]
 mod test {
     use super::*;
+
+    #[test]
+    fn a_16_bit_float_keeps_its_sign() {
+        for (raw, hundredths) in [
+            (0x0000, 0),
+            (0x0C1A, 2_100),
+            (0x7FFF, 67_076_096),
+            (0x87FF, -1),
+            (0x8000, -2_048),
+            (0x8A24, -3_000),
+            (0xF800, -67_108_864),
+        ] {
+            assert_eq!(KnxFloat16::from_raw(raw).hundredths(), hundredths, "{raw:04X}");
+        }
+        assert_eq!(KnxFloat16::from_raw(0x8A24).to_f32(), -30.0);
+
+        for value in [-30.0, -0.01, 21.5, 0.0] {
+            assert_eq!(KnxFloat16::from_f32(value).to_f32(), value);
+        }
+        // Too small for a hundredth, on either side.
+        assert_eq!(KnxFloat16::from_f32(-0.001).as_raw(), 0);
+        assert_eq!(KnxFloat16::from_f32(0.001).as_raw(), 0);
+    }
 
     /// The typed property data carries its number and width as const
     /// parameters, the table of [`crate::pdt`] holds them for a type known

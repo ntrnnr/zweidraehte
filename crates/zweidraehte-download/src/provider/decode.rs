@@ -127,15 +127,10 @@ fn decode(octets: &[u8], type_def: &ParameterTypeDef, text: TextRule) -> core::r
         }
         ParameterTypeDef::TypeFloat(float) if float.encoding.starts_with("DPT 9") => {
             let octets = exactly(octets, 2)?;
-            let raw = KnxFloat16::from_bytes([octets[0], octets[1]]).as_raw();
+            let value = KnxFloat16::from_bytes([octets[0], octets[1]]);
 
-            // Sign, four bits of exponent, eleven of mantissa: the value is
-            // a hundredth of the two's-complement mantissa times two to
-            // the exponent. Dividing last keeps the hundredths exact.
-            let mantissa = i32::from(raw & 0x07FF) - if raw & 0x8000 != 0 { 0x0800 } else { 0 };
-            let exponent = (raw >> 11) & 0x0F;
-
-            Ok(ModelValue::Float(f64::from(mantissa << exponent) / 100.0))
+            // Dividing last keeps the hundredths exact.
+            Ok(ModelValue::Float(f64::from(value.hundredths()) / 100.0))
         }
         ParameterTypeDef::TypeFloat(float)
             if float.encoding.starts_with("DPT 14") || float.encoding == "IEEE-754 Single" =>
