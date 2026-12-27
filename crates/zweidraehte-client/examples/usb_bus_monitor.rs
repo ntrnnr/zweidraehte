@@ -48,7 +48,7 @@ fn describe_busmon(cemi: &[u8]) -> String {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = Args::parse();
-    let mut usb = UsbConnector::connect_bus_monitor(&UsbSelector::AutoDiscover).await?;
+    let (mut usb, _) = UsbConnector::connect_bus_monitor(&UsbSelector::AutoDiscover).await?;
     let started = Instant::now();
 
     println!("USB bus monitor active; Ctrl-C stops capture and restores data-link mode");

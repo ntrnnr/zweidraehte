@@ -1,0 +1,180 @@
+//! What a capture recorded, up to a limit.
+
+use std::collections::VecDeque;
+use std::collections::vec_deque::Iter;
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use zweidraehte_client::{BusError, BusMedium, CaptureMode};
+
+/// One line of a recording.
+#[derive(Debug, Clone)]
+pub struct Entry {
+    /// When it reached this program. The interface had it earlier.
+    pub time: SystemTime,
+    pub event: Event,
+}
+
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Event {
+    /// The interface is open: from here on nothing should be missing.
+    Connected(Source),
+    Frame(Frame),
+    /// The interface missed frames here, as many as it says.
+    FramesLost(Option<u16>),
+    /// The connection is lost, and what happens on the bus with it, up to the
+    /// next [`Connected`](Self::Connected).
+    Disconnected(Arc<BusError>),
+}
+
+/// Where the frames after an [`Event::Connected`] come from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Source {
+    /// The interface as the operator knows it.
+    pub interface: String,
+    pub mode: CaptureMode,
+    /// `None` if the interface does not say.
+    pub medium: Option<BusMedium>,
+}
+
+/// A cEMI message as the interface delivered it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Frame {
+    pub octets: Box<[u8]>,
+    /// The medium of its [`Source`], whose entry may be gone already. The raw
+    /// frames of bus monitor mode cannot be read without it.
+    pub medium: Option<BusMedium>,
+}
+
+/// The entries of a capture in the order in which they came. The oldest go once
+/// there are more than the limit.
+#[derive(Debug, Clone)]
+pub struct Recording {
+    entries: VecDeque<Entry>,
+    limit: usize,
+    dropped: u64,
+}
+
+impl Recording {
+    /// A recording of up to `limit` entries, and of at least one.
+    pub fn new(limit: usize) -> Self {
+        Self { entries: VecDeque::new(), limit: limit.max(1), dropped: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// How many entries are gone from the front. The entry at `index` is number
+    /// `dropped + index` of the recording, which stays its number when others
+    /// go.
+    pub fn dropped(&self) -> u64 {
+        self.dropped
+    }
+
+    pub fn get(&self, index: usize) -> Option<&Entry> {
+        self.entries.get(index)
+    }
+
+    pub fn iter(&self) -> Iter<'_, Entry> {
+        self.entries.iter()
+    }
+
+    pub(super) fn push(&mut self, entry: Entry) {
+        if self.entries.len() == self.limit {
+            self.entries.pop_front();
+            self.dropped += 1;
+        }
+        self.entries.push_back(entry);
+    }
+
+    /// Add `later`, as if its entries, with those it dropped, had been pushed
+    /// one after the other. Both have the same limit.
+    pub(super) fn append(&mut self, later: Self) {
+        debug_assert_eq!(self.limit, later.limit);
+
+        // Only a full recording drops entries, and a full one leaves no room
+        // for those from before.
+        if later.dropped > 0 {
+            self.dropped += self.entries.len() as u64 + later.dropped;
+            self.entries = later.entries;
+
+            return;
+        }
+
+        for entry in later.entries {
+            self.push(entry);
+        }
+    }
+
+    /// Everything recorded so far, leaving this one empty.
+    pub(super) fn take(&mut self) -> Self {
+        std::mem::replace(self, Self::new(self.limit))
+    }
+
+    /// Forget all entries, and start to number them anew.
+    pub(super) fn clear(&mut self) {
+        *self = Self::new(self.limit);
+    }
+}
+
+impl<'a> IntoIterator for &'a Recording {
+    type IntoIter = Iter<'a, Entry>;
+    type Item = &'a Entry;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use quickcheck::quickcheck;
+
+    use super::*;
+
+    /// An entry that can be told from others.
+    fn entry(number: u16) -> Entry {
+        Entry { time: SystemTime::UNIX_EPOCH, event: Event::FramesLost(Some(number)) }
+    }
+
+    fn numbers(recording: &Recording) -> Vec<u16> {
+        recording
+            .iter()
+            .map(|entry| match entry.event {
+                Event::FramesLost(Some(number)) => number,
+                _ => panic!("only numbers were recorded"),
+            })
+            .collect()
+    }
+
+    quickcheck! {
+        /// However often the front end looks, it has the last entries under
+        /// the numbers they came with.
+        fn polling_loses_nothing_but_the_oldest(limit: u8, batches: Vec<u8>) -> bool {
+            let limit = usize::from(limit).max(1);
+            let (mut inbox, mut shown) = (Recording::new(limit), Recording::new(limit));
+            let mut count = 0u16;
+
+            for batch in batches {
+                for _ in 0..batch {
+                    inbox.push(entry(count));
+                    count += 1;
+                }
+                shown.append(inbox.take());
+            }
+
+            let kept = usize::from(count).min(limit) as u16;
+            let expected = (count - kept..count).collect::<Vec<_>>();
+
+            numbers(&shown) == expected && shown.dropped() == u64::from(count - kept) && inbox.is_empty()
+        }
+    }
+}

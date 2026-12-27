@@ -15,6 +15,11 @@ pub enum BusError {
     #[error("tunnel connection to {addr} refused: {status}")]
     ConnectionRefused { addr: SocketAddrV4, status: ConnectionStatus },
 
+    /// The interface has no bus monitor mode. It can only be found out by
+    /// asking for it.
+    #[error("the interface does not support bus monitor mode")]
+    BusMonitorRefused,
+
     #[error("tunnel disconnected by server")]
     Disconnected,
 

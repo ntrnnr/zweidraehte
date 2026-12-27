@@ -87,10 +87,11 @@ pub use bus::{BusDeviceManagement, BusNetworkConfiguration, DirectSwitch};
 #[cfg(feature = "usb")]
 pub use connector::search_usb;
 pub use connector::{
-    BusMedium, BusTarget, ConnectorInfo, DeviceManagementConnector, DeviceManagementTarget, FoundInterface,
-    InterfaceAccess, IpRoutingConnector, IpSearch, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector,
-    LocalAccess, LocalNetwork, RoutingSecurity, RoutingTarget, SecureCredentials, SecureError, SecureTunnelTarget,
-    SecuredServices, TunnelCount, ask_server, find_by_serial, local_networks, search_ip, search_ip_on,
+    BusMedium, BusTarget, CaptureConnection, CaptureMode, Captured, ConnectorInfo, DeviceManagementConnector,
+    DeviceManagementTarget, FoundInterface, InterfaceAccess, IpRoutingConnector, IpSearch, IpSecureTunnelConnector,
+    IpTunnelConnector, KnxConnector, LocalAccess, LocalNetwork, RoutingSecurity, RoutingTarget, SecureCredentials,
+    SecureError, SecureTunnelTarget, SecuredServices, TunnelCount, ask_server, find_by_serial, local_networks,
+    search_ip, search_ip_on,
 };
 #[cfg(feature = "usb")]
 pub use connector::{UsbConnector, UsbIdentification, UsbIdentity, UsbSelector, identify_usb, is_usb_in_use};

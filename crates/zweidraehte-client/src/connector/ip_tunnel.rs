@@ -55,7 +55,7 @@ async fn secured_service(server: SocketAddrV4, kind: ConnectionKind) -> Option<&
     })?;
 
     match kind {
-        ConnectionKind::Tunnel(_) if secured.tunnelling => Some("tunnelling"),
+        ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor if secured.tunnelling => Some("tunnelling"),
         ConnectionKind::DeviceManagement if secured.device_management => Some("device management"),
         _ => None,
     }
@@ -74,6 +74,13 @@ impl IpTunnelConnector {
     /// own is read through the connection.
     pub async fn connect_device_management(server: SocketAddrV4) -> Result<(Self, ConnectorInfo)> {
         Self::open(server, ConnectionKind::DeviceManagement).await
+    }
+
+    /// Open a bus monitor tunnel (03/08/04 §2.2.4). Sending over it is not
+    /// allowed (§2.4), so only [`CaptureConnection`](super::CaptureConnection)
+    /// hands it out, which cannot.
+    pub(super) async fn connect_bus_monitor(server: SocketAddrV4) -> Result<(Self, ConnectorInfo)> {
+        Self::open(server, ConnectionKind::BusMonitor).await
     }
 
     async fn open(server: SocketAddrV4, kind: ConnectionKind) -> Result<(Self, ConnectorInfo)> {
@@ -195,6 +202,7 @@ impl IpTunnelConnector {
     fn map_error(&self, err: SessionError) -> Error {
         match err {
             SessionError::Refused(status) => Error::ConnectionRefused { addr: self.server, status },
+            SessionError::BusMonitorRefused => Error::BusMonitorRefused,
             SessionError::ConnectTimeout => Error::Timeout,
             SessionError::Malformed => Error::Parse("malformed CONNECT_RESPONSE"),
             SessionError::AckTimeout => Error::AckTimeout,

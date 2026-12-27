@@ -44,7 +44,7 @@ use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, Serializ
 
 use self::secure::McTimer;
 use crate::bus::{BusError as Error, BusResult as Result};
-use crate::connector::{BusMedium, ConnectorInfo, KnxConnector};
+use crate::connector::{BusMedium, Captured, ConnectorInfo, KnxConnector};
 
 /// The KNXnet/IP port, and the system setup multicast address every KNX IP
 /// device listens on for system broadcasts (03/08/05 §2.3.2), which is
@@ -103,6 +103,10 @@ struct RoutingState {
     inbox: VecDeque<Vec<u8>>,
     /// TIMER_NOTIFY frames to send to the routing group.
     outbox: VecDeque<Vec<u8>>,
+    /// Whether frames from the target's own address are delivered too.
+    keeps_own_frames: bool,
+    /// Frames that routers reported as lost, until somebody asks.
+    lost: u16,
 }
 
 impl IpRoutingConnector {
@@ -164,6 +168,28 @@ impl IpRoutingConnector {
         Ok((connector, info))
     }
 
+    /// Deliver frames from the target's own address too. They are echoes to a
+    /// connector that sends; to one that only listens they come from another
+    /// program under the same address.
+    pub(super) fn keep_own_frames(&mut self) {
+        self.state.keeps_own_frames = true;
+    }
+
+    /// The next frame, or a report of routers that lost some. Cancel-safe.
+    pub(super) async fn recv_captured(&mut self) -> Result<Captured> {
+        loop {
+            if let Some(cemi) = self.state.inbox.pop_front() {
+                return Ok(Captured::Frame(cemi));
+            }
+
+            if self.state.lost > 0 {
+                return Ok(Captured::Lost(Some(std::mem::take(&mut self.state.lost))));
+            }
+
+            self.receive_or_tick().await?;
+        }
+    }
+
     /// Receive one datagram and act on it, or act on the group timer when
     /// it is due, then send what that produced. Cancel-safe: tokio's
     /// `recv_from` loses no datagram when dropped, and the timer's
@@ -207,6 +233,8 @@ impl RoutingState {
             timer: target.security.map(|security| McTimer::start(security, now, secure::os_random)),
             inbox: VecDeque::new(),
             outbox: VecDeque::new(),
+            keeps_own_frames: false,
+            lost: 0,
         }
     }
 
@@ -272,7 +300,9 @@ impl RoutingState {
             Ok(KNXnetIPServiceType::RoutingIndication | KNXnetIPServiceType::RoutingSystemBroadcast) => {
                 let Some(cemi) = data.get(KNXNETIP_HEADER_SIZE..) else { return };
 
-                if cemi.first() == Some(&L_DATA_IND) && source(cemi) != Some(self.target.address) {
+                if cemi.first() == Some(&L_DATA_IND)
+                    && (self.keeps_own_frames || source(cemi) != Some(self.target.address))
+                {
                     self.inbox.push_back(cemi.to_vec());
                 }
             }
@@ -286,6 +316,7 @@ impl RoutingState {
             Ok(KNXnetIPServiceType::RoutingLostMessage) => {
                 if let Ok(lost) = { data }.parse::<RoutingLostMessage>() {
                     log::warn!("A KNXnet/IP router lost {} frames towards KNX", lost.lost_message_count);
+                    self.lost = self.lost.saturating_add(lost.lost_message_count);
                 }
             }
             _ => {}
@@ -611,6 +642,17 @@ mod tests {
         state.handle_datagram(&from([0x10, 0xFA], [0x05, 0x30]), now, 0.0);
 
         assert_eq!(state.inbox.len(), 2);
+
+        // To one that only listens they are not its own.
+        state.keeps_own_frames = true;
+        state.handle_datagram(&from([0x10, 0xFA], [0x05, 0x30]), now, 0.0);
+        assert_eq!(state.inbox.len(), 3);
+
+        // ROUTING_LOST_MESSAGE, 5 frames; two reports add up.
+        for _ in 0..2 {
+            state.handle_datagram(&[0x06, 0x10, 0x05, 0x31, 0x00, 0x0A, 0x04, 0x00, 0x00, 5], now, 0.0);
+        }
+        assert_eq!(state.lost, 10);
 
         // ROUTING_BUSY, wait time 30 ms, control field 0000h.
         state.handle_datagram(&[0x06, 0x10, 0x05, 0x32, 0x00, 0x0C, 0x06, 0x00, 0x00, 30, 0x00, 0x00], now, 0.0);

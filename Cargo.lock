@@ -9865,7 +9865,9 @@ dependencies = [
 name = "zweidraehte-editor"
 version = "0.1.0"
 dependencies = [
+ "log",
  "quick-xml 0.37.5",
+ "quickcheck",
  "serde",
  "tempfile",
  "thiserror 2.0.20",

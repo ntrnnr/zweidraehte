@@ -90,6 +90,8 @@ pub enum Effect {
 pub enum SessionError {
     /// CONNECT_RESPONSE carried a non-zero status.
     Refused(ConnectionStatus),
+    /// The server offers no bus monitor tunnel (03/08/04 §5.4.3.1).
+    BusMonitorRefused,
     /// No CONNECT_RESPONSE within the timeout.
     ConnectTimeout,
     /// The CONNECT_RESPONSE was missing the tunneling CRD.
@@ -162,6 +164,10 @@ pub enum ConnectionKind {
     /// Link-layer tunnel to the bus, optionally requesting a specific tunnelling
     /// address (03/08/04).
     Tunnel(Option<IndividualAddress>),
+    /// Tunnel on the bus monitor layer (03/08/04 §2.2.4): the server
+    /// delivers `L_Busmon.ind` and takes no frame to send (§2.4). It asks for
+    /// no tunnelling address, which would only be the source of what is sent.
+    BusMonitor,
     /// Device management of the server itself: cEMI local management and,
     /// where the server offers it, the cEMI transport layer (03/08/03).
     DeviceManagement,
@@ -245,6 +251,7 @@ impl TunnelSession {
                 CRI::Tunnel(TunnelingCRI::new_extended(TunnelingLayer::LinkLayer, address))
             }
             ConnectionKind::Tunnel(None) => CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::LinkLayer)),
+            ConnectionKind::BusMonitor => CRI::Tunnel(TunnelingCRI::new(TunnelingLayer::BusMonitor)),
             ConnectionKind::DeviceManagement => CRI::DeviceManagement(DeviceManagementCRI),
         };
 
@@ -331,7 +338,7 @@ impl TunnelSession {
     /// current send sequence number.
     fn request_packet(&self, cemi: &[u8]) -> Vec<u8> {
         match self.kind {
-            ConnectionKind::Tunnel(_) => {
+            ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor => {
                 serialize(&TunnelingRequestBuilder::with_payload(self.channel_id, self.send_seq, cemi))
             }
             ConnectionKind::DeviceManagement => {
@@ -346,7 +353,7 @@ impl TunnelSession {
         let mut slice = data;
 
         match self.kind {
-            ConnectionKind::Tunnel(_) => slice
+            ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor => slice
                 .parse::<TunnelingAck>()
                 .ok()
                 .map(|ack| (ack.communication_channel_id, ack.sequence_counter, ack.status)),
@@ -360,7 +367,9 @@ impl TunnelSession {
     /// The request and acknowledgement services of this connection.
     fn data_services(&self) -> (KNXnetIPServiceType, KNXnetIPServiceType) {
         match self.kind {
-            ConnectionKind::Tunnel(_) => (KNXnetIPServiceType::TunnelingRequest, KNXnetIPServiceType::TunnelingAck),
+            ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor => {
+                (KNXnetIPServiceType::TunnelingRequest, KNXnetIPServiceType::TunnelingAck)
+            }
             ConnectionKind::DeviceManagement => {
                 (KNXnetIPServiceType::DeviceConfigurationRequest, KNXnetIPServiceType::DeviceConfigurationAck)
             }
@@ -529,14 +538,23 @@ impl TunnelSession {
         if response.status != ConnectionStatus::NoError {
             self.state = State::Dead;
 
-            return vec![Effect::Fatal(SessionError::Refused(response.status))];
+            // Whether a server offers bus monitor mode shows only here:
+            // nothing it says about itself tells.
+            let error = match (self.kind, response.status) {
+                (ConnectionKind::BusMonitor, ConnectionStatus::LayerNotSupported) => SessionError::BusMonitorRefused,
+                (_, status) => SessionError::Refused(status),
+            };
+
+            return vec![Effect::Fatal(error)];
         }
 
         // The server answers with the connection type asked for; a tunnel
         // names the address it opened on, a device management connection
         // names none (the server is its own address).
         let assigned = match (self.kind, response.crd) {
-            (ConnectionKind::Tunnel(_), Some(CRD::Tunnel(crd))) => Some(crd.individual_address),
+            (ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor, Some(CRD::Tunnel(crd))) => {
+                Some(crd.individual_address)
+            }
             (ConnectionKind::DeviceManagement, Some(CRD::DeviceManagement(_))) => None,
             _ => {
                 self.state = State::Dead;
@@ -571,6 +589,13 @@ impl TunnelSession {
 
         self.assigned_address = assigned;
         log::info!("Tunnel connected: channel_id={}, assigned_address={}", self.channel_id, self.assigned_address);
+
+        // A server may give no other service while it monitors the bus
+        // (03/08/04 §2.2.4), and a connection that sends nothing has no use
+        // for the APDU length.
+        if matches!(self.kind, ConnectionKind::BusMonitor) {
+            return self.enter_connected(now);
+        }
 
         // Query the tunnel's IP-side max APDU (feature 0x07).
         vec![self.ask_feature(tunneling_feature_id::MAX_APDU_LENGTH, now)]
@@ -700,7 +725,7 @@ impl TunnelSession {
             // and are acknowledged as a request is (03/08/04 §3.1). A server
             // sends nothing else before it has the acknowledgement.
             KNXnetIPServiceType::TunnelingFeatureResponse | KNXnetIPServiceType::TunnelingFeatureInfo
-                if matches!(self.kind, ConnectionKind::Tunnel(_)) =>
+                if !matches!(self.kind, ConnectionKind::DeviceManagement) =>
             {
                 self.accept(service_type, data).unwrap_or_else(|effects| effects)
             }
@@ -802,7 +827,7 @@ impl TunnelSession {
 
     fn ack_packet(&self, sequence_counter: u8) -> Vec<u8> {
         match self.kind {
-            ConnectionKind::Tunnel(_) => serialize(&TunnelingAckBuilder {
+            ConnectionKind::Tunnel(_) | ConnectionKind::BusMonitor => serialize(&TunnelingAckBuilder {
                 communication_channel_id: self.channel_id,
                 sequence_counter,
                 status: ConnectionStatus::NoError,
@@ -935,6 +960,48 @@ mod tests {
             cemi.to_vec()
         )]);
         assert!(session.handle_packet(&server_ack(2), now).is_empty());
+    }
+
+    #[test]
+    fn a_bus_monitor_tunnel_opens_without_features_and_acknowledges_what_it_gets() {
+        let now = t0();
+        let (mut session, effects) = TunnelSession::start_kind(now, Transport::Udp, ConnectionKind::BusMonitor);
+
+        let [Effect::Send(request)] = &effects[..] else { panic!("one CONNECT_REQUEST") };
+        let request = { &request[..] }.parse::<ConnectRequest>().expect("a CONNECT_REQUEST");
+        let CRI::Tunnel(cri) = request.cri else { panic!("a tunnel") };
+        assert_eq!(cri.knx_layer, TunnelingLayer::BusMonitor);
+        assert_eq!(cri.individual_address, None);
+
+        // The first thing said after the answer is the acknowledgement.
+        let effects = session.handle_packet(&server_connect_response(), now);
+        assert!(matches!(effects[..], [Effect::Opened { medium: None, .. }]), "{effects:?}");
+
+        let cemi = [0x2B, 0x03, 0x03, 0x01, 0x00, 0xCC];
+        assert_eq!(session.handle_packet(&server_tunneling_request(0, &cemi), now), [
+            Effect::Send(client_ack(0)),
+            Effect::DeliverCemi(cemi.to_vec())
+        ]);
+    }
+
+    /// Only the layer that was refused is an answer about bus monitor mode.
+    #[test]
+    fn a_server_without_bus_monitor_mode_is_told_from_one_that_is_busy() {
+        let monitor = ConnectionKind::BusMonitor;
+
+        for (kind, status, error) in [
+            (monitor, ConnectionStatus::LayerNotSupported, SessionError::BusMonitorRefused),
+            (monitor, ConnectionStatus::NoMoreConnections, SessionError::Refused(ConnectionStatus::NoMoreConnections)),
+            (
+                ConnectionKind::Tunnel(None),
+                ConnectionStatus::LayerNotSupported,
+                SessionError::Refused(ConnectionStatus::LayerNotSupported),
+            ),
+        ] {
+            let mut session = TunnelSession::start_kind(t0(), Transport::Udp, kind).0;
+            let refusal = serialize(&ConnectResponseBuilder::new(0, status, nat_hpai(), None));
+            assert_eq!(session.handle_packet(&refusal, t0()), [Effect::Fatal(error)]);
+        }
     }
 
     #[test]

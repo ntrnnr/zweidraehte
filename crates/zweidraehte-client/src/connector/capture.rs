@@ -1,0 +1,376 @@
+//! Listening to a bus without a way to send.
+//!
+//! [`KnxBus`](crate::KnxBus) is no source for a monitor: it drops what is
+//! wrongly secured or repeated, and keeps sequence numbers of what it sees. A
+//! [`CaptureConnection`] passes on every cEMI message of the interface as it
+//! came.
+
+use std::net::SocketAddrV4;
+use std::time::Duration;
+
+use zweidraehte_proto::encoding::cemi::{AdditionalInfoIter, AdditionalInfoType, BusmonitorStatus, CemiMessageCode};
+
+use crate::bus::{BusError, BusResult};
+use crate::connector::{
+    BusMedium, BusTarget, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector, ask_server,
+};
+
+/// How long a server has to say which medium it is on. It is asked first, so a
+/// server that does not answer delays the capture by as much.
+const MEDIUM_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// How long a secure tunnel may take to open. The states behind it have
+/// shorter limits of their own, but nothing else limits the TCP connection.
+const SECURE_OPEN_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// What a [`CaptureConnection`] listens to. Exhaustive by design: these are
+/// the two ways an interface can deliver traffic that a monitor has a use for.
+/// The raw mode of the standard shows less than the bus monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CaptureMode {
+    /// What the interface passes on to its clients, as `L_Data`. Telegrams
+    /// between two other devices are usually not among it (03/06/03, table 13).
+    Telegrams,
+    /// Every frame on the medium with its acknowledgements, as
+    /// `L_Busmon.ind`. The interface may give no other service meanwhile
+    /// (03/08/04 §2.2.4).
+    BusMonitor,
+}
+
+/// What [`CaptureConnection::recv`] returns.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Captured {
+    /// A cEMI message as the interface delivered it.
+    Frame(Vec<u8>),
+    /// The interface missed frames before the next one, as many as it says.
+    Lost(Option<u16>),
+}
+
+/// A connection to an interface that only listens.
+///
+/// It has no way to send, whatever the interface would allow. Close it with
+/// [`close`](Self::close): a USB interface that is dropped stays in bus monitor
+/// mode, and a tunnel stays taken until the server misses its heartbeat.
+pub struct CaptureConnection {
+    access: Access,
+    mode: CaptureMode,
+    medium: Option<BusMedium>,
+    /// A frame whose [`Captured::Lost`] went out ahead of it.
+    pending: Option<Vec<u8>>,
+}
+
+/// The connectors that can listen. `KnxConnector` returns futures of unnamed
+/// types, so there is no trait object of it.
+enum Access {
+    Tunnel(Box<IpTunnelConnector>),
+    SecureTunnel(Box<IpSecureTunnelConnector>),
+    Routing(Box<IpRoutingConnector>),
+    #[cfg(feature = "usb")]
+    Usb(Box<super::UsbConnector>),
+}
+
+impl CaptureConnection {
+    /// Open `target` for listening in `mode`.
+    ///
+    /// # Errors
+    ///
+    /// [`BusMonitorRefused`](BusError::BusMonitorRefused) if the interface has
+    /// no bus monitor mode, which shows only here.
+    /// [`Unsupported`](BusError::Unsupported) for device management, which is
+    /// no way to a bus, and for bus monitor mode over routing. Otherwise the
+    /// errors of the connection.
+    pub async fn open(target: &BusTarget, mode: CaptureMode) -> BusResult<Self> {
+        let (access, medium) = match (target, mode) {
+            (BusTarget::Ip(server), CaptureMode::Telegrams) => {
+                let (connector, info) = IpTunnelConnector::connect(*server).await?;
+
+                (Access::Tunnel(Box::new(connector)), info.medium)
+            }
+            (BusTarget::Ip(server), CaptureMode::BusMonitor) => {
+                let medium = medium_of(*server).await;
+                let (connector, _) = IpTunnelConnector::connect_bus_monitor(*server).await?;
+
+                (Access::Tunnel(Box::new(connector)), medium)
+            }
+
+            // A TCP connection that is given up leaves nothing behind: the
+            // server ends what was in it (03/08/02 §8.4.3.3).
+            (BusTarget::IpSecureTunnel(target), CaptureMode::Telegrams) => {
+                let open = IpSecureTunnelConnector::connect(target.clone());
+                let (connector, info) =
+                    tokio::time::timeout(SECURE_OPEN_TIMEOUT, open).await.map_err(|_| BusError::Timeout)??;
+
+                (Access::SecureTunnel(Box::new(connector)), info.medium)
+            }
+            (BusTarget::IpSecureTunnel(target), CaptureMode::BusMonitor) => {
+                let medium = medium_of(target.server).await;
+                let open = IpSecureTunnelConnector::connect_bus_monitor(target.clone());
+                let (connector, _) =
+                    tokio::time::timeout(SECURE_OPEN_TIMEOUT, open).await.map_err(|_| BusError::Timeout)??;
+
+                (Access::SecureTunnel(Box::new(connector)), medium)
+            }
+
+            (BusTarget::IpRouting(target), CaptureMode::Telegrams) => {
+                let (mut connector, info) = IpRoutingConnector::connect(*target).await?;
+                connector.keep_own_frames();
+
+                (Access::Routing(Box::new(connector)), info.medium)
+            }
+            (BusTarget::IpRouting(_), CaptureMode::BusMonitor) => {
+                return Err(BusError::Unsupported("bus monitor mode over KNXnet/IP routing"));
+            }
+
+            #[cfg(feature = "usb")]
+            (BusTarget::Usb(selector), CaptureMode::Telegrams) => {
+                let (connector, info) = super::UsbConnector::connect(selector).await?;
+
+                (Access::Usb(Box::new(connector)), info.medium)
+            }
+            #[cfg(feature = "usb")]
+            (BusTarget::Usb(selector), CaptureMode::BusMonitor) => {
+                let (connector, info) = super::UsbConnector::connect_bus_monitor(selector).await?;
+
+                (Access::Usb(Box::new(connector)), info.medium)
+            }
+
+            (BusTarget::IpDeviceManagement(_), _) => {
+                return Err(BusError::Unsupported("listening to a bus over device management"));
+            }
+        };
+
+        Ok(Self { access, mode, medium, pending: None })
+    }
+
+    pub fn mode(&self) -> CaptureMode {
+        self.mode
+    }
+
+    /// The medium behind the interface, which decides how the raw frames of
+    /// bus monitor mode are built. `None` if the interface does not say.
+    pub fn medium(&self) -> Option<BusMedium> {
+        self.medium
+    }
+
+    /// Wait for the next message, and keep the connection alive meanwhile: a
+    /// call has to be pending most of the time, or the server gives up.
+    ///
+    /// Cancel-safe: dropping the future loses nothing.
+    ///
+    /// # Errors
+    ///
+    /// The connection is lost, and later calls fail as well.
+    pub async fn recv(&mut self) -> BusResult<Captured> {
+        if let Some(frame) = self.pending.take() {
+            return Ok(Captured::Frame(frame));
+        }
+
+        let captured = match &mut self.access {
+            Access::Tunnel(connector) => Captured::Frame(connector.recv_cemi().await?),
+            Access::SecureTunnel(connector) => Captured::Frame(connector.recv_cemi().await?),
+            Access::Routing(connector) => connector.recv_captured().await?,
+            #[cfg(feature = "usb")]
+            Access::Usb(connector) => Captured::Frame(connector.recv_cemi().await?),
+        };
+
+        // In bus monitor mode the report comes with the frame after the gap.
+        Ok(match captured {
+            Captured::Frame(frame) if follows_a_loss(&frame) => {
+                self.pending = Some(frame);
+
+                Captured::Lost(None)
+            }
+            captured => captured,
+        })
+    }
+
+    /// Give the interface back as it was, out of bus monitor mode.
+    ///
+    /// # Errors
+    ///
+    /// The interface did not confirm it. A USB interface may then still be in
+    /// bus monitor mode, until something opens it again.
+    pub async fn close(mut self) -> BusResult<()> {
+        match &mut self.access {
+            Access::Tunnel(connector) => connector.close().await,
+            Access::SecureTunnel(connector) => connector.close().await,
+            Access::Routing(connector) => connector.close().await,
+            #[cfg(feature = "usb")]
+            Access::Usb(connector) => connector.close().await,
+        }
+    }
+}
+
+/// The medium that `server` says it is on. A tunnel is asked for it over the
+/// tunnelling features, but a bus monitor tunnel may have none.
+async fn medium_of(server: SocketAddrV4) -> Option<BusMedium> {
+    match ask_server(server, MEDIUM_TIMEOUT).await {
+        Ok(found) => found?.medium,
+        Err(error) => {
+            log::debug!("{server} was not asked for its medium: {error}");
+
+            None
+        }
+    }
+}
+
+/// Whether `cemi` is a frame of bus monitor mode whose status says that others
+/// were lost before it (03/06/03 §4.1.5.8.1).
+fn follows_a_loss(cemi: &[u8]) -> bool {
+    let [code, length, rest @ ..] = cemi else { return false };
+
+    if CemiMessageCode::from(*code) != CemiMessageCode::LBusmonInd {
+        return false;
+    }
+
+    AdditionalInfoIter::new(rest.get(..usize::from(*length)).unwrap_or_default())
+        .filter(|info| info.info_type == AdditionalInfoType::BusmonitorStatus)
+        .filter_map(|info| info.data.first())
+        .any(|status| BusmonitorStatus::from(*status).lost)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    use tokio::net::UdpSocket;
+    use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, ServiceFamily, TunnelingCRD, TunnelingLayer};
+    use zweidraehte_proto::messages::knxip::{
+        ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectResponseBuilder, KNXnetIPServiceType,
+        TunnelingRequestBuilder, peek_service_type,
+    };
+    use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
+
+    use super::*;
+    use crate::IndividualAddress;
+    use crate::connector::discovery::tests::extended_response;
+    use crate::connector::{DeviceManagementTarget, RoutingTarget};
+
+    const CHANNEL: u8 = 7;
+
+    fn octets(packet: &impl SerializablePacket) -> Vec<u8> {
+        let mut octets = vec![0; packet.bytes_len()];
+        let mut slice: &mut [u8] = &mut octets;
+        slice.serialize(packet);
+
+        octets
+    }
+
+    /// A server for one connection, which answers the connection request with
+    /// `status`, sends `frames` and stops once it is told to disconnect.
+    async fn serve(server: UdpSocket, status: ConnectionStatus, frames: Vec<Vec<u8>>) -> TunnelingLayer {
+        let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+        let here = HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() };
+        let mut layer = None;
+        let mut datagram = [0; 256];
+
+        loop {
+            let (length, client) = server.recv_from(&mut datagram).await.expect("a datagram");
+            let request = &datagram[..length];
+
+            match peek_service_type(request) {
+                Ok(KNXnetIPServiceType::SearchRequestExtended) => {
+                    let families = [ServiceFamily::Core, ServiceFamily::Tunneling];
+                    let answer = extended_response(here, "Line", &families, &[]);
+                    server.send_to(&answer, client).await.expect("an answer");
+                }
+                Ok(KNXnetIPServiceType::ConnectRequest) => {
+                    let connect = { request }.parse::<ConnectRequest>().expect("a CONNECT_REQUEST");
+                    let CRI::Tunnel(tunnel) = connect.cri else { panic!("a tunnel") };
+                    let refused = status != ConnectionStatus::NoError;
+
+                    let crd = CRD::Tunnel(TunnelingCRD::new(IndividualAddress::new(1, 1, 250)));
+                    let answer = ConnectResponseBuilder::new(CHANNEL, status, here, (!refused).then_some(crd));
+                    server.send_to(&octets(&answer), client).await.expect("an answer");
+
+                    if refused {
+                        return tunnel.knx_layer;
+                    }
+
+                    layer = Some(tunnel.knx_layer);
+                    for (sequence, frame) in (0..).zip(&frames) {
+                        let request = TunnelingRequestBuilder::with_payload(CHANNEL, sequence, frame);
+                        server.send_to(&octets(&request), client).await.expect("a frame");
+                    }
+                }
+                Ok(KNXnetIPServiceType::DisconnectRequest) => {
+                    let answer = DisconnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError);
+                    server.send_to(&octets(&answer), client).await.expect("an answer");
+
+                    return layer.expect("it was connected");
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn loopback() -> (UdpSocket, BusTarget) {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).await.expect("a loopback socket");
+        let SocketAddr::V4(at) = socket.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+
+        (socket, BusTarget::Ip(at))
+    }
+
+    #[tokio::test]
+    async fn bus_monitor_mode_delivers_raw_frames_with_the_medium_and_the_gaps() {
+        let (socket, target) = loopback().await;
+        let acknowledge = vec![0x2B, 0x03, 0x03, 0x01, 0x00, 0xCC];
+        let after_a_gap = vec![0x2B, 0x03, 0x03, 0x01, 0x09, 0x0C];
+        let frames = vec![acknowledge.clone(), after_a_gap.clone()];
+        let server = tokio::spawn(serve(socket, ConnectionStatus::NoError, frames));
+
+        let mut capture = CaptureConnection::open(&target, CaptureMode::BusMonitor).await.expect("it opens");
+        assert_eq!(capture.medium(), Some(BusMedium::Tp1));
+
+        for expected in [Captured::Frame(acknowledge), Captured::Lost(None), Captured::Frame(after_a_gap)] {
+            assert_eq!(capture.recv().await.expect("a message"), expected);
+        }
+
+        capture.close().await.expect("the server confirms");
+        assert_eq!(server.await.expect("the server ran"), TunnelingLayer::BusMonitor);
+    }
+
+    #[tokio::test]
+    async fn an_interface_without_bus_monitor_mode_is_told_from_other_refusals() {
+        for status in [ConnectionStatus::LayerNotSupported, ConnectionStatus::NoMoreConnections] {
+            let (socket, target) = loopback().await;
+            let server = tokio::spawn(serve(socket, status, Vec::new()));
+
+            let error = CaptureConnection::open(&target, CaptureMode::BusMonitor).await.err().expect("it is refused");
+            match status {
+                ConnectionStatus::LayerNotSupported => assert!(matches!(error, BusError::BusMonitorRefused)),
+                _ => assert!(matches!(error, BusError::ConnectionRefused { .. })),
+            }
+
+            server.await.expect("the server ran");
+        }
+    }
+
+    /// These are refused before anything is sent.
+    #[tokio::test]
+    async fn what_cannot_be_listened_to_is_unsupported() {
+        let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 3671);
+        let routing = BusTarget::IpRouting(RoutingTarget::new(IndividualAddress::new(1, 0, 250)));
+        let management = BusTarget::IpDeviceManagement(DeviceManagementTarget::Plain(server));
+
+        for (target, mode) in [(routing, CaptureMode::BusMonitor), (management, CaptureMode::Telegrams)] {
+            let error = CaptureConnection::open(&target, mode).await.err().expect("it is refused");
+            assert!(matches!(error, BusError::Unsupported(_)), "{error}");
+        }
+    }
+
+    #[test]
+    fn only_the_status_of_a_monitored_frame_tells_of_a_loss() {
+        assert!(follows_a_loss(&[0x2B, 0x03, 0x03, 0x01, 0x08, 0xCC]));
+        // The timestamp in front of the status is passed over.
+        assert!(follows_a_loss(&[0x2B, 0x07, 0x04, 0x02, 0x08, 0x08, 0x03, 0x01, 0x08, 0xCC]));
+
+        assert!(!follows_a_loss(&[0x2B, 0x03, 0x03, 0x01, 0xF7, 0xCC]));
+        assert!(!follows_a_loss(&[0x29, 0x03, 0x03, 0x01, 0x08, 0xCC]));
+        // Cut off, or without a status.
+        assert!(!follows_a_loss(&[0x2B, 0x03, 0x03, 0x01]));
+        assert!(!follows_a_loss(&[0x2B, 0x00, 0xCC]));
+        assert!(!follows_a_loss(&[]));
+    }
+}

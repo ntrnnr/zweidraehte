@@ -1,0 +1,365 @@
+//! Listening to the traffic an interface sees.
+//!
+//! ```text
+//! thread:     open ── recv ── recv ── ... ── lost ── pause ── open ── ...
+//!                      │       │              │
+//!                      v       v              v
+//!                 a recording that both sides know, with a limit
+//!                                  │
+//! front end:                    poll ── add to the recording it shows
+//! ```
+//!
+//! The thread never waits for the front end, since a server ends a connection
+//! whose telegrams are not acknowledged within a second. A front end that does
+//! not poll, such as a hidden window, costs no more memory than the limit.
+//!
+//! Nothing is sent to the bus: a [`CaptureConnection`] cannot.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, SystemTime};
+
+use tokio::sync::watch;
+use zweidraehte_client::{BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured};
+
+use crate::interface::target_label;
+
+mod recording;
+
+pub use recording::{Entry, Event, Frame, Recording, Source};
+
+/// How many entries a capture keeps. The oldest go first.
+///
+/// A TP1 line that is never quiet has about 50 telegrams a second, and an
+/// acknowledgement to each in bus monitor mode: this is a quarter of an hour of
+/// the worst case, and days of an ordinary house.
+pub const ENTRY_LIMIT: usize = 100_000;
+
+/// The pause before a lost connection is tried again.
+const RETRY_PAUSE: Duration = Duration::from_secs(2);
+
+/// How long the end of the program waits for the interface to be given back.
+/// The longest step of an open connection is a server that does not confirm
+/// the end of its tunnel within 3 s; its secure session follows.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// What a capture is doing.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub enum CaptureState {
+    #[default]
+    Stopped,
+    Connecting,
+    Receiving,
+    /// The connection got lost, and is tried again until it is back or the
+    /// capture is stopped. The error is that of the last attempt.
+    Reconnecting(Arc<BusError>),
+    /// The interface is being given back.
+    Stopping,
+    /// The capture ended by itself: the interface could not be opened, or did
+    /// not confirm that it left bus monitor mode.
+    /// [`BusError::BusMonitorRefused`] is an interface without that mode.
+    Failed(Arc<BusError>),
+}
+
+impl CaptureState {
+    /// Whether the interface is in use, or about to be.
+    pub fn is_running(&self) -> bool {
+        !matches!(self, Self::Stopped | Self::Failed(_))
+    }
+}
+
+/// The traffic of an interface, recorded in the background.
+///
+/// Dropping it gives the interface back, and waits for that: a program that
+/// ended first would leave a USB interface in bus monitor mode.
+pub struct Capture {
+    recording: Recording,
+    /// What the threads recorded since the last poll.
+    inbox: Arc<Mutex<Recording>>,
+    run: Option<Run>,
+    retry_pause: Duration,
+}
+
+/// One start of the capture, with the thread that serves it.
+struct Run {
+    /// Turns true to end the thread. It ends as well if this is dropped.
+    stop: watch::Sender<bool>,
+    state: Arc<Mutex<CaptureState>>,
+    /// Set with every change of `state`, until the front end polls.
+    has_changed: Arc<AtomicBool>,
+    /// Closed once the thread is through; nothing is ever sent.
+    finished: Receiver<()>,
+    thread: JoinHandle<()>,
+}
+
+impl Default for Capture {
+    fn default() -> Self {
+        Self::with_limit(ENTRY_LIMIT)
+    }
+}
+
+impl Capture {
+    /// A capture that keeps `limit` entries.
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            recording: Recording::new(limit),
+            inbox: Arc::new(Mutex::new(Recording::new(limit))),
+            run: None,
+            retry_pause: RETRY_PAUSE,
+        }
+    }
+
+    /// Listen to `target`, and call `notify` from the thread whenever
+    /// [`poll`](Self::poll) has something new. What is recorded already stays.
+    ///
+    /// A capture that runs is stopped first. The new one opens its interface
+    /// only after the old one gave its own back, as both may be the same.
+    pub fn start(&mut self, target: BusTarget, mode: CaptureMode, notify: impl Fn() + Send + 'static) {
+        let previous = self.run.take().map(|run| {
+            run.request_stop();
+
+            run.thread
+        });
+
+        let (stop, stopped) = watch::channel(false);
+        let (finishing, finished) = channel();
+        let state = Arc::new(Mutex::new(CaptureState::Connecting));
+        let has_changed = Arc::new(AtomicBool::new(true));
+
+        let listener = Listener {
+            source: Source { interface: target_label(&target), mode, medium: None },
+            target,
+            stopped,
+            state: state.clone(),
+            has_changed: has_changed.clone(),
+            inbox: self.inbox.clone(),
+            retry_pause: self.retry_pause,
+            notify,
+        };
+        let thread = std::thread::spawn(move || {
+            // A thread that panicked has dropped its connection already.
+            if let Some(previous) = previous {
+                let _ = previous.join();
+            }
+
+            listener.run(finishing);
+        });
+
+        self.run = Some(Run { stop, state, has_changed, finished, thread });
+    }
+
+    /// Give the interface back. It takes a moment, and [`state`](Self::state)
+    /// tells when it is done.
+    pub fn stop(&mut self) {
+        if let Some(run) = &self.run {
+            run.request_stop();
+        }
+    }
+
+    /// Take over what was recorded in the meantime. Returns whether there was
+    /// anything, or whether the state is another.
+    pub fn poll(&mut self) -> bool {
+        let recorded = lock(&self.inbox).take();
+        let has_recorded = !recorded.is_empty();
+        self.recording.append(recorded);
+
+        let has_changed = self.run.as_ref().is_some_and(|run| run.has_changed.swap(false, Ordering::Relaxed));
+
+        has_recorded || has_changed
+    }
+
+    pub fn state(&self) -> CaptureState {
+        let Some(run) = &self.run else { return CaptureState::Stopped };
+        let state = lock(&run.state).clone();
+
+        // The thread sets a state of rest before it ends. One that ended in
+        // any other did so in a panic.
+        if state.is_running() && run.thread.is_finished() && lock(&run.state).is_running() {
+            return CaptureState::Failed(Arc::new(BusError::WorkerGone));
+        }
+
+        state
+    }
+
+    /// What was recorded up to the last [`poll`](Self::poll).
+    pub fn recording(&self) -> &Recording {
+        &self.recording
+    }
+
+    /// Forget what was recorded. A capture that runs goes on.
+    pub fn clear(&mut self) {
+        lock(&self.inbox).clear();
+        self.recording.clear();
+    }
+}
+
+impl Drop for Capture {
+    fn drop(&mut self) {
+        let Some(run) = self.run.take() else { return };
+        run.request_stop();
+
+        // Either way there is nothing more to do: the thread is through, or
+        // the interface does not answer.
+        let _ = run.finished.recv_timeout(CLOSE_TIMEOUT);
+    }
+}
+
+impl Run {
+    fn request_stop(&self) {
+        let mut state = lock(&self.state);
+
+        // Under the lock, so that it does not replace a state of rest that the
+        // thread has just set.
+        if state.is_running() {
+            *state = CaptureState::Stopping;
+            self.has_changed.store(true, Ordering::Relaxed);
+        }
+        self.stop.send_replace(true);
+    }
+}
+
+fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
+    shared.lock().expect("no holder of the lock panics")
+}
+
+// ================================================================================
+// The thread
+// ================================================================================
+
+/// What the thread of one [`Run`] needs.
+struct Listener<N> {
+    target: BusTarget,
+    /// The medium is that of the connection that is open.
+    source: Source,
+    stopped: watch::Receiver<bool>,
+    state: Arc<Mutex<CaptureState>>,
+    has_changed: Arc<AtomicBool>,
+    inbox: Arc<Mutex<Recording>>,
+    retry_pause: Duration,
+    notify: N,
+}
+
+impl<N: Fn()> Listener<N> {
+    /// Listen until told to stop. `_finishing` is dropped at the end, which
+    /// [`Capture`] waits for when it is dropped.
+    fn run(mut self, _finishing: Sender<()>) {
+        let result = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime.block_on(self.listen()),
+            Err(error) => Err(error.into()),
+        };
+
+        self.set_state(match result {
+            Ok(()) => CaptureState::Stopped,
+            Err(error) => CaptureState::Failed(Arc::new(error)),
+        });
+    }
+
+    async fn listen(&mut self) -> BusResult<()> {
+        let mut had_connection = false;
+
+        while !self.is_stopped() {
+            // Opening is not interrupted by a stop. Half of it would leave a
+            // USB interface in bus monitor mode, or a server with a tunnel
+            // that nobody uses for two minutes. It has time limits of its own.
+            let error = match CaptureConnection::open(&self.target, self.source.mode).await {
+                Ok(connection) => {
+                    had_connection = true;
+
+                    match self.receive(connection).await {
+                        Ok(()) => return Ok(()),
+                        Err(Ended::NotClosed(error)) => return Err(error),
+                        Err(Ended::Lost(error)) => {
+                            let error = Arc::new(error);
+                            self.record(Event::Disconnected(error.clone()));
+
+                            error
+                        }
+                    }
+                }
+                Err(_) if self.is_stopped() => return Ok(()),
+                // An interface that never answered was probably chosen wrongly,
+                // and one without bus monitor mode does not get it by waiting.
+                Err(error) if !had_connection || matches!(error, BusError::BusMonitorRefused) => return Err(error),
+                // No entry for each attempt: a night without the interface
+                // would push everything else out of the recording.
+                Err(error) => Arc::new(error),
+            };
+
+            self.set_state(CaptureState::Reconnecting(error));
+            let _ = tokio::time::timeout(self.retry_pause, self.stopped.wait_for(|stopped| *stopped)).await;
+        }
+
+        Ok(())
+    }
+
+    /// Record what comes over `connection`, until told to stop.
+    async fn receive(&mut self, mut connection: CaptureConnection) -> Result<(), Ended> {
+        self.source.medium = connection.medium();
+        self.record(Event::Connected(self.source.clone()));
+        self.set_state(CaptureState::Receiving);
+
+        loop {
+            let captured = tokio::select! {
+                // An error as well: the sender is gone with the `Capture`.
+                _ = self.stopped.wait_for(|stopped| *stopped) => {
+                    return connection.close().await.map_err(Ended::NotClosed);
+                }
+                captured = connection.recv() => captured,
+            };
+
+            match captured {
+                Ok(Captured::Frame(octets)) => {
+                    let medium = self.source.medium;
+                    self.record(Event::Frame(Frame { octets: octets.into(), medium }));
+                }
+                Ok(Captured::Lost(count)) => self.record(Event::FramesLost(count)),
+                Ok(other) => log::warn!("The capture does not know what to do with {other:?}"),
+                Err(error) => {
+                    // The interface may be there still, and in bus monitor
+                    // mode. The first error is the one that tells something.
+                    if let Err(error) = connection.close().await {
+                        log::debug!("The lost connection could not be closed: {error}");
+                    }
+
+                    return Err(Ended::Lost(error));
+                }
+            }
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        *self.stopped.borrow() || self.stopped.has_changed().is_err()
+    }
+
+    fn record(&self, event: Event) {
+        lock(&self.inbox).push(Entry { time: SystemTime::now(), event });
+        (self.notify)();
+    }
+
+    fn set_state(&self, new: CaptureState) {
+        {
+            let mut state = lock(&self.state);
+
+            // A capture that was told to stop shows nothing else until it is.
+            if matches!(*state, CaptureState::Stopping) && new.is_running() {
+                return;
+            }
+            *state = new;
+            self.has_changed.store(true, Ordering::Relaxed);
+        }
+        (self.notify)();
+    }
+}
+
+/// How a connection came to its end, other than by a stop that went well.
+enum Ended {
+    Lost(BusError),
+    /// It was to be closed, and the interface did not confirm that.
+    NotClosed(BusError),
+}
+
+#[cfg(test)]
+mod tests;

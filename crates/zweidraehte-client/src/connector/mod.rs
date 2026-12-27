@@ -17,6 +17,7 @@ use zweidraehte_proto::device::MaskVersion;
 
 use crate::bus::BusResult as Result;
 
+mod capture;
 mod discovery;
 mod ip_device_management;
 mod ip_routing;
@@ -26,6 +27,7 @@ mod target;
 #[cfg(feature = "usb")]
 mod usb;
 
+pub use capture::{CaptureConnection, CaptureMode, Captured};
 #[cfg(feature = "usb")]
 pub use discovery::search_usb;
 pub use discovery::{

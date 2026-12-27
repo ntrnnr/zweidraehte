@@ -251,17 +251,34 @@ impl UsbConnector {
         Err(Error::Usb("no matching KNX USB interface found".into()))
     }
 
-    /// Open a USB interface as a passive cEMI bus monitor.
+    /// Open a USB interface as a passive cEMI bus monitor, until
+    /// [`close`](KnxConnector::close) puts it back.
     ///
     /// `recv_cemi` then yields raw L_Busmon.ind messages (code 0x2B),
     /// including link-layer ACKs where the interface supports them.
-    pub async fn connect_bus_monitor(selector: &UsbSelector) -> Result<Self> {
-        let (mut connector, _) = Self::connect(selector).await?;
-        connector
-            .prop_write(interface::CEMI_SERVER_OBJECT, interface::PID_COMM_MODE, &[interface::COMM_MODE_BUS_MONITOR])
-            .await?;
+    ///
+    /// # Errors
+    ///
+    /// [`BusMonitorRefused`](Error::BusMonitorRefused) from an interface
+    /// without the mode, which is optional (03/06/03 §4.2.2.4.2).
+    pub async fn connect_bus_monitor(selector: &UsbSelector) -> Result<(Self, ConnectorInfo)> {
+        let (mut connector, info) = Self::connect(selector).await?;
 
+        // Set before the answer: an interface may have switched although its
+        // confirmation got lost, and is then put back below.
         connector.bus_monitor = true;
+
+        let switched = connector
+            .prop_write(interface::CEMI_SERVER_OBJECT, interface::PID_COMM_MODE, &[interface::COMM_MODE_BUS_MONITOR])
+            .await;
+        if let Err(error) = switched {
+            let _ = connector.close().await;
+
+            return Err(match error {
+                Error::LocalPropertyRefused { .. } => Error::BusMonitorRefused,
+                error => error,
+            });
+        }
 
         let mode = match connector.prop_read(interface::CEMI_SERVER_OBJECT, interface::PID_COMM_MODE).await {
             Ok(mode) => mode,
@@ -274,10 +291,10 @@ impl UsbConnector {
         if mode.first() != Some(&interface::COMM_MODE_BUS_MONITOR) {
             let _ = connector.close().await;
 
-            return Err(Error::Usb(format!("USB interface refused bus-monitor mode: {mode:02X?}")));
+            return Err(Error::BusMonitorRefused);
         }
 
-        Ok(connector)
+        Ok((connector, info))
     }
 
     // ========================================================================
@@ -448,7 +465,9 @@ impl UsbConnector {
         // A read the interface refused counts no element (03/06/03
         // §4.1.7.3.7); what follows is the error code, not a value.
         if confirmation.count == 0 {
-            return Err(Error::Usb(format!("the interface refused to read property {property_id}")));
+            let code = confirmation.data.first().copied();
+
+            return Err(Error::LocalPropertyRefused { object_type, property_id, code });
         }
 
         Ok(confirmation.data.to_vec())
@@ -462,7 +481,9 @@ impl UsbConnector {
 
         let confirmation = bytes.parse::<CemiLocalMgmt<_>>().map_err(|_| Error::Parse("M_PropWrite.con"))?;
         if confirmation.count == 0 {
-            return Err(Error::Usb(format!("the interface refused to write property {property_id}")));
+            let code = confirmation.data.first().copied();
+
+            return Err(Error::LocalPropertyRefused { object_type, property_id, code });
         }
 
         Ok(())

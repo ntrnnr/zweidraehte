@@ -42,7 +42,9 @@ pub struct SecureTunnelTarget {
     pub server: SocketAddrV4,
     pub credentials: SecureCredentials,
     /// The tunnelling address to open the tunnel on (an extended CRI);
-    /// `None` lets the server choose among the user's addresses.
+    /// `None` lets the server choose among the user's addresses. A
+    /// [`CaptureConnection`](super::CaptureConnection) in bus monitor mode
+    /// leaves the choice to the server too, as it sends nothing.
     pub tunnel_address: Option<IndividualAddress>,
     /// The KNX serial number the client's wrappers carry.
     pub serial: [u8; 6],
@@ -207,13 +209,24 @@ enum Fatal {
 impl IpSecureTunnelConnector {
     /// Connect, authenticate, and open the tunnel.
     pub async fn connect(target: SecureTunnelTarget) -> Result<(Self, ConnectorInfo)> {
+        let kind = target.kind();
+
+        Self::open(target, kind).await
+    }
+
+    /// The same with a bus monitor tunnel, which cannot send (03/08/04
+    /// §2.4); [`CaptureConnection`](super::CaptureConnection) hands it out.
+    pub(super) async fn connect_bus_monitor(target: SecureTunnelTarget) -> Result<(Self, ConnectorInfo)> {
+        Self::open(target, ConnectionKind::BusMonitor).await
+    }
+
+    async fn open(target: SecureTunnelTarget, kind: ConnectionKind) -> Result<(Self, ConnectorInfo)> {
         let stream = TcpStream::connect(target.server).await?;
         stream.set_nodelay(true)?;
 
         let mut entropy = [0u8; 32];
         getrandom::fill(&mut entropy).expect("OS CSPRNG is available");
 
-        let kind = target.kind();
         let (secure, effects) = SecureSession::start(Instant::now(), entropy, target.credentials, target.serial);
 
         let mut connector = Self {
@@ -385,6 +398,7 @@ impl IpSecureTunnelConnector {
             Fatal::Secure(error) => Error::SecureSession { addr: self.server, error },
             Fatal::StreamClosed => Error::ConnectionClosed(self.server),
             Fatal::Tunnel(SessionError::Refused(status)) => Error::ConnectionRefused { addr: self.server, status },
+            Fatal::Tunnel(SessionError::BusMonitorRefused) => Error::BusMonitorRefused,
             Fatal::Tunnel(SessionError::ConnectTimeout) => Error::Timeout,
             Fatal::Tunnel(SessionError::Malformed) => Error::Parse("malformed CONNECT_RESPONSE"),
             Fatal::Tunnel(SessionError::AckTimeout) => Error::AckTimeout,
