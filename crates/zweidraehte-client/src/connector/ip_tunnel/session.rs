@@ -806,6 +806,8 @@ impl TunnelSession {
         let Some(&[_, channel, sequence_counter, _]) = data.get(6..CEMI_OFFSET) else { return Err(Vec::new()) };
 
         if channel != self.channel_id {
+            log::warn!("Discarding {service_type} for channel {channel} (ours is {})", self.channel_id);
+
             return Err(Vec::new());
         }
 

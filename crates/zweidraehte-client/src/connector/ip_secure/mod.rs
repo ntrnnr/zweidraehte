@@ -540,3 +540,106 @@ mod tests {
         assert_eq!(without.err(), Some(KeyringTunnelError::NoManagementPassword(host)));
     }
 }
+
+/// Listening over a secure tunnel, against a server on the loopback interface.
+#[cfg(test)]
+mod listening_tests {
+    use tokio::net::TcpListener;
+    use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
+    use zweidraehte_proto::messages::knxip::{
+        ConnectRequest, ConnectResponseBuilder, ConnectionStatus, KNXnetIPServiceType, SessionStatusCode,
+        TunnelingRequestBuilder, peek_service_type,
+    };
+    use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
+
+    use super::session::tests::{DAC, Server, credentials, status};
+    use super::*;
+    use crate::connector::BusTarget;
+    use crate::connector::capture::{CaptureConnection, CaptureMode, Captured};
+
+    const SESSION: u16 = 7;
+    const CHANNEL: u8 = 9;
+
+    fn octets(packet: &impl SerializablePacket) -> Vec<u8> {
+        let mut octets = vec![0; packet.bytes_len()];
+        let mut slice: &mut [u8] = &mut octets;
+        slice.serialize(packet);
+
+        octets
+    }
+
+    async fn read_frame(stream: &mut TcpStream) -> Vec<u8> {
+        let mut frame = vec![0; HEADER_LENGTH];
+        stream.read_exact(&mut frame).await.expect("a header");
+        frame.resize(usize::from(u16::from_be_bytes([frame[4], frame[5]])), 0);
+        stream.read_exact(&mut frame[HEADER_LENGTH..]).await.expect("the rest");
+
+        frame
+    }
+
+    /// Serve one tunnel that delivers `frames`, and return its layer. The
+    /// stream is cut into pieces that are no frames, as a server may do.
+    async fn serve(listener: TcpListener, frames: Vec<Vec<u8>>) -> TunnelingLayer {
+        let (mut stream, _) = listener.accept().await.expect("a client");
+        let mut server = Server::answer(&read_frame(&mut stream).await);
+        stream.write_all(&server.response(SESSION, &DAC)).await.expect("it is sent");
+
+        read_frame(&mut stream).await;
+        let success = server.wrap(SESSION, 0, &status(SessionStatusCode::AuthenticationSuccess));
+        stream.write_all(&success).await.expect("it is sent");
+
+        let (_, request) = server.unwrap(&read_frame(&mut stream).await);
+        let CRI::Tunnel(cri) = { &request[..] }.parse::<ConnectRequest>().expect("a CONNECT_REQUEST").cri else {
+            panic!("a tunnel")
+        };
+        let endpoint = HPAI::Ipv4Tcp { addr: std::net::Ipv4Addr::UNSPECIFIED, port: 0 };
+        let crd = CRD::Tunnel(TunnelingCRD::new(IndividualAddress::new(1, 1, 250)));
+        let accepted = ConnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError, endpoint, Some(crd));
+
+        let mut sent = server.wrap(SESSION, 1, &octets(&accepted));
+        for (sequence, frame) in (0..).zip(&frames) {
+            let request = octets(&TunnelingRequestBuilder::with_payload(CHANNEL, sequence, frame));
+            sent.extend(server.wrap(SESSION, 2 + u64::from(sequence), &request));
+        }
+        for piece in sent.chunks(30) {
+            stream.write_all(piece).await.expect("it is sent");
+            stream.flush().await.expect("it is sent");
+            tokio::task::yield_now().await;
+        }
+
+        // The questions about features stay unanswered.
+        loop {
+            let (_, request) = server.unwrap(&read_frame(&mut stream).await);
+            if peek_service_type(&request) == Ok(KNXnetIPServiceType::DisconnectRequest) {
+                return cri.knx_layer;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn both_modes_deliver_what_a_secure_tunnel_carries() {
+        let telegram = vec![0x29, 0x00, 0xBC, 0xE0, 0x11, 0x05, 0x0A, 0x03, 0x01, 0x00, 0x81];
+        let monitored = [[0xCC], [0x0C], [0xC0]].map(|raw| [&[0x2B, 0x03, 0x03, 0x01, 0x00], &raw[..]].concat());
+
+        for (mode, layer, frames) in [
+            (CaptureMode::Telegrams, TunnelingLayer::LinkLayer, vec![telegram.clone(), telegram]),
+            (CaptureMode::BusMonitor, TunnelingLayer::BusMonitor, monitored.to_vec()),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.expect("a loopback socket");
+            let std::net::SocketAddr::V4(at) = listener.local_addr().expect("a bound socket") else {
+                panic!("an IPv4 socket")
+            };
+            let server = tokio::spawn(serve(listener, frames.clone()));
+
+            let target = BusTarget::IpSecureTunnel(SecureTunnelTarget::new(at, credentials()));
+            let mut capture = CaptureConnection::open(&target, mode).await.expect("it opens");
+            for frame in frames {
+                assert_eq!(capture.recv().await.expect("a frame"), Captured::Frame(frame));
+            }
+
+            // The server does not confirm the end, and just goes.
+            let _ = capture.close().await;
+            assert_eq!(server.await.expect("the server ran"), layer);
+        }
+    }
+}

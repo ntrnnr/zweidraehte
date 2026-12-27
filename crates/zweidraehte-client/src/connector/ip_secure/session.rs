@@ -255,13 +255,25 @@ impl SecureSession {
                 self.handle_response(frame, now)
             }
             (State::AwaitingStatus { .. } | State::Open, Ok(KNXnetIPServiceType::SecureWrapper)) => {
-                let Some(inner) = self.unwrap(frame) else { return Vec::new() };
+                let Some(inner) = self.unwrap(frame) else {
+                    log::debug!(
+                        "Discarding a wrapper of {} octets: not of this session, repeated or not authentic",
+                        frame.len()
+                    );
+
+                    return Vec::new();
+                };
+                log::trace!("Unwrapped {inner:02X?}");
 
                 self.handle_inner(inner, now)
             }
             // Plain frames, and anything out of place, are ignored: inside
             // a session the server answers only wrapped (§2.4.1).
-            _ => Vec::new(),
+            (_, service) => {
+                log::debug!("Ignoring {service:?} outside of a wrapper");
+
+                Vec::new()
+            }
         }
     }
 
@@ -370,20 +382,20 @@ impl SecureSession {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
-    const DAC: [u8; 16] = [0xD0; 16];
+    pub const DAC: [u8; 16] = [0xD0; 16];
     const PASSWORD: [u8; 16] = [0x22; 16];
     const SERVER_SERIAL: [u8; 6] = [0x00, 0xFA, 0, 0, 0, 0x10];
 
-    fn credentials() -> SecureCredentials {
+    pub fn credentials() -> SecureCredentials {
         SecureCredentials { user_id: 2, password_hash: PASSWORD, device_authentication_code: Some(DAC) }
     }
 
     /// The server's side of the handshake and of its wrappers, built from
     /// the same primitives the device stack uses.
-    struct Server {
+    pub struct Server {
         public: [u8; 32],
         client_public: [u8; 32],
         key: [u8; 16],
@@ -391,7 +403,7 @@ mod tests {
     }
 
     impl Server {
-        fn answer(request: &[u8]) -> Self {
+        pub fn answer(request: &[u8]) -> Self {
             // SESSION_REQUEST: header(6) | TCP route-back HPAI(8) | X(32).
             assert_eq!(request.len(), 46);
             assert_eq!(request[6..14], [0x08, 0x02, 0, 0, 0, 0, 0, 0]);
@@ -403,13 +415,13 @@ mod tests {
             Self { public, client_public, key, seq: 0 }
         }
 
-        fn response(&self, session_id: u16, code: &[u8; 16]) -> Vec<u8> {
+        pub fn response(&self, session_id: u16, code: &[u8; 16]) -> Vec<u8> {
             let xor = ip_secure_ccm::xor_public_keys(&self.client_public, &self.public);
             let mac = ip_secure_ccm::session_response_mac(code, session_id, &xor);
             serialize(&zweidraehte_proto::messages::knxip::SessionResponseBuilder::new(session_id, self.public, mac))
         }
 
-        fn wrap(&mut self, session_id: u16, seq: u64, frame: &[u8]) -> Vec<u8> {
+        pub fn wrap(&mut self, session_id: u16, seq: u64, frame: &[u8]) -> Vec<u8> {
             self.seq = seq;
 
             let nonce = IpSecureNonce { seq_info: seq48(seq), serial_number: SERVER_SERIAL, message_tag: UNICAST_TAG };
@@ -420,7 +432,7 @@ mod tests {
         }
 
         /// Unwrap a client wrapper: its sequence number and inner frame.
-        fn unwrap(&self, frame: &[u8]) -> (u64, Vec<u8>) {
+        pub fn unwrap(&self, frame: &[u8]) -> (u64, Vec<u8>) {
             let wrapper = { frame }.parse::<SecureWrapper>().expect("a wrapper");
             let end = WRAPPED_FRAME_OFFSET + wrapper.payload_len;
             let mut payload = frame[WRAPPED_FRAME_OFFSET..end].to_vec();
@@ -444,7 +456,7 @@ mod tests {
         }
     }
 
-    fn status(code: SessionStatusCode) -> Vec<u8> {
+    pub fn status(code: SessionStatusCode) -> Vec<u8> {
         serialize(&SessionStatusBuilder::new(code))
     }
 
