@@ -8574,6 +8574,59 @@ fn a_product_marked_as_not_loadable_is_sent_nothing_and_recorded_as_loaded() {
     assert_eq!(unnamed.to_string(), "the product is not loaded over the bus");
 }
 
+#[test]
+fn a_failed_control_shows_the_message_its_program_has_for_it() {
+    let catalog = catalog("", "");
+
+    let run = |handler: &str| {
+        let program = format!(
+            r#"<LoadProcedures><LoadProcedure>
+              <LdCtrlConnect />
+              <LdCtrlCompareMem AddressSpace="Standard" Address="260" Size="1" InlineData="25">{handler}</LdCtrlCompareMem>
+              <LdCtrlDisconnect />
+            </LoadProcedure></LoadProcedures>
+            <Messages><Message Id="M-00FA_A-0001-01-0000_M-1" Name="Variant" Text="Check the device selection!" /></Messages>"#
+        );
+        let xml = PRODUCT
+            .replace("DefaultProcedure", "ProductProcedure")
+            .replace("{options}", &program)
+            .replace("{secure}", "");
+        let product = ProductData::from_mtxml_str(&xml)
+            .expect("fixture product parses")
+            .bind_master_data(Arc::clone(&catalog))
+            .expect("fixture document binds");
+        let device = Device::new(
+            &product,
+            InstallationConfiguration::new(IndividualAddress::new(1, 1, 23)),
+            &EncodedConfiguration::default(),
+            ResolvedKeyMaterial::default(),
+        )
+        .expect("fixture device normalizes");
+
+        match load_configured(&catalog, &device, DownloadOptions::APPLICATION).0.result {
+            Err(LoadError::Execution(error)) => error.message,
+            other => panic!("the comparison fails: {other:?}"),
+        }
+    };
+
+    let found = "memory at 0104h: expected 25, the device holds 00";
+
+    assert_eq!(
+        run(r#"<OnError Cause="CompareMismatch" MessageRef="M-00FA_A-0001-01-0000_M-1" />"#),
+        format!("Check the device selection! ({found})"),
+    );
+
+    // Without a message for this cause, or with one the program lacks, only
+    // what was found is said.
+    for handler in [
+        "",
+        r#"<OnError Cause="ResourceNotFound" MessageRef="M-00FA_A-0001-01-0000_M-1" />"#,
+        r#"<OnError Cause="CompareMismatch" MessageRef="M-00FA_A-0001-01-0000_M-9" />"#,
+    ] {
+        assert_eq!(run(handler), found, "{handler}");
+    }
+}
+
 /// Answers the question about an absent device with `load`, and then has
 /// its serial number used rather than waiting for the button.
 struct AbsentDevice {

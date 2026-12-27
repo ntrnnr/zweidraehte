@@ -1,7 +1,7 @@
 //! Application program inputs used to build the device image and procedure.
 
 use base64::Engine;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zweidraehte_ets_files::product::{
     ApplicationIdentity, LoadProcedureStyle, MaterializedModule, MaterializedModuleArgument, ProductData,
@@ -36,6 +36,11 @@ pub struct Application {
     /// Optional product message explaining why its application cannot be loaded over
     /// the bus.
     pub not_loadable_message: Option<String>,
+    /// The program's own texts by message id. A load control names the one to
+    /// show when it fails.
+    // TODO: offer them in the user's language; the program's translations are
+    // not read here.
+    pub messages: BTreeMap<String, String>,
     /// Device-controlled ranges to exclude when comparing the installed
     /// configuration with the project.
     pub compare_excluded: Vec<ImageRange>,
@@ -319,6 +324,7 @@ impl Application {
                 .not_loadable_message_ref()
                 .and_then(|message| product.message_text(message))
                 .map(str::to_owned),
+            messages: product.messages().clone(),
             compare_excluded,
             coupler_capabilities: product.coupler_capabilities().to_vec(),
             hardware_type,

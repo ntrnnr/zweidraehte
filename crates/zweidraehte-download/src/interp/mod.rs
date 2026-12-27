@@ -9,7 +9,7 @@
 //! Errors follow load-control semantics. A control's own `OnError` entries
 //! are consulted first (the first entry whose cause matches); a control with
 //! entries never consults the legacy `MapError` list. An unhandled error ends
-//! the procedure; nothing is rolled back.
+//! the procedure, with the message its entry names; nothing is rolled back.
 
 mod compare;
 mod lsm;
@@ -22,7 +22,7 @@ pub use readback::OctetDifference;
 pub(crate) use readback::differing_octets;
 pub use rehearsal::{MemoryPlace, PropertyPlace, Rehearsal, RehearsalConditions, RehearsedStep, Service, rehearse};
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::sync::Arc;
 
@@ -607,6 +607,9 @@ pub struct Session {
     /// octet first (`provider::Device::memory_little_endian`), for a
     /// comparison of memory with a range.
     memory_little_endian: bool,
+    /// The texts of the device's programs by message id, for the errors
+    /// whose `OnError` entry names one.
+    messages: BTreeMap<String, String>,
 }
 
 /// The session's management connection and who closes it.
@@ -655,6 +658,7 @@ impl Session {
             credential,
             quirks: configured.product_quirks(),
             memory_little_endian: configured.memory_little_endian(),
+            messages: configured.applications.iter().flat_map(|application| application.messages.clone()).collect(),
             ..Self::default()
         }
     }
@@ -1155,6 +1159,13 @@ impl<'a, 't, D: DeviceManagement> ProcedureRun<'a, 't, D> {
     }
 }
 
+/// The first of a control's `OnError` entries for the cause of `failure`.
+fn handler_of<'h>(handlers: &'h [OnError], failure: &Failure) -> Option<&'h OnError> {
+    let cause = failure.kind.cause()?;
+
+    handlers.iter().find(|handler| handler.cause == cause)
+}
+
 impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
     /// Run `control`, the one at `index`. A failure the procedure handles is
     /// none.
@@ -1166,18 +1177,28 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             return Ok(());
         }
 
-        Err(ExecutionError { kind: failure.kind, control: index, message: failure.message })
+        // The manufacturer's text says what to do about the failure, ours what
+        // was found; neither replaces the other.
+        let message = match self.authored_message(handlers, &failure) {
+            Some(authored) => format!("{authored} ({})", failure.message),
+            None => failure.message,
+        };
+
+        Err(ExecutionError { kind: failure.kind, control: index, message })
+    }
+
+    /// The program's own text for `failure`, where the entry for its cause
+    /// names one.
+    fn authored_message(&self, handlers: &[OnError], failure: &Failure) -> Option<&str> {
+        let id = handler_of(handlers, failure)?.message_ref.as_deref()?;
+
+        self.target.session.messages.get(id).map(|text| text.trim()).filter(|text| !text.is_empty())
     }
 
     /// Whether the control's handlers or the legacy error map absorb `failure`.
     fn handled(&self, handlers: &[OnError], control: &Control, failure: &Failure) -> bool {
         if !handlers.is_empty() {
-            let cause = failure.kind.cause();
-
-            return handlers
-                .iter()
-                .find(|handler| Some(handler.cause.as_str()) == cause)
-                .is_some_and(|handler| handler.ignore == Some(true));
+            return handler_of(handlers, failure).is_some_and(|handler| handler.ignore == Some(true));
         }
 
         // Without handlers, the procedure's declared tolerances decide: the

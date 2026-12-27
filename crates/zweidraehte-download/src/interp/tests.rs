@@ -495,6 +495,7 @@ fn load_state_machines_check_their_state_and_handlers_absorb_refusals() {
     let error = run(&procedure(vec![load(4)]), &mut Image::new(), "MV-07B0", &mut device).unwrap_err();
 
     assert_eq!(error.kind, ExecutionErrorKind::UnexpectedLoadState { expected: 2, actual: 3 });
+    assert_eq!(error.message, "load state machine 4 is in state \"Error\" after starting to load it, not \"Loading\"");
 
     // ...and a refusal its handler names is ignored.
     let mut write = zweidraehte_ets_files::schema::LdCtrlWriteProp {

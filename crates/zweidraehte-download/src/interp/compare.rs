@@ -157,6 +157,55 @@ fn parse_range(text: &str) -> Outcome<Bounds> {
     Ok(Bounds { minimum, maximum, unsigned })
 }
 
+/// The most octets an error lists. A longer comparison is one of whole memory
+/// ranges, where only the place of the first difference helps.
+const OCTETS_LISTED: usize = 16;
+
+/// Say what a failed comparison looked at, what it expected and what it read.
+fn mismatch(location: &ResourceLocation, check: &Check, comparison: &Comparison<'_>, live: &[u8]) -> String {
+    let place = place(location);
+
+    let expected = match check {
+        // A range is quoted as the program writes it.
+        Check::Within { .. } => format!("a number in {}", comparison.range.unwrap_or_default()),
+        Check::Equal { expected, mask } if expected.len() > OCTETS_LISTED => {
+            let differs = |(index, want): (usize, &u8)| {
+                live.get(index).is_none_or(|have| want & mask[index] != have & mask[index]).then_some(index)
+            };
+
+            return match expected.iter().enumerate().find_map(differs) {
+                Some(offset) if !comparison.invert => {
+                    format!("{place}: {} octets compared, the device's differ from octet {offset} on", expected.len(),)
+                }
+                _ => format!("{place}: the device holds the {} octets it must not hold", expected.len()),
+            };
+        }
+        Check::Equal { expected, mask } if mask.iter().all(|valid| *valid == 0xFF) => hex(expected),
+        Check::Equal { expected, mask } => format!("{} under the mask {}", hex(expected), hex(mask)),
+    };
+
+    let expected = if comparison.invert { format!("anything but {expected}") } else { expected };
+
+    format!("{place}: expected {expected}, the device holds {}", hex(live))
+}
+
+/// The place of a comparison in words.
+fn place(location: &ResourceLocation) -> String {
+    let (object, property, start) = (location.object(), location.property_id(), location.start());
+
+    match location.space() {
+        AddressSpace::SystemProperty | AddressSpace::AppProperty => format!("property {property} of object {object}"),
+        AddressSpace::Property => format!("property {property} of object type {object}"),
+        AddressSpace::RelativeMemory => format!("memory of object {object} at offset {start}"),
+        AddressSpace::RelativeMemoryByObjectType => format!("memory of object type {object} at offset {start}"),
+        _ => format!("memory at {start:04X}h"),
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|octet| format!("{octet:02X}")).collect()
+}
+
 /// The check a comparison makes, or `None` when it compares nothing.
 /// `number` says how the bytes of a range comparison make a number.
 fn check(
@@ -257,7 +306,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             if comparison.retry_interval == 0 || waited >= limit {
                 return Err(Failure::new(
                     ExecutionErrorKind::CompareMismatch,
-                    "the device holds other data than the comparison expects",
+                    mismatch(&location, check, comparison, &live),
                 ));
             }
 
@@ -417,6 +466,50 @@ mod tests {
 
     fn within(text: &str, number: Number, bytes: &[u8]) -> bool {
         parse_range(text).expect("a range").hold(number.of(bytes))
+    }
+
+    fn equal(expected: &[u8], mask: &[u8]) -> Check {
+        Check::Equal { expected: expected.to_vec(), mask: mask.to_vec() }
+    }
+
+    #[test]
+    fn a_mismatch_says_what_was_expected_and_read() {
+        let plain = || attributes(None, None, None, None, None, None, None);
+        let hardware = ResourceLocation::system_property(0, 78, 0);
+        let memory = ResourceLocation::standard_memory(0x0104);
+
+        assert_eq!(
+            mismatch(&hardware, &equal(&[0x04, 0x25], &[0xFF; 2]), &plain(), &[0x04, 0x20]),
+            "property 78 of object 0: expected 0425, the device holds 0420",
+        );
+        assert_eq!(
+            mismatch(&memory, &equal(&[0x01], &[0x0F]), &plain(), &[0x32]),
+            "memory at 0104h: expected 01 under the mask 0F, the device holds 32",
+        );
+
+        let inverted = attributes(None, None, None, Some(true), None, None, None);
+        assert_eq!(
+            mismatch(&memory, &equal(&[0xFF], &[0xFF]), &inverted, &[0xFF]),
+            "memory at 0104h: expected anything but FF, the device holds FF",
+        );
+
+        let ranged = attributes(None, None, Some("[1,3]"), None, None, None, None);
+        let within = Check::Within { bounds: parse_range("[1,3]").expect("a range"), number: UNSIGNED };
+        assert_eq!(
+            mismatch(&memory, &within, &ranged, &[4]),
+            "memory at 0104h: expected a number in [1,3], the device holds 04",
+        );
+
+        // A long range is not listed. What the mask leaves out is no difference.
+        let mut live = [0; 40];
+        live[3] = 1;
+        live[20] = 1;
+        let mut mask = [0xFF; 40];
+        mask[3] = 0;
+        assert_eq!(
+            mismatch(&memory, &equal(&[0; 40], &mask), &plain(), &live),
+            "memory at 0104h: 40 octets compared, the device's differ from octet 20 on",
+        );
     }
 
     #[test]

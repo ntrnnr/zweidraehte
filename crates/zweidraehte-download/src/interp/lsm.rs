@@ -2,6 +2,7 @@
 //! handshake through a control property or the memory load control block.
 
 use zweidraehte_ets_files::schema::LoadControl;
+use zweidraehte_proto::messages::apdu::load_control::LoadState;
 
 use super::property::selector;
 use super::{ExecutionErrorKind, Failure, Outcome, ProcedureRun};
@@ -120,10 +121,33 @@ fn temporary(transition: u8) -> Option<u8> {
     }
 }
 
-fn unexpected(expected: u8, actual: u8) -> Failure {
+/// The name of a load state in an error message.
+fn state_name(state: u8) -> String {
+    LoadState::try_from(state).map_or_else(|_| format!("{state:02X}h"), |state| format!("\"{state}\""))
+}
+
+/// `event` left its machine in state `actual`. The machine and the event say
+/// which part of the configuration the device refused, and when.
+fn unexpected(event: &Event, actual: u8) -> Failure {
+    let expected = expected(event.transition);
+
+    let machine = match (event.index, event.object_type) {
+        (Some(index), _) => format!("load state machine {index}"),
+        (None, Some(object_type)) => format!("the load state machine of object type {object_type}"),
+        (None, None) => "the load state machine".to_owned(),
+    };
+
+    let action = match event.transition {
+        1 => "starting to load it",
+        2 => "completing its load",
+        3 => "describing or allocating its memory",
+        4 => "unloading it",
+        _ => "an event",
+    };
+
     Failure::new(
         ExecutionErrorKind::UnexpectedLoadState { expected, actual },
-        format!("the load state machine reached state {actual}, not {expected}"),
+        format!("{machine} is in state {} after {action}, not {}", state_name(actual), state_name(expected)),
     )
 }
 
@@ -239,7 +263,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
         }
 
         if state != wanted {
-            return Err(unexpected(wanted, state));
+            return Err(unexpected(event, state));
         }
 
         Ok(())
@@ -291,7 +315,7 @@ impl<D: DeviceManagement> ProcedureRun<'_, '_, D> {
             }
 
             if Some(state) != temporary(event.transition) || waited >= POLL_LIMIT_MS {
-                return Err(unexpected(wanted, state));
+                return Err(unexpected(event, state));
             }
         }
     }

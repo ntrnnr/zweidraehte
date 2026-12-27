@@ -1546,6 +1546,11 @@ impl ProductData {
         self.messages.get(id).map(String::as_str)
     }
 
+    /// The untranslated texts of all messages of the application, by message id.
+    pub fn messages(&self) -> &BTreeMap<String, String> {
+        &self.messages
+    }
+
     /// The places a comparison of a device with its configuration leaves
     /// out: what the device changes by itself while it runs. Empty where
     /// the application excludes nothing.
