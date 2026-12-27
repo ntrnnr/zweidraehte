@@ -19,6 +19,7 @@ use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name}
 use crate::importing::{Import, ImportAction};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
+use crate::monitor::MonitorWindow;
 use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{icon_button, message_bar};
@@ -71,6 +72,7 @@ pub struct App {
     recent: RecentProjects,
     settings: Settings,
     interfaces: Interfaces,
+    monitor: MonitorWindow,
     picker: FilePicker<Purpose>,
     import: Import,
     export: Export,
@@ -101,6 +103,7 @@ impl App {
             projects: Vec::new(),
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
+            monitor: MonitorWindow::default(),
             picker: FilePicker::default(),
             import: Import::default(),
             export: Export::default(),
@@ -115,6 +118,18 @@ impl App {
     /// Look for interfaces from now on, and show what is found at once.
     pub fn search_interfaces(&mut self, context: &Context) {
         self.interfaces.start(context);
+        self.monitor.may_search();
+    }
+
+    /// Give the interface back that the monitor listens to, before the program
+    /// ends.
+    pub fn end_monitor(&mut self) {
+        self.monitor.end();
+    }
+
+    #[cfg(test)]
+    pub fn monitor(&self) -> &MonitorWindow {
+        &self.monitor
     }
 
     #[cfg(test)]
@@ -444,6 +459,7 @@ impl App {
         }
         self.show_running_question(ui);
         self.show_closing_question(ui);
+        self.monitor.show(ui.ctx(), self.settings.colour());
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.title).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });
@@ -503,6 +519,9 @@ impl App {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if window_tab(ui, self.page == Page::Settings, icons::SETTINGS, texts().settings, None).is_some() {
                 self.page = Page::Settings;
+            }
+            if window_tab(ui, self.monitor.is_open(), icons::MONITOR, texts().monitor, None).is_some() {
+                self.monitor.open(ui.ctx());
             }
 
             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {

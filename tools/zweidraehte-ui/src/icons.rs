@@ -75,6 +75,8 @@ pub const RUNNING: &str = regular::PLAY;
 pub const ASKS: &str = regular::HAND_POINTING;
 pub const SUCCEEDED: &str = regular::CHECK_CIRCLE;
 
+pub const MONITOR: &str = regular::PULSE;
+
 pub const FOLLOW_SYSTEM: &str = regular::CIRCLE_HALF;
 pub const LIGHT: &str = regular::SUN;
 pub const DARK: &str = regular::MOON;

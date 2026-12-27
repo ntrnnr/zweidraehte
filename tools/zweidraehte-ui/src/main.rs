@@ -33,6 +33,7 @@ mod key_change;
 mod language;
 mod layout;
 mod logo;
+mod monitor;
 mod navigation;
 mod network;
 mod operations;
@@ -62,6 +63,7 @@ use std::path::PathBuf;
 
 use clap::Parser;
 use eframe::egui::{Ui, ViewportBuilder};
+use eframe::glow::Context;
 use eframe::{NativeOptions, Renderer, Storage};
 use sys_locale::get_locale;
 use zweidraehte_ets_files::master_data::cached_documents;
@@ -88,6 +90,10 @@ impl eframe::App for Window {
 
     fn save(&mut self, storage: &mut dyn Storage) {
         self.0.save(storage);
+    }
+
+    fn on_exit(&mut self, _gl: Option<&Context>) {
+        self.0.end_monitor();
     }
 }
 

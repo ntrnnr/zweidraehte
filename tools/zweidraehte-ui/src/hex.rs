@@ -1,5 +1,5 @@
-//! The octets of a memory segment, sixteen in a row, coloured by what they
-//! belong to. Only the rows in sight are drawn.
+//! The octets of a memory segment or a telegram, sixteen in a row, coloured by
+//! what they belong to. Only the rows in sight are drawn.
 
 use std::ops::Range;
 
@@ -7,7 +7,6 @@ use eframe::egui::{
     Align2, Color32, CursorIcon, FontId, Rect, ScrollArea, Sense, StrokeKind, TextStyle, Ui, WidgetInfo, accesskit,
     pos2, vec2,
 };
-use zweidraehte_editor::product::MemorySegment;
 
 use crate::theme::{Palette, Tint};
 use crate::widgets::scroll_to_row;
@@ -38,9 +37,15 @@ impl Owner {
 pub const IN_A_ROW: usize = 16;
 const ROW_HEIGHT: f32 = 20.0;
 
-/// What of a segment to draw, beside its octets.
+/// The octets to draw, and what is to be seen of them.
+#[derive(Default)]
 pub struct Hex<'a> {
-    pub segment: &'a MemorySegment,
+    /// The address of the first one.
+    pub address: usize,
+    pub octets: &'a [u8],
+    /// Which octets are written, one entry for each: 0 is for one that is
+    /// not. All of them are without it.
+    pub mask: Option<&'a [u8]>,
     /// One for each octet.
     pub owners: &'a [Owner],
     /// Which octets are keys. They are drawn as dots.
@@ -54,6 +59,10 @@ pub struct Hex<'a> {
 impl Hex<'_> {
     pub fn is_hidden(&self, offset: usize) -> bool {
         self.hidden.iter().any(|octets| octets.contains(&(offset as u32)))
+    }
+
+    fn is_written(&self, offset: usize) -> bool {
+        self.mask.is_none_or(|mask| mask[offset] != 0)
     }
 
     /// Draw the octets, and scroll to the one at `reveal` where there is one.
@@ -72,7 +81,7 @@ impl Hex<'_> {
 
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
         let mut clicked = None;
-        let rows = self.segment.data.len().div_ceil(IN_A_ROW);
+        let rows = self.octets.len().div_ceil(IN_A_ROW);
 
         ScrollArea::both().auto_shrink(false).show_rows(ui, ROW_HEIGHT, rows, |ui, in_sight| {
             if let Some(offset) = reveal {
@@ -83,11 +92,11 @@ impl Hex<'_> {
                 let size = vec2(width.max(ui.available_width()), ROW_HEIGHT);
                 let (area, response) = ui.allocate_exact_size(size, Sense::click());
                 let start = row * IN_A_ROW;
-                let offsets = start..(start + IN_A_ROW).min(self.segment.data.len());
+                let offsets = start..(start + IN_A_ROW).min(self.octets.len());
 
                 response.widget_info(|| {
                     let octets: Vec<_> = offsets.clone().map(|offset| self.text(offset)).collect();
-                    let line = format!("{:04X} {}", self.segment.address as usize + start, octets.join(" "));
+                    let line = format!("{:04X} {}", self.address + start, octets.join(" "));
 
                     WidgetInfo::labeled(accesskit::Role::ListItem, true, line)
                 });
@@ -96,7 +105,7 @@ impl Hex<'_> {
                 let text = |x: f32, text: &str, colour: Color32, font: &FontId| {
                     ui.painter().text(pos2(area.left() + x, y), Align2::LEFT_CENTER, text, font.clone(), colour);
                 };
-                text(10.0, &format!("{:04X}", self.segment.address as usize + start), palette.text_weak, &font);
+                text(10.0, &format!("{:04X}", self.address + start), palette.text_weak, &font);
 
                 for offset in offsets.clone() {
                     let column = offset - start;
@@ -106,8 +115,8 @@ impl Hex<'_> {
                 }
 
                 for offset in offsets.clone() {
-                    let octet = self.segment.data[offset];
-                    let is_plain = self.segment.mask[offset] != 0 && !self.is_hidden(offset);
+                    let octet = self.octets[offset];
+                    let is_plain = self.is_written(offset) && !self.is_hidden(offset);
                     let letter = if is_plain && octet.is_ascii_graphic() { char::from(octet) } else { '·' };
                     text(
                         letters + 8.0 + digit * (offset - start) as f32,
@@ -132,12 +141,12 @@ impl Hex<'_> {
 
     /// Two digits, or dots for what is not written or not to be seen.
     fn text(&self, offset: usize) -> String {
-        if self.segment.mask[offset] == 0 {
+        if !self.is_written(offset) {
             "··".into()
         } else if self.is_hidden(offset) {
             "••".into()
         } else {
-            format!("{:02X}", self.segment.data[offset])
+            format!("{:02X}", self.octets[offset])
         }
     }
 
@@ -149,7 +158,7 @@ impl Hex<'_> {
             painter.rect_filled(area, 0.0, palette.selected);
         }
 
-        let is_written = self.segment.mask[offset] != 0;
+        let is_written = self.is_written(offset);
         let colour = match owner {
             _ if !is_written => palette.border,
             Owner::Unknown | Owner::Program => palette.text,

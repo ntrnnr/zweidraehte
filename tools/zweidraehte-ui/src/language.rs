@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
+use zweidraehte_dissect::FindingKind;
 
 mod english;
 mod german;
@@ -168,6 +169,48 @@ pub struct Texts {
     pub about: &'static str,
     pub about_help: &'static str,
     pub font_licenses: &'static str,
+
+    // Monitor
+    pub monitor: &'static str,
+    pub choose_monitor_interface: &'static str,
+    pub routing_is_secured: &'static str,
+    pub monitor_telegrams: &'static str,
+    pub monitor_telegrams_help: &'static str,
+    pub monitor_bus: &'static str,
+    pub monitor_bus_help: &'static str,
+    pub monitor_bus_effects: &'static str,
+    pub monitor_bus_refused: &'static str,
+    pub monitor_bus_router: &'static str,
+    pub monitor_bus_silent: &'static str,
+    pub monitor_telegrams_instead: &'static str,
+    pub monitor_start: &'static str,
+    pub monitor_stop: &'static str,
+    pub monitor_clear: &'static str,
+    pub monitor_stopped: &'static str,
+    pub monitor_connecting: &'static str,
+    pub monitor_receiving: &'static str,
+    pub monitor_reconnecting: &'static str,
+    pub monitor_stopping: &'static str,
+    pub monitor_failed: fn(&str) -> String,
+    pub monitor_retries: fn(&str) -> String,
+    pub monitor_count: fn(usize, u64) -> String,
+    pub monitor_empty: &'static str,
+    pub monitor_number: &'static str,
+    pub monitor_time: &'static str,
+    pub monitor_source: &'static str,
+    pub monitor_destination: &'static str,
+    pub monitor_service: &'static str,
+    pub monitor_value: &'static str,
+    pub monitor_connected: &'static str,
+    pub monitor_disconnected: &'static str,
+    pub monitor_lost: &'static str,
+    pub monitor_lost_count: fn(u16) -> String,
+    pub monitor_select: &'static str,
+    pub monitor_broadcast: &'static str,
+    pub monitor_system_broadcast: &'static str,
+    pub monitor_poll_group: fn(u16) -> String,
+    pub monitor_zone: fn(u16) -> String,
+    pub finding: fn(&FindingKind) -> String,
 
     // Connection
     pub automatic: &'static str,

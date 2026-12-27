@@ -81,8 +81,9 @@ impl Interfaces {
     /// Search from now on. Nothing is searched before, so that a test asks no
     /// network.
     pub fn start(&mut self, context: &Context) {
-        let context = context.clone();
-        self.watch.start(move || context.request_repaint());
+        // The thread is in no window, so it has to name the one that asks.
+        let (context, window) = (context.clone(), context.viewport_id());
+        self.watch.start(move || context.request_repaint_of(window));
     }
 
     /// Take the searches that are through.
@@ -140,6 +141,32 @@ impl Interfaces {
         response.on_hover_text(if is_gone { texts().interface_is_gone } else { texts().interface_help });
     }
 
+    /// The button for the interface that the monitor listens to, with the
+    /// others in its menu. No project has a say in it. Returns the one that
+    /// was clicked.
+    pub fn show_monitor_menu(&mut self, ui: &mut Ui, chosen: Option<&FoundInterface>) -> Option<FoundInterface> {
+        let name = chosen.map_or_else(|| texts().choose_interface.to_owned(), name_of);
+        let label = format!("{}  {name}  {}", icons::CONNECTION, icons::COLLAPSE);
+        let button = MenuButton::from_button(Button::new(label).min_size(vec2(220.0, 0.0)).truncate())
+            .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
+
+        let (_, menu) = button.ui(ui, |ui| {
+            ui.set_width(MENU_WIDTH);
+            self.is_shown = true;
+
+            let is_chosen = |found: &FoundInterface| chosen.is_some_and(|chosen| is_same_interface(chosen, found));
+            let clicked =
+                self.show_list(ui, is_chosen, |_| String::new(), can_be_monitored, texts().routing_is_secured);
+            if clicked.is_some() {
+                ui.close();
+            }
+
+            clicked
+        });
+
+        menu?.inner
+    }
+
     /// Whether the last search did not find the interface chosen by hand.
     fn is_gone(&self, pinned: &PinnedInterface) -> bool {
         let is_there = |listed: &ListedInterface| !listed.is_missing() && pinned.is(&listed.interface);
@@ -174,7 +201,9 @@ impl Interfaces {
 
         let is_in_use =
             |found: &FoundInterface| matches!(&selection, InterfaceSelection::Pinned(pinned) if pinned.is(found));
-        if let Some(chosen) = self.show_list(ui, session, is_in_use, |_| None, reaches_a_bus) {
+        if let Some(chosen) =
+            self.show_list(ui, is_in_use, |found| standing(session, found), reaches_a_bus, texts().only_routes)
+        {
             self.choose(session, devices, chosen);
             // A problem is said in the menu.
             if self.problem.is_none() {
@@ -261,16 +290,16 @@ impl Interfaces {
     // ================================================================================
 
     /// The interfaces that are there, and the checkbox for the devices that
-    /// are none. Returns the one that was clicked. `reason` says why an
-    /// interface is not used without asking, and `can_be_used` which ones can
-    /// be clicked.
+    /// are none. Returns the one that was clicked. `standing` says what is to
+    /// be known of an interface, if anything, and `can_be_used` which ones can
+    /// be clicked. `why_not` is for the others that reach a bus.
     fn show_list(
         &mut self,
         ui: &mut Ui,
-        session: &Session,
         is_selected: impl Fn(&FoundInterface) -> bool,
-        reason: impl Fn(&FoundInterface) -> Option<String>,
+        standing: impl Fn(&FoundInterface) -> String,
         can_be_used: impl Fn(&FoundInterface) -> bool,
+        why_not: &str,
     ) -> Option<FoundInterface> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
@@ -284,9 +313,9 @@ impl Interfaces {
                 ui.with_layout(Layout::top_down_justified(Align::LEFT), |ui| {
                     for listed in &listed {
                         let found = &listed.interface;
-                        let standing = reason(found).unwrap_or_else(|| standing(session, found));
-
-                        if show_row(ui, listed, is_selected(found), can_be_used(found), &standing).clicked() {
+                        let row = show_row(ui, listed, is_selected(found), can_be_used(found), &standing(found));
+                        let why_not = if reaches_a_bus(found) { why_not } else { texts().no_bus_access_help };
+                        if row.on_disabled_hover_text(why_not).clicked() {
                             clicked = Some(found.clone());
                         }
                     }
@@ -355,8 +384,11 @@ impl Interfaces {
         }
 
         let Some(mut form) = self.credentials.take() else { return false };
-        match form.show(ui, session) {
-            Some(true) => self.choose(session, &[], form.interface),
+        match form.show(ui) {
+            Some(true) => {
+                form.give_to(session);
+                self.choose(session, &[], form.interface);
+            }
             Some(false) => {}
             None => self.credentials = Some(form),
         }
@@ -399,8 +431,9 @@ impl Interfaces {
 
         // The credentials take the place of the list, and give it back.
         if let Some(form) = &mut question.credentials {
-            return match form.show(ui, session) {
+            return match form.show(ui) {
                 Some(true) => {
+                    form.give_to(session);
                     question.credentials = None;
                     question.answer(session)
                 }
@@ -444,9 +477,9 @@ impl Interfaces {
             let refused = &question.request.refused;
             let reason = |found: &FoundInterface| {
                 let refused = refused.iter().find(|refused| is_same_interface(&refused.found, found));
-                refused.map(|refused| describe_refusal(session, &refused.reason))
+                refused.map_or_else(|| standing(session, found), |refused| describe_refusal(session, &refused.reason))
             };
-            if let Some(clicked) = self.show_list(ui, session, is_selected, reason, opens_a_bus) {
+            if let Some(clicked) = self.show_list(ui, is_selected, reason, opens_a_bus, texts().only_routes) {
                 question.chosen = Some(clicked);
                 question.problem = None;
             }
@@ -503,23 +536,27 @@ impl Question {
 // ================================================================================
 
 /// What gets into an interface that takes only secure tunnels.
-struct CredentialForm {
+pub struct CredentialForm {
     interface: FoundInterface,
-    entered: EnteredCredentials,
+    pub entered: EnteredCredentials,
     wants_focus: bool,
 }
 
 impl CredentialForm {
-    fn new(interface: FoundInterface) -> Self {
+    pub fn new(interface: FoundInterface) -> Self {
         // The first user is there on every interface.
         let entered = EnteredCredentials { user: "1".into(), ..EnteredCredentials::default() };
 
         Self { interface, entered, wants_focus: true }
     }
 
-    /// Returns whether to go on, once that is decided. The session has the
-    /// credentials by then.
-    fn show(&mut self, ui: &Ui, session: &mut Session) -> Option<bool> {
+    fn give_to(&self, session: &mut Session) {
+        session.enter_credentials(&self.interface, &self.entered).expect("the form only goes on with valid ones");
+    }
+
+    /// Returns whether to go on, once that is decided. What was entered is
+    /// valid then.
+    pub fn show(&mut self, ui: &Ui) -> Option<bool> {
         let checked = self.entered.check().map(|_| ());
         let heading =
             Heading { id: "credentials", icon: icons::KEY, title: texts().interface_credentials, width: dialog::WIDTH };
@@ -555,12 +592,10 @@ impl CredentialForm {
         });
 
         let answer = answer.or((checked.is_ok() && dialog::is_entered(ui)).then_some(true))?;
-        if answer && session.enter_credentials(&self.interface, &self.entered).is_err() {
-            // The field says what is wrong.
-            return None;
-        }
 
-        Some(answer)
+        // It was checked before this frame, in which the fields may have
+        // changed. They say what is wrong now.
+        (!answer || self.entered.check().is_ok()).then_some(answer)
     }
 }
 
@@ -581,16 +616,15 @@ fn show_row(ui: &mut Ui, listed: &ListedInterface, is_selected: bool, can_be_use
     let mut text = LayoutJob::default();
     text.append(&name_of(found), 0.0, name);
     text.append(&format!("\n{}", access_of(found)), 0.0, details.clone());
-    text.append(&format!("\n{standing}"), 0.0, details.clone());
+    if !standing.is_empty() {
+        text.append(&format!("\n{standing}"), 0.0, details.clone());
+    }
     if listed.is_missing() {
         let missing = TextFormat { color: palette.warning, ..details };
         text.append(&format!("\n{}", texts().does_not_answer_now), 0.0, missing);
     }
 
-    let row = ui.add_enabled(can_be_used, Button::selectable(is_selected, text).wrap());
-    let why_not = if reaches_a_bus(found) { texts().only_routes } else { texts().no_bus_access_help };
-
-    row.on_disabled_hover_text(why_not)
+    ui.add_enabled(can_be_used, Button::selectable(is_selected, text).wrap())
 }
 
 /// The group of a router that offers no tunnel, which can only be used by
@@ -602,6 +636,15 @@ fn routing_group(found: &FoundInterface) -> Option<Ipv4Addr> {
     }
 }
 
+/// Whether the monitor can listen to a bus through the interface. The key of a
+/// secured routing group is in a project, which the monitor does not know.
+fn can_be_monitored(found: &FoundInterface) -> bool {
+    match found.access {
+        InterfaceAccess::Ip { tunnelling: false, routing: Some(_), secured, .. } => !secured.routing,
+        _ => reaches_a_bus(found),
+    }
+}
+
 /// Whether the interface answers an operation that asks for one.
 ///
 /// TODO: Routing takes more than a click, so a router without tunnels is no
@@ -610,11 +653,11 @@ fn opens_a_bus(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { tunnelling: true, .. } | InterfaceAccess::Usb { .. })
 }
 
-fn takes_secure_tunnels(found: &FoundInterface) -> bool {
+pub fn takes_secure_tunnels(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { tunnelling: true, secured, .. } if secured.tunnelling)
 }
 
-fn name_of(found: &FoundInterface) -> String {
+pub fn name_of(found: &FoundInterface) -> String {
     let name = if found.name.is_empty() { texts().unnamed_interface } else { found.name.as_str() };
 
     match found.individual_address {

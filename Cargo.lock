@@ -10100,6 +10100,7 @@ dependencies = [
  "zip",
  "zweidraehte-client",
  "zweidraehte-commissioning",
+ "zweidraehte-dissect",
  "zweidraehte-download",
  "zweidraehte-editor",
  "zweidraehte-ets-files",

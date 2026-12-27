@@ -53,6 +53,7 @@ mod details;
 mod exporting;
 mod importing;
 mod lost_keys;
+mod monitor;
 mod operations;
 mod several;
 mod status;

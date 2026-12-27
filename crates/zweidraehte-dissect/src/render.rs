@@ -23,15 +23,19 @@ impl Display for Dissection {
 }
 
 impl Dissection {
+    /// The bits of an innermost field that shares its octets with others, with
+    /// a dot for every bit that is not its own. Those of a secret are not told.
+    pub fn shown_bits(&self, field: &Field) -> Option<impl Display> {
+        let at = field.at.filter(|at| field.children.is_empty() && !at.is_whole_octets())?;
+
+        Some(Bits { octets: &self.sources[at.source].octets, at, is_hidden: field.is_secret })
+    }
+
     fn write_field(&self, f: &mut Formatter<'_>, field: &Field, depth: usize) -> fmt::Result {
         write!(f, "{:1$}", "", depth * 2)?;
 
-        if let Some(at) = field.at
-            && field.children.is_empty()
-            && !at.is_whole_octets()
-        {
-            // The bits of a secret would tell it as well.
-            write!(f, "{} ", Bits { octets: &self.sources[at.source].octets, at, is_hidden: field.is_secret })?;
+        if let Some(bits) = self.shown_bits(field) {
+            write!(f, "{bits} ")?;
         }
 
         f.write_str(field.label)?;

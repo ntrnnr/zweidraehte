@@ -1,5 +1,7 @@
 //! The texts in German.
 
+use zweidraehte_dissect::FindingKind;
+
 use super::Texts;
 
 pub const TEXTS: Texts = Texts {
@@ -95,6 +97,71 @@ pub const TEXTS: Texts = Texts {
     about: "Über",
     about_help: "Ein Editor für KNX-Projekte, unter der GNU Affero General Public License 3.0.",
     font_licenses: "Lizenzen der Schriften",
+
+    // Monitor
+    monitor: "Monitor",
+    choose_monitor_interface: "Eine Schnittstelle auswählen, um den Verkehr auf ihrem Bus zu sehen.",
+    routing_is_secured: "Gesichertes Routing kann noch nicht beobachtet werden.",
+    monitor_telegrams: "Telegramme",
+    monitor_telegrams_help: "Was die Schnittstelle weitergibt. Telegramme zwischen zwei anderen Geräten fehlen meistens.",
+    monitor_bus: "Busmonitor",
+    monitor_bus_help: "Jedes Telegramm auf dem Bus mit seinen Quittungen. Nicht jede Schnittstelle unterstützt das.",
+    monitor_bus_effects: "Im Busmonitor-Modus steht die Schnittstelle möglicherweise für nichts anderes zur Verfügung, und sie kann die Quittungen verändern, die andere Geräte sehen.",
+    monitor_bus_refused: "Diese Schnittstelle unterstützt den Busmonitor-Modus nicht.",
+    monitor_bus_router: "Diese Schnittstelle ist ein Router. Der KNX-Standard sieht für Router keinen Busmonitor-Modus vor, sie wird ihn also wahrscheinlich ablehnen.",
+    monitor_bus_silent: "Der Busmonitor-Modus ist aktiv, aber bisher ist nichts angekommen. Vielleicht ist auf dem Bus gerade nichts los.",
+    monitor_telegrams_instead: "Stattdessen Telegramme anzeigen",
+    monitor_start: "Starten",
+    monitor_stop: "Anhalten",
+    monitor_clear: "Leeren",
+    monitor_stopped: "Angehalten",
+    monitor_connecting: "Verbindung wird aufgebaut",
+    monitor_receiving: "Empfang läuft",
+    monitor_reconnecting: "Verbindung wird wiederhergestellt",
+    monitor_stopping: "Wird angehalten",
+    monitor_failed: |error| format!("Der Monitor wurde beendet: {error}"),
+    monitor_retries: |error| format!("Die Verbindung wurde unterbrochen und wird wiederhergestellt: {error}"),
+    monitor_count: |shown, dropped| match dropped {
+        0 => format!("{shown} Einträge"),
+        _ => format!("{shown} Einträge, {dropped} ältere entfernt"),
+    },
+    monitor_empty: "Noch nichts aufgezeichnet",
+    monitor_number: "Nr.",
+    monitor_time: "Zeit",
+    monitor_source: "Quelle",
+    monitor_destination: "Ziel",
+    monitor_service: "Dienst",
+    monitor_value: "Wert",
+    monitor_connected: "Verbunden",
+    monitor_disconnected: "Verbindung unterbrochen",
+    monitor_lost: "Telegramme verloren",
+    monitor_lost_count: |count| format!("{count} Telegramme"),
+    monitor_select: "Ein Telegramm auswählen, um seine Felder zu sehen.",
+    monitor_broadcast: "Broadcast",
+    monitor_system_broadcast: "System-Broadcast",
+    monitor_poll_group: |group| format!("Abfragegruppe {group:04X}"),
+    monitor_zone: |zone| format!("Zone {zone:04X}"),
+    finding: |finding| match finding {
+        FindingKind::CutOff => "Das Telegramm ist abgeschnitten".to_owned(),
+        FindingKind::SurplusOctets => "Es gibt mehr Oktette als erwartet".to_owned(),
+        FindingKind::CountMismatch { announced, present } => {
+            format!("Das Telegramm kündigt {announced} Datenoktette an und hat nur {present}")
+        }
+        FindingKind::WrongChecksum { expected, found } => {
+            format!("Das Prüfoktett ist {found:02X} und müsste {expected:02X} sein")
+        }
+        FindingKind::FrameError => "Die Schnittstelle meldet einen Rahmenfehler".to_owned(),
+        FindingKind::BitError => "Die Schnittstelle meldet ein ungültiges Bit".to_owned(),
+        FindingKind::ParityError => "Die Schnittstelle meldet einen Paritätsfehler".to_owned(),
+        FindingKind::FramesLost => "Die Schnittstelle hat vorher Telegramme verloren".to_owned(),
+        FindingKind::NotConfirmed => "Die Nachricht wurde nicht gesendet oder nicht quittiert".to_owned(),
+        FindingKind::Refused => "Die Anfrage wurde abgelehnt".to_owned(),
+        FindingKind::ReservedBitsSet => "Reservierte Bits sind gesetzt".to_owned(),
+        FindingKind::UndefinedValue => "Der Wert ist nicht definiert".to_owned(),
+        FindingKind::NotUnderstood => "Der Inhalt ist nicht bekannt".to_owned(),
+        // One that was added since is said in the words of the library.
+        other => other.to_string(),
+    },
 
     // Connection
     automatic: "Automatisch",

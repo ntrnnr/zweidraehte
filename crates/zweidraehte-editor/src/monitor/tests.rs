@@ -1,9 +1,9 @@
 //! The capture against a tunnelling server on the loopback interface.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Instant;
 
-use zweidraehte_client::{BusMedium, IndividualAddress};
+use zweidraehte_client::{BusMedium, IndividualAddress, SecuredServices};
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder, DisconnectResponseBuilder,
@@ -306,4 +306,35 @@ fn a_front_end_that_does_not_look_gets_the_last_entries() {
 
     capture.clear();
     assert_eq!((capture.recording().len(), capture.recording().dropped()), (0, 0));
+}
+
+/// What is listened through depends on what the interface offers without a
+/// secret. A secured tunnel never falls back to something plain.
+#[test]
+fn an_interface_is_listened_to_through_what_it_offers() {
+    let control: SocketAddrV4 = "192.0.2.1:3671".parse().expect("literal is an address");
+    let group = Ipv4Addr::new(224, 0, 23, 12);
+    let offering = |tunnelling: bool, routing: Option<Ipv4Addr>, secures_tunnels: bool, secures_routing: bool| {
+        let mut secured = SecuredServices::default();
+        secured.tunnelling = secures_tunnels;
+        secured.routing = secures_routing;
+
+        let access = InterfaceAccess::Ip { control, tunnelling, routing, device_management: None, secured };
+        FoundInterface::new("Router", access)
+    };
+    let credentials = SecureCredentials { user_id: 2, password_hash: [7; 16], device_authentication_code: None };
+
+    let plain = capture_target(&offering(true, Some(group), false, false), None);
+    assert!(matches!(plain, Some(BusTarget::Ip(address)) if address == control), "{plain:?}");
+
+    let secured = offering(true, Some(group), true, false);
+    assert!(capture_target(&secured, None).is_none());
+    let secured = capture_target(&secured, Some(&credentials));
+    assert!(matches!(secured, Some(BusTarget::IpSecureTunnel(_))), "{secured:?}");
+
+    let routed = capture_target(&offering(false, Some(group), false, false), None);
+    assert!(matches!(&routed, Some(BusTarget::IpRouting(target)) if target.group == group), "{routed:?}");
+    assert!(capture_target(&offering(false, Some(group), false, true), Some(&credentials)).is_none());
+
+    assert!(capture_target(&offering(false, None, false, false), None).is_none());
 }

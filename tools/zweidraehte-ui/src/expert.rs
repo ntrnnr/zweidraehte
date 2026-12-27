@@ -488,7 +488,9 @@ impl PlanView {
             bar(ui, palette.stripe, |ui| self.show_octet(ui, self.reference(part), segment, differing));
 
             let hex = Hex {
-                segment,
+                address: segment.address as usize,
+                octets: &segment.data,
+                mask: Some(&segment.mask),
                 owners: &self.owners,
                 hidden: &self.hidden,
                 marked: self.marked.clone(),

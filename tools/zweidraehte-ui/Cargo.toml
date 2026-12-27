@@ -21,6 +21,7 @@ serde = { workspace = true, features = ["derive"] }
 sys-locale = "0.3.2"
 zweidraehte-client = { version = "0.1.0", path = "../../crates/zweidraehte-client" }
 zweidraehte-commissioning = { version = "0.1.0", path = "../../crates/zweidraehte-commissioning" }
+zweidraehte-dissect = { version = "0.1.0", path = "../../crates/zweidraehte-dissect" }
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["master-data-download"] }

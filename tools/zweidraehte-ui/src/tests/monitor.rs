@@ -1,0 +1,285 @@
+//! The monitor window. The harness has no second window and draws it inside
+//! of the first one. Nothing here opens an interface or searches for one.
+
+use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
+use zweidraehte_client::{BusError, CaptureMode};
+use zweidraehte_editor::monitor::{Event, Frame, Source};
+
+use super::*;
+
+/// `A_GroupValue_Write` of `value` from 1.1.5 to 1/2/3.
+fn switch(value: u8) -> Event {
+    let octets = [0x29, 0x00, 0xBC, 0xE0, 0x11, 0x05, 0x0A, 0x03, 0x01, 0x00, 0x80 | value];
+
+    Event::Frame(Frame::new(octets, Some(BusMedium::Tp1)))
+}
+
+/// A frame in bus monitor mode on TP1.
+fn raw(octets: &[u8]) -> Event {
+    let monitored = [&[0x2B, 0x03, 0x03, 0x01, 0x00], octets].concat();
+
+    Event::Frame(Frame::new(monitored, Some(BusMedium::Tp1)))
+}
+
+fn server(name: &str, is_secured: bool) -> FoundInterface {
+    let mut found = FoundInterface::new(name, InterfaceAccess::Ip {
+        control: "192.0.2.1:3671".parse().expect("literal is an address"),
+        tunnelling: true,
+        routing: None,
+        device_management: Some(2),
+        secured: Default::default(),
+    });
+    if let InterfaceAccess::Ip { secured, .. } = &mut found.access {
+        secured.tunnelling = is_secured;
+    }
+
+    found
+}
+
+/// The open monitor, with `events` recorded. No project is open.
+fn monitor<'a>(theme: Theme, events: impl IntoIterator<Item = Event>) -> Harness<'a, App> {
+    let mut harness = window(theme, None);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    record(&mut harness, events);
+
+    harness
+}
+
+fn record(harness: &mut Harness<'_, App>, events: impl IntoIterator<Item = Event>) {
+    harness.state().monitor().record(events);
+    // Where a new row is, is known only in the frame after its first one.
+    harness.run_steps(2);
+    harness.run();
+}
+
+/// The rows of the list without their time, which depends on the time zone.
+fn rows(harness: &Harness<'_, App>) -> Vec<String> {
+    let without_time = |row: String| {
+        let words = row.split(' ').enumerate().filter(|(at, _)| *at != 1);
+
+        words.map(|(_, word)| word).collect::<Vec<_>>().join(" ")
+    };
+
+    harness.query_all_by_role(Role::Row).filter_map(|row| row.accesskit_node().label()).map(without_time).collect()
+}
+
+/// The left edge of entry `number`, or `None` if it is not drawn.
+fn start_of_entry(harness: &Harness<'_, App>, number: &str) -> Option<egui::Pos2> {
+    let start = format!("{number} ");
+    let mut rows = harness.query_all_by_role(Role::Row);
+    let row = rows.find(|row| row.accesskit_node().label().is_some_and(|label| label.starts_with(&start)));
+
+    row.map(|row| row.rect().left_center())
+}
+
+fn click_entry(harness: &mut Harness<'_, App>, number: &str) {
+    // The middle of a row that is wider than its table is nowhere.
+    let start = start_of_entry(harness, number).expect("the entry is in sight");
+    click_at(harness, start + egui::vec2(20.0, 0.0));
+}
+
+fn click_at(harness: &mut Harness<'_, App>, place: egui::Pos2) {
+    // A click just before would make a double click of it.
+    harness.run_steps(40);
+    harness.hover_at(place);
+    harness.drag_at(place);
+    harness.drop_at(place);
+    harness.run();
+}
+
+fn field<'h>(harness: &'h Harness<'_, App>, text: &str) -> egui_kittest::Node<'h> {
+    let field = harness
+        .query_all_by_role(Role::TreeItem)
+        .find(|item| item.accesskit_node().label().is_some_and(|label| label.contains(text)));
+
+    field.unwrap_or_else(|| panic!("there is a field {text}"))
+}
+
+#[test]
+fn the_list_tells_telegrams_from_what_happened_to_the_connection() {
+    let harness = monitor(Theme::Light, [
+        Event::Connected(Source::new("Line", CaptureMode::Telegrams)),
+        switch(1),
+        Event::FramesLost(Some(3)),
+        Event::Disconnected(Arc::new(BusError::Disconnected)),
+        raw(&[0xCC]),
+        // The check octet is wrong, so the value is not to be trusted.
+        raw(&[0xBC, 0x11, 0x05, 0x0A, 0x03, 0xE1, 0x00, 0x81, 0x00]),
+    ]);
+
+    let rows = rows(&harness);
+    assert_eq!(rows[..5], [
+        "1 Connected Line",
+        "2 1.1.5 1/2/3 A_GroupValue_Write 01",
+        "3 Telegrams lost 3 telegrams",
+        "4 Connection lost tunnel disconnected by server",
+        "5 ACK",
+    ]);
+    assert!(rows[5].starts_with("6 1.1.5 1/2/3 A_GroupValue_Write The check octet is 00"), "{}", rows[5]);
+}
+
+#[test]
+fn a_field_and_its_octets_find_each_other() {
+    let mut harness = monitor(Theme::Dark, [switch(1)]);
+    harness.get_by_label("Select a telegram to see its fields.");
+    click_entry(&mut harness, "1");
+
+    field(&harness, "Priority").click();
+    harness.run();
+    assert_eq!(field(&harness, "Priority").accesskit_node().toggled(), Some(Toggled::True));
+
+    // The octets are one line of the list beside it: a click on the last one
+    // selects what is in it.
+    let line = harness.get_by_label("0000 29 00 BC E0 11 05 0A 03 01 00 81").rect();
+    let font = egui::TextStyle::Monospace.resolve(&harness.ctx.global_style());
+    let digit = harness.ctx.fonts_mut(|fonts| fonts.glyph_width(&font, '0'));
+    let last = line.left() + digit * 9.0 + (digit * 2.0 + 8.0) * 10.5 + 8.0;
+    click_at(&mut harness, egui::pos2(last, line.center().y));
+
+    assert_eq!(field(&harness, "Priority").accesskit_node().toggled(), Some(Toggled::False));
+    let selected = harness
+        .query_all_by_role(Role::TreeItem)
+        .find(|item| item.accesskit_node().toggled() == Some(Toggled::True))
+        .and_then(|item| item.accesskit_node().label())
+        .expect("a field is selected");
+    // It has some bits of the octet, which are shown.
+    assert!(selected.contains("...."), "{selected}");
+}
+
+#[test]
+fn a_folded_field_stays_folded_with_the_next_telegram() {
+    let mut harness = monitor(Theme::Light, [switch(0), switch(1)]);
+    click_entry(&mut harness, "1");
+    let all = harness.query_all_by_role(Role::TreeItem).count();
+
+    let layer = field(&harness, "Link layer").rect();
+    // The caret in front of it.
+    let caret = egui::pos2(layer.left() + 8.0 + 4.0, layer.center().y);
+    click_at(&mut harness, caret);
+    let folded = harness.query_all_by_role(Role::TreeItem).count();
+    assert!(folded < all, "{folded} of {all}");
+
+    click_entry(&mut harness, "2");
+    assert_eq!(harness.query_all_by_role(Role::TreeItem).count(), folded);
+}
+
+#[test]
+fn the_list_follows_its_end_until_it_is_scrolled_up() {
+    let mut harness = monitor(Theme::Light, (0..200).map(|_| switch(0)));
+    assert!(rows(&harness).last().expect("there are rows").starts_with("200 "));
+
+    record(&mut harness, [switch(1)]);
+    assert!(rows(&harness).last().expect("there are rows").starts_with("201 "));
+
+    // Home goes to the start, and what comes then does not move the list.
+    click_entry(&mut harness, "201");
+    harness.key_press(Key::Home);
+    harness.run();
+    assert!(rows(&harness)[0].starts_with("1 "));
+    record(&mut harness, [switch(1)]);
+    assert!(rows(&harness)[0].starts_with("1 "));
+
+    harness.key_press(Key::End);
+    harness.run();
+    assert!(rows(&harness).last().expect("there are rows").starts_with("202 "));
+    record(&mut harness, [switch(1)]);
+    assert!(rows(&harness).last().expect("there are rows").starts_with("203 "));
+}
+
+/// The oldest entries go from the front of the list. Whoever reads further
+/// down does not lose the place.
+#[test]
+fn rows_in_sight_stay_when_older_ones_are_dropped() {
+    let mut harness = window(Theme::Light, None);
+    harness.state().monitor().limit(100);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    record(&mut harness, (0..100).map(|_| switch(0)));
+
+    click_entry(&mut harness, "100");
+    for _ in 0..40 {
+        harness.key_press(Key::ArrowUp);
+        harness.run();
+    }
+    harness.run_steps(2);
+    let before = start_of_entry(&harness, "70").expect("it is in sight");
+
+    record(&mut harness, (0..20).map(|_| switch(1)));
+    let after = start_of_entry(&harness, "70").expect("it still is");
+    assert!((after.y - before.y).abs() < 1.0, "it moved from {before} to {after}");
+    harness.get_by_label("Stopped · 100 entries, 20 older ones removed");
+}
+
+/// What it takes to get into a secured interface is asked before anything is
+/// opened, without a project that could know it.
+#[test]
+fn a_secured_interface_asks_for_its_password() {
+    let mut harness = monitor(Theme::Light, []);
+    let start = format!("{} Start", icons::RUNNING);
+    assert!(harness.get_by_role_and_label(Role::Button, &start).accesskit_node().is_disabled());
+
+    harness.state().monitor().take(vec![server("Secured server", true)]);
+    harness.get_by_label_contains("Choose an interface").click();
+    harness.run_steps(20);
+    harness.get_by_label_contains("Secured server").click();
+    harness.run_steps(20);
+
+    harness.get_by_label("Bus monitor").click();
+    harness.run();
+    harness.get_by_label_contains("it can change the acknowledgements");
+
+    harness.get_by_role_and_label(Role::Button, &start).click();
+    harness.run();
+    harness.get_by_label("Password");
+    harness.get_by_label_contains("Stopped");
+}
+
+#[test]
+fn a_router_is_not_expected_to_have_bus_monitor_mode() {
+    let mut harness = monitor(Theme::Light, []);
+    let mut router = server("Line router", false);
+    if let InterfaceAccess::Ip { routing, .. } = &mut router.access {
+        *routing = Some("224.0.23.12".parse().expect("literal is an address"));
+    }
+
+    harness.state().monitor().take(vec![router]);
+    harness.get_by_label_contains("Choose an interface").click();
+    harness.run_steps(20);
+    harness.get_by_label_contains("Line router").click();
+    harness.run_steps(20);
+    assert!(harness.query_by_label_contains("no bus monitor mode for routers").is_none());
+
+    harness.get_by_label("Bus monitor").click();
+    harness.run();
+    harness.get_by_label_contains("no bus monitor mode for routers");
+}
+
+/// Pictures of the window, for a look at them.
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_monitor_draws_in_both_themes() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+
+    for (theme, language, name) in [(Theme::Light, Language::English, "light"), (Theme::Dark, Language::German, "dark")]
+    {
+        let mut harness = monitor(theme, []);
+        set_language(language);
+        harness.state().monitor().take(vec![server("Line", false)]);
+        record(&mut harness, [
+            Event::Connected(Source::new("KNX/IP tunnel 192.0.2.1:3671", CaptureMode::BusMonitor)),
+            switch(1),
+            raw(&[0xBC, 0x11, 0x05, 0x0A, 0x03, 0xE1, 0x00, 0x81, 0x38]),
+            raw(&[0xCC]),
+            Event::FramesLost(None),
+            raw(&[0xBC, 0x11, 0x05, 0x0A, 0x03, 0xE1, 0x00, 0x81, 0x00]),
+            Event::Disconnected(Arc::new(BusError::Disconnected)),
+        ]);
+        click_entry(&mut harness, "2");
+        field(&harness, "Priority").click();
+        harness.run();
+
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-{name}.png"))).expect("the directory can be written to");
+    }
+}

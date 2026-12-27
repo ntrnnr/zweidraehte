@@ -22,7 +22,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::watch;
-use zweidraehte_client::{BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured};
+use zweidraehte_client::{
+    BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, FoundInterface, IndividualAddress,
+    InterfaceAccess, RoutingTarget, SecureCredentials, SecureTunnelTarget,
+};
 
 use crate::interface::target_label;
 
@@ -130,7 +133,7 @@ impl Capture {
         let has_changed = Arc::new(AtomicBool::new(true));
 
         let listener = Listener {
-            source: Source { interface: target_label(&target), mode, medium: None },
+            source: Source::new(target_label(&target), mode),
             target,
             stopped,
             state: state.clone(),
@@ -189,6 +192,12 @@ impl Capture {
         &self.recording
     }
 
+    /// Record `event` as if an interface had delivered it.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn record(&self, event: Event) {
+        lock(&self.inbox).push(Entry { time: SystemTime::UNIX_EPOCH, event });
+    }
+
     /// Forget what was recorded. A capture that runs goes on.
     pub fn clear(&mut self) {
         lock(&self.inbox).clear();
@@ -223,6 +232,28 @@ impl Run {
 
 fn lock<T>(shared: &Mutex<T>) -> MutexGuard<'_, T> {
     shared.lock().expect("no holder of the lock panics")
+}
+
+/// What to listen to the bus of `found` through, or `None` if there is no way.
+/// One that takes only secure tunnels needs `credentials`.
+///
+/// A router without tunnels is listened to by routing. That needs no address of
+/// our own, as nothing is sent.
+///
+/// TODO: A secured routing group takes the backbone key of a project.
+pub fn capture_target(found: &FoundInterface, credentials: Option<&SecureCredentials>) -> Option<BusTarget> {
+    match &found.access {
+        InterfaceAccess::Ip { control, tunnelling: true, secured, .. } if secured.tunnelling => {
+            Some(BusTarget::IpSecureTunnel(SecureTunnelTarget::new(*control, credentials?.clone())))
+        }
+        InterfaceAccess::Ip { tunnelling: false, routing: Some(group), secured, .. } if !secured.routing => {
+            let mut target = RoutingTarget::new(IndividualAddress::new(0, 0, 0));
+            target.group = *group;
+
+            Some(BusTarget::IpRouting(target))
+        }
+        _ => found.target(),
+    }
 }
 
 // ================================================================================
@@ -313,7 +344,7 @@ impl<N: Fn()> Listener<N> {
             match captured {
                 Ok(Captured::Frame(octets)) => {
                     let medium = self.source.medium;
-                    self.record(Event::Frame(Frame { octets: octets.into(), medium }));
+                    self.record(Event::Frame(Frame::new(octets, medium)));
                 }
                 Ok(Captured::Lost(count)) => self.record(Event::FramesLost(count)),
                 Ok(other) => log::warn!("The capture does not know what to do with {other:?}"),

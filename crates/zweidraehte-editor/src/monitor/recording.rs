@@ -49,6 +49,18 @@ pub struct Frame {
     pub medium: Option<BusMedium>,
 }
 
+impl Frame {
+    pub fn new(octets: impl Into<Box<[u8]>>, medium: Option<BusMedium>) -> Self {
+        Self { octets: octets.into(), medium }
+    }
+}
+
+impl Source {
+    pub fn new(interface: impl Into<String>, mode: CaptureMode) -> Self {
+        Self { interface: interface.into(), mode, medium: None }
+    }
+}
+
 /// The entries of a capture in the order in which they came. The oldest go once
 /// there are more than the limit.
 #[derive(Debug, Clone)]

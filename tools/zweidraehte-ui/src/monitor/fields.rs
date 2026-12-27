@@ -1,0 +1,232 @@
+//! The fields of one telegram beside its octets. What is selected on one side
+//! is marked on the other.
+
+use std::collections::HashSet;
+use std::ops::Range;
+
+use eframe::egui::text::LayoutJob;
+use eframe::egui::{
+    Align2, CentralPanel, CursorIcon, FontId, Frame, Label, Panel, RichText, ScrollArea, Sense, TextFormat, TextStyle,
+    Ui, WidgetInfo, accesskit, pos2, vec2,
+};
+use zweidraehte_dissect::{Dissection, Field, FieldKey, FieldValue, Severity};
+
+use crate::hex::Hex;
+use crate::icons;
+use crate::language::texts;
+use crate::theme::Palette;
+use crate::widgets::scroll_to_row;
+
+const ROW_HEIGHT: f32 = 21.0;
+const INDENT: f32 = 16.0;
+
+/// Which fields are folded, by their kind, so that the next telegram looks like
+/// the one before.
+#[derive(Default)]
+pub struct FieldLayout {
+    folded: HashSet<FieldKey>,
+}
+
+/// Where a field is in the tree: the index at each level.
+type FieldPath = Vec<usize>;
+
+pub struct Fields {
+    dissection: Dissection,
+    selected: Option<FieldPath>,
+    /// The octets of keys, which are not to be seen.
+    hidden: Vec<Range<u32>>,
+    /// Scroll the tree to the selected field.
+    reveals_field: bool,
+    /// Scroll the octets to this one.
+    revealed_octet: Option<usize>,
+}
+
+/// A field as a row of the tree.
+struct Row<'a> {
+    path: FieldPath,
+    field: &'a Field,
+    is_folded: bool,
+}
+
+impl Fields {
+    pub fn new(dissection: Dissection) -> Self {
+        let secrets = dissection.layers.iter().flat_map(Field::descendants).filter(|field| field.is_secret);
+        let hidden = secrets.filter_map(octets_of).map(|octets| octets.start as u32..octets.end as u32).collect();
+
+        Self { dissection, selected: None, hidden, reveals_field: false, revealed_octet: None }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
+        let palette = Palette::from_ui(ui);
+
+        // As wide as sixteen octets and their letters.
+        Panel::right("octets").resizable(true).default_size(600.0).min_size(160.0).frame(Frame::new()).show(ui, |ui| {
+            self.show_octets(ui, layout);
+        });
+
+        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+            for finding in &self.dissection.findings {
+                let colour = match finding.kind.severity() {
+                    Severity::Error => palette.error,
+                    Severity::Warning => palette.warning,
+                    _ => palette.text_weak,
+                };
+                let text = format!("{} {}", icons::PROBLEM, (texts().finding)(&finding.kind));
+                ui.add(Label::new(RichText::new(text).color(colour)).wrap());
+            }
+
+            self.show_tree(ui, layout);
+        });
+    }
+
+    fn show_octets(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
+        // TODO: A tab for each source, once there is a decrypted one.
+        let Some(source) = self.dissection.sources.first() else { return };
+        let marked = self.selected.as_ref().and_then(|path| octets_of(self.field_at(path)));
+
+        let hex = Hex { octets: &source.octets, hidden: &self.hidden, marked, ..Hex::default() };
+        let Some(octet) = hex.show(ui, self.revealed_octet.take()) else { return };
+
+        // The narrowest field says the most about the octet. Of several that
+        // share it, that is the first one.
+        let mut fields = Vec::new();
+        collect(&self.dissection.layers, &mut Vec::new(), &|_| true, &mut fields);
+        let innermost = fields
+            .into_iter()
+            .filter(|row| octets_of(row.field).is_some_and(|octets| octets.contains(&octet)))
+            .min_by_key(|row| (row.field.at.map(|at| at.len), std::cmp::Reverse(row.path.len())));
+        let Some(path) = innermost.map(|row| row.path) else { return };
+
+        // It is of no use in a folded branch.
+        for length in 1..path.len() {
+            layout.folded.remove(&self.field_at(&path[..length]).key);
+        }
+        self.selected = Some(path);
+        self.reveals_field = true;
+        ui.ctx().request_repaint();
+    }
+
+    fn field_at(&self, path: &[usize]) -> &Field {
+        let (first, rest) = path.split_first().expect("a path has at least one step");
+
+        rest.iter().fold(&self.dissection.layers[*first], |field, index| &field.children[*index])
+    }
+
+    fn show_tree(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
+        let palette = Palette::from_ui(ui);
+        let mut rows = Vec::new();
+        collect(&self.dissection.layers, &mut Vec::new(), &|field| !layout.folded.contains(&field.key), &mut rows);
+
+        let revealed = std::mem::take(&mut self.reveals_field)
+            .then(|| rows.iter().position(|row| Some(&row.path) == self.selected.as_ref()))
+            .flatten();
+        let mut clicked = None;
+        let mut folded = None;
+
+        ui.spacing_mut().item_spacing.y = 0.0;
+        ScrollArea::both().id_salt("fields").auto_shrink(false).show_rows(
+            ui,
+            ROW_HEIGHT,
+            rows.len(),
+            |ui, in_sight| {
+                if let Some(row) = revealed {
+                    scroll_to_row(ui, in_sight.start, row, ROW_HEIGHT);
+                }
+
+                for row in &rows[in_sight] {
+                    let text = self.text_of(ui, &palette, row.field);
+                    let spoken = text.text.clone();
+                    let galley = ui.painter().layout_job(text);
+
+                    let indent = 8.0 + INDENT * (row.path.len() - 1) as f32;
+                    let width = (indent + INDENT + galley.size().x + 8.0).max(ui.available_width());
+                    let (area, response) = ui.allocate_exact_size(vec2(width, ROW_HEIGHT), Sense::click());
+
+                    let is_selected = self.selected.as_ref() == Some(&row.path);
+                    if is_selected {
+                        ui.painter().rect_filled(area, 0.0, palette.selected);
+                    } else if response.hovered() {
+                        ui.painter().rect_filled(area, 0.0, palette.hovered);
+                    }
+
+                    if !row.field.children.is_empty() {
+                        let caret = if row.is_folded { icons::EXPAND } else { icons::COLLAPSE };
+                        let at = pos2(area.left() + indent, area.center().y);
+                        let font = FontId::proportional(12.0);
+                        ui.painter().text(at, Align2::LEFT_CENTER, caret, font, palette.text_weak);
+                    }
+                    let at = pos2(area.left() + indent + INDENT, area.center().y - galley.size().y / 2.0);
+                    ui.painter().galley(at, galley, palette.text);
+
+                    response
+                        .widget_info(|| WidgetInfo::selected(accesskit::Role::TreeItem, true, is_selected, &spoken));
+                    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+
+                    let is_on_caret = response
+                        .interact_pointer_pos()
+                        .is_some_and(|pointer| (indent..indent + INDENT).contains(&(pointer.x - area.left())));
+                    let folds = (response.clicked() && is_on_caret) || response.double_clicked();
+                    if folds && !row.field.children.is_empty() {
+                        folded = Some((row.field.key, row.is_folded));
+                    }
+                    if response.clicked() {
+                        clicked = Some(row.path.clone());
+                    }
+                }
+            },
+        );
+
+        if let Some((key, is_folded)) = folded {
+            if is_folded {
+                layout.folded.remove(&key);
+            } else {
+                layout.folded.insert(key);
+            }
+        }
+        if let Some(path) = clicked {
+            self.revealed_octet = octets_of(self.field_at(&path)).map(|octets| octets.start);
+            self.selected = Some(path);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    /// The bits of the field if it has only some of an octet, its name and its
+    /// value.
+    fn text_of(&self, ui: &Ui, palette: &Palette, field: &Field) -> LayoutJob {
+        let body = TextStyle::Body.resolve(ui.style());
+        let mut text = LayoutJob::default();
+
+        if let Some(bits) = self.dissection.shown_bits(field) {
+            let font = TextStyle::Monospace.resolve(ui.style());
+            text.append(&format!("{bits}  "), 0.0, TextFormat::simple(font, palette.text_weak));
+        }
+
+        if field.value == FieldValue::None {
+            text.append(field.label, 0.0, TextFormat::simple(body, palette.text));
+        } else {
+            text.append(&format!("{}: ", field.label), 0.0, TextFormat::simple(body.clone(), palette.text_weak));
+            text.append(&field.shown_value().to_string(), 0.0, TextFormat::simple(body, palette.text));
+        }
+
+        text
+    }
+}
+
+/// The octets of the frame that the field has at least a bit of.
+fn octets_of(field: &Field) -> Option<Range<usize>> {
+    field.at.filter(|at| at.source == 0).map(|at| at.octets())
+}
+
+/// Append `fields` to `rows`, each followed by what is below it as far as
+/// `is_open` says so.
+fn collect<'a>(fields: &'a [Field], above: &mut FieldPath, is_open: &impl Fn(&Field) -> bool, rows: &mut Vec<Row<'a>>) {
+    for (index, field) in fields.iter().enumerate() {
+        above.push(index);
+        let is_folded = !is_open(field);
+        rows.push(Row { path: above.clone(), field, is_folded });
+        if !is_folded {
+            collect(&field.children, above, is_open, rows);
+        }
+        above.pop();
+    }
+}
