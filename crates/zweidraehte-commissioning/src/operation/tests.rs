@@ -11,14 +11,14 @@ use std::time::Duration;
 use tokio::time::Instant;
 use zweidraehte_client::connector::KnxConnector;
 use zweidraehte_client::{BusError, ConnectorInfo};
-use zweidraehte_project::ProjectStore;
+use zweidraehte_project::{ProjectEvent, ProjectStore};
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::encoding::cemi::{CemiMessageCode, cemi_to_knx_message};
 use zweidraehte_proto::messages::apdu::restart::RestartResponse;
 use zweidraehte_proto::messages::knx::{ApciCode, DestinationAddress, KnxMessageBuffer, Tpci, offsets};
 
 use super::*;
-use crate::secure_peer::{PeerBus, PeerFaults, application_frame, indication, transport_frame};
+use crate::secure_peer::{PeerBus, PeerDevice, PeerFaults, application_frame, indication, transport_frame};
 use crate::tests::{SecureFixture, secure_fixture};
 use crate::{BatchSelection, ProjectPlanner};
 
@@ -368,4 +368,113 @@ async fn a_queue_ends_without_its_interface() {
     assert_eq!(restarted, [RESTARTING]);
     assert_eq!(connections, 1);
     assert!(started.elapsed() < Duration::from_secs(90));
+}
+
+// ================================================================================
+// A device that is behind its sequence number
+// ================================================================================
+
+const RECEIVER_SERIAL: [u8; 6] = [0, 0xFA, 0, 0, 0, 1];
+const RECEIVER_KEY: [u8; 16] = [0x22; 16];
+
+/// Answers the question about a lower sequence number, and counts it.
+struct LowerNumber {
+    accept: bool,
+    asked: Vec<[u8; 6]>,
+}
+
+impl ProgrammingObserver for LowerNumber {
+    async fn confirm_lower_sequence_number(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> bool {
+        assert_eq!(*device, id("receiver"));
+        self.asked.push(serial);
+
+        self.accept
+    }
+}
+
+/// Restart the secured receiver, which goes on at the sequence number 400 where
+/// the project has seen all below `seen`. Returns the result, how often it was
+/// restarted, and the number the project expects afterwards.
+async fn restart_receiver(seen: u64, observer: &mut LowerNumber) -> (Result<ProjectBatchReport>, usize, u64) {
+    let SecureFixture { project, products, catalogs, keyring, state, .. } = secure_fixture();
+    let directory = tempfile::tempdir().expect("project directory");
+    let path = directory.path().join("project.knx");
+    std::fs::write(&path, project.source()).expect("source");
+    let store = ProjectStore::open(&path).expect("reader").initialize().expect("initialize");
+    let session = ProjectCommissioningSession::begin(store).expect("writer");
+
+    let serial = zweidraehte_project::format_serial(&RECEIVER_SERIAL);
+    session.observe_device_outgoing(serial.clone(), seen).expect("the observation is stored");
+
+    // The last load left the receiver with its tool key.
+    let loaded = zweidraehte_download::state::DeviceProgrammingState {
+        serial_number: Some(RECEIVER_SERIAL),
+        loaded_key: zweidraehte_download::state::LoadedKey::Key(RECEIVER_KEY.into()),
+        ..Default::default()
+    };
+    let record = ProjectEvent::RecordProgrammingState { device: "receiver".into(), record: loaded.to_record() };
+    session.store.lock().expect("the store is free").record(record).expect("the record is stored");
+
+    let devices = vec![id("receiver")];
+    let plan = ProjectPlanner::new(&project, &products)
+        .with_state(&state)
+        .with_keyring(&keyring)
+        .with_master_data(&catalogs)
+        .plan(&devices, BatchSelection::Selected, ProjectTask::Reset)
+        .expect("plan");
+    let inputs = ProjectProgrammingInputs { products: &products, master_data: &catalogs, keyring: Some(&keyring) };
+
+    let receiver = PeerDevice {
+        address: IndividualAddress::new(1, 1, 10),
+        serial: RECEIVER_SERIAL,
+        key: RECEIVER_KEY,
+        outgoing_next: 400,
+        properties: Default::default(),
+        answers: true,
+    };
+    let (peer, log) = PeerBus::new(CLIENT, vec![receiver], PeerFaults::default());
+    let mut peer = Some(peer);
+    let connect = |(), security| {
+        let peer = peer.take().expect("one connection is enough");
+
+        async move { Ok(KnxBus::builder().with_security(security).attach(peer, ConnectorInfo::new(CLIENT, 64))) }
+    };
+    let result = execute_batch(session, plan, vec![((), devices)], connect, inputs, observer).await;
+
+    let store = ProjectStore::open(&path).expect("reader");
+    let expected = store.state().expect("project state").devices[&serial].outgoing_next;
+
+    (result, log.restarts(), expected)
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_device_behind_its_sequence_number_is_left_alone_unless_the_user_accepts_it() {
+    let mut observer = LowerNumber { accept: false, asked: Vec::new() };
+    let (result, restarts, expected) = restart_receiver(500, &mut observer).await;
+
+    let Error::ProjectBatch(failure) = result.expect_err("the number is not accepted") else {
+        panic!("the batch has a report")
+    };
+    let reason = failure.source.expect("the failure has a cause").to_string();
+    assert!(reason.contains("continues at sequence number 400, but has already sent up to 499"), "{reason}");
+    assert_eq!((restarts, expected), (0, 500));
+    assert_eq!(observer.asked, [RECEIVER_SERIAL]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_accepted_lower_sequence_number_lets_the_task_go_on_and_is_not_stored() {
+    let mut observer = LowerNumber { accept: true, asked: Vec::new() };
+    let (result, restarts, expected) = restart_receiver(500, &mut observer).await;
+
+    assert_eq!(result.expect("the device is restarted").devices.len(), 1);
+    assert_eq!((restarts, expected), (1, 500));
+    assert_eq!(observer.asked, [RECEIVER_SERIAL], "the question comes once");
+
+    // A device that is not behind raises no question.
+    let mut observer = LowerNumber { accept: false, asked: Vec::new() };
+    let (result, restarts, _) = restart_receiver(400, &mut observer).await;
+
+    result.expect("the device is restarted");
+    assert_eq!(restarts, 1);
+    assert!(observer.asked.is_empty());
 }

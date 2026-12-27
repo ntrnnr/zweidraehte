@@ -1277,19 +1277,100 @@ async fn explicit_synchronized_connect_ignores_usable_persisted_state() {
     seed.save_device_seq(&SERIAL, 500).expect("device floor seeds");
 
     let device = tokio::spawn(async move {
-        accept_secure_connect_with_key(&mut mock, TOOL_KEY, 100, 20, false).await;
+        accept_secure_connect_with_key(&mut mock, TOOL_KEY, 600, 20, false).await;
         mock
     });
 
     let connection = bus.connect_device_synchronized(device_ia()).await.expect("explicit sync succeeds");
 
-    // Live replay protection follows the specification's forward-only rule,
-    // while project SIAT generation needs the exact authenticated wire value
-    // rather than that retained floor.
-    assert_eq!(connection.last_security_sync_remote_sequence(), Some(100));
-    assert_eq!(store.load_device_seq(&SERIAL), 500);
+    assert_eq!(connection.last_security_sync_remote_sequence(), Some(600));
+    assert_eq!(store.load_device_seq(&SERIAL), 600);
 
     drop(device.await.expect("mock device runs to completion"));
+}
+
+/// A device whose sending number fell behind is named as such at once. Once
+/// the lower number is accepted it is talked to, also over a connection that
+/// reuses the synchronisation, and the stored number never falls.
+#[tokio::test(start_paused = true)]
+async fn a_device_behind_its_sequence_number_is_used_only_once_that_is_accepted() {
+    const TOOL_KEY: [u8; 16] = [0x4E; 16];
+    let (bus, mut mock, store) = secure_bus(SecurityEntry::secure_with_tool_key(TOOL_KEY, SERIAL));
+    let mut seed = store.clone();
+    seed.save_client_seq(20).expect("client floor seeds");
+    seed.save_device_seq(&SERIAL, 500).expect("device floor seeds");
+
+    let device = tokio::spawn(async move {
+        // Refused: the client closes the connection again.
+        let _ = accept_secure_connect_with_key(&mut mock, TOOL_KEY, 100, 20, false).await;
+        expect_disconnect(&mut mock).await;
+
+        // Accepted: the device answers with the numbers it announced.
+        let mut channel = accept_secure_connect_with_key(&mut mock, TOOL_KEY, 100, 20, false).await;
+        answer_serial_number(&mut mock, &mut channel, 1).await;
+        expect_disconnect(&mut mock).await;
+
+        // Connected again at once, without another synchronisation.
+        let connect = mock.recv().await;
+        assert_eq!(KnxMessageBuffer::from_buffer(connect.as_slice()).get_tpci(), Some(Tpci::Connect));
+        mock.confirm(&connect);
+        answer_serial_number(&mut mock, &mut channel, 0).await;
+
+        mock
+    });
+
+    let Err(error) = bus.connect_device(device_ia()).await else { panic!("the number is behind") };
+    let Error::SecuritySequenceBehind { serial, reported, expected } = error else { panic!("got {error:?}") };
+    assert_eq!((serial, reported, expected), (SERIAL, 100, 500));
+
+    bus.accept_device_sequence(serial, reported).await.expect("the bus runs");
+
+    let serial_number = PropertyAddress::indexed(0, 11).expect("PID fits one octet");
+
+    for _ in 0..2 {
+        let mut connection = bus.connect_device(device_ia()).await.expect("the lower number is accepted");
+        assert_eq!(connection.property_read(serial_number, 1, 1).await.expect("the answer is no replay"), SERIAL);
+
+        connection.close().await.expect("the connection closes");
+        assert_eq!(store.load_device_seq(&SERIAL), 500, "the stored number stays the highest one seen");
+    }
+
+    drop(device.await.expect("mock device runs to completion"));
+}
+
+/// The next frame the client sends closes the connection.
+async fn expect_disconnect(mock: &mut MockBus) {
+    let disconnect = mock.recv().await;
+    assert_eq!(KnxMessageBuffer::from_buffer(disconnect.as_slice()).get_tpci(), Some(Tpci::Disconnect));
+
+    mock.confirm(&disconnect);
+}
+
+/// Answer a secured read of the serial number, as numbered transport frame
+/// `sequence` of the device. The client's own frame has the same number, as
+/// a synchronisation takes one in each direction.
+async fn answer_serial_number(mock: &mut MockBus, channel: &mut PeerChannel, sequence: u8) {
+    let request = mock.recv().await;
+    let (plain, _) = channel.unwrap(&request).expect("the request verifies");
+    assert_eq!(KnxMessageBuffer::from_buffer(plain.as_slice()).get_apci_code(), ApciCode::PropertyValueRead);
+    bus_ack(mock, sequence);
+
+    let mut response = frames::build_individual_frame(
+        device_ia(),
+        client_ia(),
+        Tpci::DataConnected(0),
+        ApciCode::PropertyValueResponse,
+        PropertyValueResponse::msg_len(6),
+        |buf| PropertyValueResponse::write(buf, 0, 11, 1, 1, &SERIAL),
+    );
+    frames::set_connected_seq(&mut response, sequence);
+
+    let (wrapped, _) = channel.wrap(u16::from_be_bytes(device_ia().0), &response);
+    mock.indicate(&wrapped);
+
+    // The client acknowledges the answer.
+    let ack = mock.recv().await;
+    assert_eq!(KnxMessageBuffer::from_buffer(ack.as_slice()).get_tpci(), Some(Tpci::Ack(sequence)));
 }
 
 #[tokio::test(start_paused = true)]

@@ -20,7 +20,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use crate::access::{AccessError, AccessErrorKind, AccessResult, NetworkConfiguration};
 use crate::build::BuildError;
-use crate::interp::{ExecutionError, Target};
+use crate::interp::{ExecutionError, ExecutionErrorKind, Target};
 use crate::profile::ProfileError;
 
 mod address_session;
@@ -540,4 +540,24 @@ pub enum LoadError {
     Build(#[from] BuildError),
     #[error(transparent)]
     Execution(#[from] ExecutionError),
+}
+
+impl LoadError {
+    /// The serial number of the device, and the sequence number it goes on
+    /// with, where the task stopped because that number is below one the
+    /// device already sent ([`AccessErrorKind::SequenceNumberBehind`]).
+    ///
+    /// Once the user accepts the lower number, the task can be run again.
+    pub fn sequence_number_behind(&self) -> Option<([u8; 6], u64)> {
+        let kind = match self {
+            Self::Access(error) => error.kind,
+            Self::Execution(ExecutionError { kind: ExecutionErrorKind::Access(kind), .. }) => *kind,
+            _ => return None,
+        };
+
+        match kind {
+            AccessErrorKind::SequenceNumberBehind { serial, reported } => Some((serial, reported)),
+            _ => None,
+        }
+    }
 }

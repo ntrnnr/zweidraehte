@@ -290,6 +290,8 @@ struct Fake {
     /// the credential the next connection uses.
     security_on: bool,
     device_key: Option<[u8; 16]>,
+    /// The device holds its key but is behind its sequence number.
+    behind: bool,
     fdsk: Option<[u8; 16]>,
     credential: Credential,
     /// Whether the device has no security object to ask the mode of.
@@ -349,6 +351,7 @@ impl Fake {
             keys: HashMap::new(),
             security_on: false,
             device_key: None,
+            behind: false,
             fdsk: None,
             credential: Credential::Plain,
             no_security_object: false,
@@ -478,6 +481,10 @@ impl DeviceManagement for Fake {
             && self.device_key.as_ref().map(|device| device.as_slice()) != Some(key.as_slice())
         {
             return Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no sync response"));
+        }
+
+        if self.credential.is_secure() && self.behind {
+            return Err(behind());
         }
 
         Ok(())
@@ -3333,6 +3340,50 @@ fn a_replacement_without_a_certificate_stops_before_any_key_is_tried() {
     assert!(!outcome.state.application_program_loaded);
 }
 
+/// What a device reports that will repeat sequence numbers.
+fn behind() -> AccessError {
+    AccessError::new(AccessErrorKind::SequenceNumberBehind { serial: SERIAL, reported: 100 }, "behind")
+}
+
+/// A device behind its sequence number has shown that it holds the key: no
+/// other key is tried, nothing is written, and the caller learns the number.
+#[test]
+fn a_device_behind_its_sequence_number_ends_the_load_at_its_first_answer() {
+    // At its address, under the key the last load left and under the FDSK.
+    for (key, state) in [(TOOL_KEY, left_under(TOOL_KEY)), (FDSK, DeviceProgrammingState::default())] {
+        let mut target = secure_target(true, Some(key));
+        target.behind = true;
+
+        let outcome = load_secure(true, &mut target, state, &mut NoCallbacks);
+        let error = outcome.result.expect_err("the number is behind");
+
+        assert_eq!(error.sequence_number_behind(), Some((SERIAL, 100)));
+        assert_eq!(target.calls.iter().filter(|call| *call == "synchronize").count(), 1);
+        assert!(writes(&target).is_empty());
+        assert!(!target.open, "the connection is closed");
+    }
+
+    // Found by its serial number, to be given its address.
+    let mut network = Network {
+        serials: HashMap::from([(SERIAL, TARGET)]),
+        sync_keys: vec![FDSK],
+        behind: true,
+        ..Default::default()
+    };
+    let options = DownloadOptions::INDIVIDUAL_ADDRESS | DownloadOptions::SERIAL_NUMBER_AND_ADDRESS_VALID;
+    let state = DeviceProgrammingState { serial_number: Some(SERIAL), ..Default::default() };
+    let mut target = secure_target(false, Some(FDSK));
+
+    let outcome = load_secure_with(options, &mut network, true, &mut target, state, &mut NoCallbacks);
+    let error = outcome.result.expect_err("the number is behind");
+
+    assert_eq!(error.sequence_number_behind(), Some((SERIAL, 100)));
+    assert!(!network.calls.iter().any(|call| call.starts_with("write")), "{:?}", network.calls);
+
+    // Any other failure is no question of the sequence number.
+    assert_eq!(LoadError::KeyDidNotWork.sequence_number_behind(), None);
+}
+
 /// Callbacks that answer whether a load goes on with a device under an
 /// unexpected key, counting the questions, and decline everything else.
 struct UnexpectedKey {
@@ -3551,6 +3602,8 @@ struct Network {
     programming_domains: Vec<Option<OpenMediumDomainAddress>>,
     /// The keys a system-broadcast synchronisation succeeds under.
     sync_keys: Vec<[u8; 16]>,
+    /// The devices hold their keys but are behind their sequence numbers.
+    behind: bool,
     /// The next sending sequence number of each secure peer that answers.
     sequences: HashMap<IndividualAddress, u64>,
     calls: Vec<String>,
@@ -3664,7 +3717,7 @@ impl NetworkConfiguration for Network {
         self.forms.push(("sync", form, Some(system_broadcast)));
 
         if self.sync_keys.contains(&key) {
-            Ok(())
+            if self.behind { Err(behind()) } else { Ok(()) }
         } else {
             Err(AccessError::new(AccessErrorKind::NoSecureResponse, "no answer"))
         }

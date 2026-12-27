@@ -97,6 +97,10 @@ pub enum AccessErrorKind {
     /// A secured connection got no answer to its synchronisation: the key
     /// is not the device's, or the device is not reachable.
     NoSecureResponse,
+    /// The device with this serial number holds the key, but continues at
+    /// the sequence number `reported`, below one it has already sent. Its
+    /// answers count as replays until the user accepts the lower number.
+    SequenceNumberBehind { serial: [u8; 6], reported: u64 },
     /// No device answered at the target address during
     /// [`DeviceManagement::connect`]. A timeout after connection setup is a service
     /// failure and does not establish that the device is absent.

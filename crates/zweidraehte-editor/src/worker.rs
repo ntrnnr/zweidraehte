@@ -351,6 +351,11 @@ pub enum LoadQuestion {
     /// left it with. Going on writes the project's tool key and downloads
     /// in full.
     UnexpectedKey,
+    /// The device with serial number `serial` holds the right key, but goes on
+    /// with a lower sequence number than it has already sent. Going on accepts
+    /// that number for this operation, and with it telegrams that were
+    /// recorded from the device before.
+    LowerSequenceNumber { serial: [u8; 6] },
     /// Another device answers at `address`, which the device is to get.
     /// Going on gives that other device the address of a device without
     /// one, by its serial number; it keeps everything else it holds.
@@ -373,6 +378,10 @@ impl LoadQuestion {
             Self::UnexpectedKey => {
                 format!("{device} answers under another key than the one last loaded (factory reset?).")
             }
+            Self::LowerSequenceNumber { serial } => format!(
+                "{device} ({}) goes on with a lower sequence number than it already used (factory reset?).",
+                format_serial(&serial)
+            ),
             Self::ConflictingDevice { address } => {
                 format!("Another device answers at {address}, the address of {device}.")
             }
@@ -391,6 +400,7 @@ impl LoadQuestion {
             Self::FullDownload => "Load it completely?",
             Self::Replacement { .. } => "Program the answering device as its replacement?",
             Self::UnexpectedKey => "Write the project's tool key and load it completely?",
+            Self::LowerSequenceNumber { .. } => "Accept the lower number, and with it old recorded telegrams?",
             Self::ConflictingDevice { .. } => "Take the address from the other device?",
             // Two ways lead on, so the question names neither.
             Self::AbsentDevice { answers_at: Some(_), .. } => "Load its address?",
@@ -417,6 +427,7 @@ impl LoadQuestion {
             Self::FullDownload => format!("{device}: loading completely"),
             Self::Replacement { .. } => format!("{device}: programming the replacement"),
             Self::UnexpectedKey => format!("{device}: writing the project's tool key"),
+            Self::LowerSequenceNumber { .. } => format!("{device}: accepting its lower sequence number"),
             Self::ConflictingDevice { address } => format!("{device}: freeing {address}"),
             Self::AbsentDevice { address, .. } => format!("{device}: loading its address {address}"),
         }
@@ -1206,6 +1217,10 @@ impl ProgrammingObserver for WorkerProgress<'_> {
 
     async fn confirm_unexpected_key(&mut self, device: &ProjectDeviceId) -> bool {
         self.ask(device, LoadQuestion::UnexpectedKey).await
+    }
+
+    async fn confirm_lower_sequence_number(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> bool {
+        self.ask(device, LoadQuestion::LowerSequenceNumber { serial }).await
     }
 
     async fn unload_conflicting_device(&mut self, device: &ProjectDeviceId, address: IndividualAddress) -> bool {

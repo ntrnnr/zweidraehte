@@ -727,6 +727,7 @@ pub const TEXTS: Texts = Texts {
     load_completely: "Vollständig programmieren",
     program_as_replacement: "Als Ersatz programmieren",
     write_key: "Schlüssel schreiben",
+    accept_lower_number: "Niedrigere Nummer akzeptieren",
     take_address: "Adresse entfernen",
     phase_preparing: "Vorbereitung",
     phase_connecting: "Verbindung zum Gerät",
@@ -745,6 +746,8 @@ pub const TEXTS: Texts = Texts {
     replaces_device: "Das Projekt verwendet künftig das antwortende Gerät.",
     other_key: "Anderer Geräteschlüssel",
     writes_key: "Der Schlüssel des Projekts wird in das Gerät geschrieben, und das Gerät wird vollständig programmiert.",
+    lower_sequence_number: "Niedrigere Sequenznummer",
+    accepts_old_telegrams: "Die Nummer schützt vor wiederholten Telegrammen. Mit der niedrigeren könnten während dieses Vorgangs alte, aufgezeichnete Telegramme dieses Geräts akzeptiert werden. Nur fortfahren, wenn der Grund für die niedrigere Nummer bekannt ist.",
     address_in_use: "Adresse bereits vergeben",
     takes_address: "Das andere Gerät verliert diese Adresse und benötigt danach eine neue. Seine Applikation bleibt erhalten.",
     device_elsewhere: "Gerät unter anderer Adresse gefunden",
@@ -876,6 +879,11 @@ pub const TEXTS: Texts = Texts {
     has_other_key: |device| {
         format!(
             "{device} verwendet einen anderen Schlüssel als bei der letzten Programmierung. Möglicherweise wurde es auf Werkseinstellungen zurückgesetzt."
+        )
+    },
+    has_lower_sequence_number: |device, serial| {
+        format!(
+            "{device} (Seriennummer {serial}) sendet mit einer niedrigeren Sequenznummer weiter als bereits verwendet. Möglicherweise wurde es auf Werkseinstellungen zurückgesetzt."
         )
     },
     address_is_taken: |device, address| {

@@ -279,6 +279,30 @@ fn a_question_brings_the_list_back_and_is_answered_there() {
     assert_eq!(bus.answer(), Some(Answer::Answer(false)));
 }
 
+/// Accepting a lower sequence number gives up protection, so the question
+/// names the device, the likely reason and what it costs.
+#[test]
+fn a_lower_sequence_number_is_accepted_only_by_its_own_button() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Program application");
+
+    let question = LoadQuestion::LowerSequenceNumber { serial: [0, 0xFA, 0, 0, 0, 1] };
+
+    for (button, accepted) in [("Accept lower number", true), ("Cancel", false)] {
+        bus.say(WorkerMessage::Question { device: id("actuator"), question });
+        harness.run_steps(20);
+        assert!(has_text(&harness, "Lower sequence number"));
+        assert!(has_text(&harness, "00FA:00000001"));
+        assert!(has_text(&harness, "reset to its factory settings"));
+        assert!(has_text(&harness, "old recorded telegrams"));
+
+        press(&mut harness, button);
+        assert_eq!(bus.answer(), Some(Answer::Answer(accepted)));
+    }
+}
+
 /// A device that is merely off needs no new address, so that is not what is
 /// offered first.
 #[test]

@@ -16,8 +16,9 @@ use zweidraehte_download::path::{CommunicationPath, Domain, PathCoupler};
 use zweidraehte_download::state::DeviceProgrammingState;
 use zweidraehte_download::{
     AdjustedParameter, CompareFurther, Comparison, DeviceInfo, DeviceLink, DownloadOptions, Info, Load, LoadCallbacks,
-    LoadOutcome, LoadStage, LoadWarning, ProgrammingMode, Read, Reset, TaskRequest, Unload,
+    LoadError, LoadOutcome, LoadStage, LoadWarning, ProgrammingMode, Read, Reset, TaskRequest, Unload,
 };
+use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::ProductData;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{
@@ -825,8 +826,7 @@ impl DeviceJob<'_> {
         observer: &mut impl ProgrammingObserver,
         session: &ProjectCommissioningSession,
     ) -> Result<(LoadOutcome, Option<Finding>)> {
-        let Self { planned, path, registration, inputs, .. } = self;
-        let registration = *registration;
+        let Self { planned, inputs, .. } = self;
         let configured = planned
             .device
             .provider_device()
@@ -862,6 +862,73 @@ impl DeviceJob<'_> {
             found_by_serial = true;
         }
 
+        let mut callbacks = DeviceCallbacks { device: &planned.id, observer, session, certificate: None };
+        let recorded_serial = state.serial_number;
+        let attempt = Attempt { bus, configured: &configured, master_data: &master_data, found_by_serial };
+        let (first, finding) = self.attempt(&attempt, &mut callbacks, state).await;
+
+        // A device that goes on with a lower sequence number than it already
+        // sent is not listened to, unless the user accepts the number. The
+        // task is then run again from the state it left. Asked once per task:
+        // a device that falls behind a second time ends it.
+        //
+        // A device that has just replaced another one is left at the error.
+        // Its new keys are with the project, but not in the inputs this task
+        // was planned with; the next run has them, and asks.
+        let Some((serial, reported)) = first.result.as_ref().err().and_then(LoadError::sequence_number_behind) else {
+            return Ok((first, finding));
+        };
+
+        if recorded_serial.is_some_and(|recorded| first.state.serial_number != Some(recorded))
+            || !callbacks.observer.confirm_lower_sequence_number(&planned.id, serial).await
+        {
+            return Ok((first, finding));
+        }
+
+        log::warn!("{} may go on with sequence number {reported}, below its last one", planned.id);
+
+        // A bus that has ended meanwhile takes no answer. What the first
+        // attempt left is still the outcome.
+        if let Err(error) = bus.accept_device_sequence(serial, reported).await {
+            log::warn!("the lower sequence number was not accepted: {error}");
+
+            return Ok((first, finding));
+        }
+
+        let (mut second, finding) = self.attempt(&attempt, &mut callbacks, first.state).await;
+
+        // What only the first attempt learned is kept with the project too.
+        second.supplied_access_key = second.supplied_access_key.or(first.supplied_access_key);
+        second.supplied_fdsk = second.supplied_fdsk.or(first.supplied_fdsk);
+
+        for (coupler, length) in first.coupler_lengths {
+            if !second.coupler_lengths.iter().any(|(known, _)| *known == coupler) {
+                second.coupler_lengths.push((coupler, length));
+            }
+        }
+
+        for warning in first.warnings {
+            if !second.warnings.contains(&warning) {
+                second.warnings.push(warning);
+            }
+        }
+
+        Ok((second, finding))
+    }
+
+    /// Run the task once, from `state`. A failure is part of the outcome, so
+    /// that the progress made before it is not lost.
+    async fn attempt<Observer: ProgrammingObserver>(
+        &self,
+        attempt: &Attempt<'_>,
+        callbacks: &mut DeviceCallbacks<'_, Observer>,
+        state: DeviceProgrammingState,
+    ) -> (LoadOutcome, Option<Finding>) {
+        let Self { planned, path, registration, inputs, .. } = self;
+        let &Attempt { bus, configured, master_data, found_by_serial } = attempt;
+        let registration = *registration;
+        let product = planned.device.product();
+
         let address = planned.device.individual_address();
 
         // Below a segment coupler both keep the tool's registration there
@@ -890,14 +957,11 @@ impl DeviceJob<'_> {
 
         let mut network = BusNetworkConfiguration::new(bus).below(registration);
 
-        let mut callbacks = DeviceCallbacks { device: &planned.id, observer, session };
-
         // The tool's interface: its medium, and no domain yet (see `Interface`
         // above).
         let local = Domain::new(bus.medium().and_then(project_medium).unwrap_or(Medium::Tp1), None);
-        let request = TaskRequest::new(&configured, &master_data, path)
-            .with_interface(local)
-            .with_access_key(planned.access_key());
+        let request =
+            TaskRequest::new(configured, master_data, path).with_interface(local).with_access_key(planned.access_key());
         let link = DeviceLink::new(&mut device, request);
 
         // Every task leaves the same kind of outcome. A task that leaves the
@@ -907,19 +971,17 @@ impl DeviceJob<'_> {
         // the project.
         let (outcome, finding) = match planned.task {
             ProjectTask::Unload(options) => {
-                (link.perform(Unload::new(options, &mut network, &mut callbacks), state).await, None)
+                (link.perform(Unload::new(options, &mut network, callbacks), state).await, None)
             }
             ProjectTask::Reset => (link.perform(Reset, state).await, None),
-            ProjectTask::ProgrammingMode(on) => {
-                (link.perform(ProgrammingMode::new(on, &mut callbacks), state).await, None)
-            }
+            ProjectTask::ProgrammingMode(on) => (link.perform(ProgrammingMode::new(on, callbacks), state).await, None),
             ProjectTask::Compare | ProjectTask::CompareAll => {
                 let compare = CompareFurther::default().with_program_memory(planned.task == ProjectTask::CompareAll);
                 let (outcome, found) = link.perform(compare, state).await.split();
                 let finding = found.map(|mut found| {
                     let differing = found.contents.as_mut().map(|contents| {
                         let held = std::mem::take(&mut contents.parameters);
-                        let mut read = read_parameters(product, &configured, held);
+                        let mut read = read_parameters(product, configured, held);
                         read.retain(|parameter| parameter.differs);
 
                         read
@@ -937,7 +999,7 @@ impl DeviceJob<'_> {
                 let (outcome, read) = link.perform(Read, state).await.split();
 
                 // What was read is the caller's to take over or to leave.
-                (outcome, read.map(|read| Finding::Adjusted(read_parameters(product, &configured, read))))
+                (outcome, read.map(|read| Finding::Adjusted(read_parameters(product, configured, read))))
             }
             ProjectTask::Update | ProjectTask::Load(_) => {
                 // A known serial number finds the device unless its programming
@@ -948,7 +1010,7 @@ impl DeviceJob<'_> {
                     planned.options
                 };
 
-                let load = Load::new(options, &mut network, &mut callbacks)
+                let load = Load::new(options, &mut network, callbacks)
                     .over_routing(bus.is_routing())
                     .from_address(Some(bus.assigned_address()));
                 (link.perform(load, state).await, None)
@@ -959,7 +1021,7 @@ impl DeviceJob<'_> {
             log::warn!("could not close the connection to {address}: {error}");
         }
 
-        Ok((outcome, finding))
+        (outcome, finding)
     }
 
     /// Build the device report from the requested task, its final state, and any
@@ -1109,6 +1171,15 @@ fn serial_number_property() -> zweidraehte_client::PropertyAddress {
         .expect("PID_SERIAL_NUMBER fits one octet")
 }
 
+/// What every attempt at a device's task starts from.
+struct Attempt<'a> {
+    bus: &'a KnxBus,
+    configured: &'a zweidraehte_download::provider::Device,
+    master_data: &'a MasterData,
+    /// The device is found by its serial number, not by its button.
+    found_by_serial: bool,
+}
+
 /// The load task's callbacks for one device of the batch.
 struct DeviceCallbacks<'a, Observer> {
     device: &'a ProjectDeviceId,
@@ -1116,6 +1187,9 @@ struct DeviceCallbacks<'a, Observer> {
     /// Has the certificates of the project, and gives the device a new tool
     /// key when another one replaces it.
     session: &'a ProjectCommissioningSession,
+    /// The FDSK the operator gave for a serial number, so that a task that is
+    /// run again does not ask for it twice.
+    certificate: Option<([u8; 6], [u8; 16])>,
 }
 
 impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observer> {
@@ -1170,7 +1244,14 @@ impl<Observer: ProgrammingObserver> LoadCallbacks for DeviceCallbacks<'_, Observ
             Err(error) => log::warn!("could not look up the certificate of {}: {error}", format_serial(&serial)),
         }
 
-        self.observer.device_certificate(self.device, serial).await
+        if let Some((_, fdsk)) = self.certificate.filter(|(asked, _)| *asked == serial) {
+            return Some(fdsk);
+        }
+
+        let fdsk = self.observer.device_certificate(self.device, serial).await?;
+        self.certificate = Some((serial, fdsk));
+
+        Some(fdsk)
     }
 
     async fn awaiting_programming_mode(

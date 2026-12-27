@@ -176,6 +176,9 @@ impl KnxBus {
                 // authentication miss and permit another credential or plain
                 // access. Preserve the I/O failure for recovery callers too.
                 Err(error @ Error::Io(_)) => return Err(error),
+                // The device holds this key. Another credential would meet the
+                // same number, and plain access would be a downgrade.
+                Err(error @ Error::SecuritySequenceBehind { .. }) => return Err(error),
                 Err(error) => log::debug!("{credential:?} management access failed: {error}"),
             }
         }

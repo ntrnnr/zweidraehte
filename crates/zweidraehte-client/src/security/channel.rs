@@ -93,9 +93,25 @@ impl SecureChannel {
 
     /// Adopt only the remote device's authenticated sending floor. The
     /// client half belongs to the bus-wide store, not this channel.
-    pub fn apply_remote_sync(&mut self, seq_nr_remote: u64) -> u64 {
-        self.table_seq = self.table_seq.max(seq_nr_remote);
-        self.table_seq
+    ///
+    /// # Errors
+    ///
+    /// [`SecureError::Replay`] where the device will send numbers it has
+    /// already sent (03/03/07 §5.3.2, comparison 1). The floor then stays:
+    /// everything the device answers would be dropped as a replay, and
+    /// whether to take the lower number is the user's to say.
+    pub fn apply_remote_sync(&mut self, seq_nr_remote: u64) -> Result<u64, SecureError> {
+        // Zero is no valid sequence number. A device that never sent anything
+        // may still report it, and is not behind.
+        let seq_nr_remote = seq_nr_remote.max(1);
+
+        if seq_nr_remote < self.table_seq {
+            return Err(SecureError::Replay { received: seq_nr_remote, expected: self.table_seq });
+        }
+
+        self.table_seq = seq_nr_remote;
+
+        Ok(self.table_seq)
     }
 
     /// Unwrap an incoming Secure APDU frame from the device.
@@ -483,10 +499,10 @@ mod tests {
     fn sync_counters_update_from_response() {
         let mut ch = SecureChannel::new(TOOL_KEY, SERIAL, 1);
 
-        assert_eq!(ch.apply_remote_sync(17), 17);
-        assert_eq!(ch.apply_remote_sync(3), 17, "receive floor never rewinds");
-        assert_eq!(ch.apply_remote_sync(0), 17);
-        assert_eq!(ch.apply_remote_sync(20), 20);
+        assert_eq!(ch.apply_remote_sync(17), Ok(17));
+        assert_eq!(ch.apply_remote_sync(3), Err(SecureError::Replay { received: 3, expected: 17 }));
+        assert_eq!(ch.apply_remote_sync(17), Ok(17), "the refused number left the floor where it was");
+        assert_eq!(ch.apply_remote_sync(20), Ok(20));
     }
 
     #[test]

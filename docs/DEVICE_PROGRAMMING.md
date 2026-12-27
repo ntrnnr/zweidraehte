@@ -2101,6 +2101,14 @@ The load task (`zweidraehte_download::Load` run by `DeviceLink::perform`) runs i
    under another one, as after a factory reset, is not touched before the
    frontend agrees (`knx-loader --accept-unexpected-key`, or a prompt in the
    TUI); the load then writes the project's Tool Key and downloads in full.
+   A device that holds the key but continues at a lower sequence number than
+   it has already sent, as after a factory reset, is not used either until the
+   frontend agrees (`knx-loader --accept-lower-sequence-number`, or a prompt).
+   This applies to every task that secures its connection, not only to loads.
+   Agreeing gives up part of the replay protection (03/03/07 §5.3.2,
+   comparison 1): telegrams recorded from the device could be accepted again
+   until the bus connection is closed. The project keeps the higher number,
+   so the question comes again as long as the device is behind.
 3. It connects, identifies the exact mask, authorizes, reads the serial number
    and, where the mask leaves it to the device, the association-table row
    width. Authorization tries the project's access key, then the unprotected

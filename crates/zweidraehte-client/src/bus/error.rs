@@ -130,6 +130,18 @@ pub enum BusError {
     #[error("S-A_Sync handshake timed out (no sync response from device)")]
     SecuritySyncTimeout,
 
+    /// The device proved that it holds the key, but will go on sending with
+    /// a sequence number below one it has already sent. Its frames would be
+    /// dropped as replays (03/03/07 §5.3.2, comparison 1). Whether to accept
+    /// the lower number is a decision for the user:
+    /// [`KnxBus::accept_device_sequence`](crate::KnxBus::accept_device_sequence).
+    #[error(
+        "the device with serial number {} continues at sequence number {reported}, but has already sent up to {}",
+        zweidraehte_proto::dpt::KNXSerialNumber::from(*serial),
+        expected.saturating_sub(1)
+    )]
+    SecuritySequenceBehind { serial: [u8; 6], reported: u64, expected: u64 },
+
     #[error("secure system-broadcast data requires a synchronized credential")]
     SecuritySyncRequired,
 

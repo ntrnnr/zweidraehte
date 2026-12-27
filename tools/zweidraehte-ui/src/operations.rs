@@ -885,6 +885,12 @@ impl QuestionWords {
                 consequence: texts().writes_key,
                 choices: accept(texts().write_key),
             },
+            LoadQuestion::LowerSequenceNumber { serial } => Self {
+                title: texts().lower_sequence_number,
+                finding: (texts().has_lower_sequence_number)(device, &format_serial(&serial)),
+                consequence: texts().accepts_old_telegrams,
+                choices: accept(texts().accept_lower_number),
+            },
             LoadQuestion::ConflictingDevice { address } => Self {
                 title: texts().address_in_use,
                 finding: (texts().address_is_taken)(device, &address.to_string()),

@@ -14,13 +14,17 @@
 //!   advertising the device's sending counter.
 //! - An `S-A_Data` under its key is decrypted, and an
 //!   `A_PropertyExtValue_Read` of the security object is answered, encrypted
-//!   under the next value of the device's sending counter.
+//!   under the next value of the device's sending counter. A master reset is
+//!   confirmed the same way, and the device is back at once.
+//! - Its mask is told in plain, and a property read in plain finds nothing:
+//!   what a task asks before it secures the connection.
 //!
 //! The device side is built from the protocol crate's primitives only, the
 //! mirror image of what the bus task does. Anything else a test did not
 //! expect the device to be asked fails the test.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use tokio::sync::mpsc;
@@ -30,6 +34,7 @@ use zweidraehte_proto::crypto::scf::{SecureServiceType, SecurityControlField};
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::encoding::cemi::{CemiMessageCode, cemi_to_knx_message, knx_to_cemi_message};
 use zweidraehte_proto::messages::apdu::property_ext::{PropertyExtValueHeader, PropertyExtValueResponse};
+use zweidraehte_proto::messages::apdu::restart::RestartResponse;
 use zweidraehte_proto::messages::apdu::secure::{self, SecureApduMut, SecureApduRef, SyncReqRef};
 use zweidraehte_proto::messages::knx::{
     AckType, ApciCode, Confirm, DestinationAddress, FrameType, KnxMessageBuffer, Priority, Repetition, ServiceType,
@@ -72,12 +77,18 @@ pub(crate) struct PeerFaults {
 #[derive(Clone, Default)]
 pub(crate) struct PeerLog {
     frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    restarts: Arc<AtomicUsize>,
 }
 
 impl PeerLog {
     /// How many frames the bus task sent.
     pub fn sent(&self) -> usize {
         self.frames.lock().expect("log mutex is not poisoned").len()
+    }
+
+    /// How many secured restarts the devices took.
+    pub fn restarts(&self) -> usize {
+        self.restarts.load(Ordering::Relaxed)
     }
 }
 
@@ -162,7 +173,9 @@ impl PeerBus {
     fn secure_request(&mut self, index: usize, frame: &[u8], connected: bool) {
         let message = KnxMessageBuffer::from_buffer(frame);
 
-        assert_eq!(message.get_apci_code(), ApciCode::SecureService, "a secure device is asked in plain");
+        if message.get_apci_code() != ApciCode::SecureService {
+            return self.plain_request(index, frame, connected);
+        }
 
         let envelope = SecureApduRef::parse(frame).expect("secure APDU");
         let scf = envelope.scf().expect("valid security control field");
@@ -172,6 +185,38 @@ impl PeerBus {
             SecureServiceType::Data => self.data(index, frame),
             SecureServiceType::SyncResponse => panic!("the tool sent a synchronisation response"),
         }
+    }
+
+    /// What a device answers before the connection to it is secured.
+    fn plain_request(&mut self, index: usize, frame: &[u8], connected: bool) {
+        let client = self.client;
+        let state = &mut self.devices[index];
+        let tpci = if connected { Tpci::DataConnected(state.transport_next) } else { Tpci::DataIndividual };
+        let device = state.device.address;
+        let body = offsets::MSG_APCI + 2;
+
+        let answer = match KnxMessageBuffer::from_buffer(frame).get_apci_code() {
+            ApciCode::DeviceDescriptorRead => {
+                application_frame(device, client, tpci, ApciCode::DeviceDescriptorResponse, body + 2, |buffer| {
+                    buffer[body..].copy_from_slice(&[7, 5]);
+                })
+            }
+            // No elements: the device has none of the properties.
+            ApciCode::PropertyValueRead => {
+                let asked: [u8; 4] = frame[body..body + 4].try_into().expect("four octets");
+
+                application_frame(device, client, tpci, ApciCode::PropertyValueResponse, body + 4, |buffer| {
+                    buffer[body..].copy_from_slice(&[asked[0], asked[1], asked[2] & 0x0F, asked[3]]);
+                })
+            }
+            other => panic!("a secure device is asked in plain: {other:?}"),
+        };
+
+        if connected {
+            state.transport_next = (state.transport_next + 1) & 0x0F;
+        }
+
+        self.indicate(&answer, CemiMessageCode::LDataInd);
     }
 
     /// Answer an `S-A_Sync_Req` under the device's key.
@@ -265,6 +310,27 @@ impl PeerBus {
         state.tool_floor = received + 1;
 
         let request = KnxMessageBuffer::from_buffer(plain.as_slice());
+
+        if request.get_apci_code() == ApciCode::Restart {
+            let mut response = application_frame(
+                state.device.address,
+                client,
+                Tpci::DataConnected(state.transport_next),
+                ApciCode::Restart,
+                RestartResponse::MSG_LEN,
+                |buffer| RestartResponse::write(buffer, 0, 0),
+            );
+            KnxMessageBuffer::from_buffer(response.as_mut_slice()).tpci_field_mut().set_seqno(state.transport_next);
+            state.transport_next = (state.transport_next + 1) & 0x0F;
+
+            let wrapped = wrap(&state.device.key, state.device.outgoing_next, &response);
+            state.device.outgoing_next += 1;
+            self.log.restarts.fetch_add(1, Ordering::Relaxed);
+            self.indicate(&wrapped, CemiMessageCode::LDataInd);
+
+            return;
+        }
+
         assert_eq!(request.get_apci_code(), ApciCode::PropertyExtValueRead, "only property reads are expected");
 
         let header = PropertyExtValueHeader::parse(request.buf()).expect("extended property request");

@@ -70,6 +70,12 @@ struct Args {
     /// reset; its load then writes the project's tool key and is complete
     #[arg(long, global = true)]
     accept_unexpected_key: bool,
+    /// Go on with a Data Secure device that continues at a lower sequence
+    /// number than it already sent, as after a factory reset. Telegrams
+    /// recorded from it before could then be accepted again while the
+    /// command runs
+    #[arg(long, global = true)]
+    accept_lower_sequence_number: bool,
     /// Program a device that answers with another serial number than the
     /// one the project last loaded, as the replacement of that device
     #[arg(long, global = true)]
@@ -628,6 +634,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: args.accept_replacement,
                 accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -649,6 +656,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: args.accept_replacement,
                 accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -670,6 +678,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: args.accept_replacement,
                 accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -688,6 +697,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: args.accept_unexpected_key,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: args.accept_replacement,
                 accept_full_download: args.accept_full_download,
                 unload_conflicting_device: args.unload_conflicting_device,
@@ -706,6 +716,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: false,
@@ -722,6 +733,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: false,
@@ -748,6 +760,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: false,
@@ -778,6 +791,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: false,
@@ -793,6 +807,7 @@ async fn main() -> Result<()> {
                 access_key: args.access_key,
                 device_certificate: args.device_certificate.clone(),
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: args.accept_lower_sequence_number,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: false,
@@ -1538,6 +1553,7 @@ struct ProgrammingRun<'a> {
     access_key: Option<u32>,
     device_certificate: Option<zweidraehte_project::DecodedFdsk>,
     accept_unexpected_key: bool,
+    accept_lower_sequence_number: bool,
     accept_replacement: bool,
     accept_full_download: bool,
     unload_conflicting_device: bool,
@@ -1566,6 +1582,7 @@ async fn run_programming(
         access_key,
         device_certificate,
         accept_unexpected_key,
+        accept_lower_sequence_number,
         accept_replacement,
         accept_full_download,
         unload_conflicting_device,
@@ -1654,6 +1671,7 @@ async fn run_programming(
             access_key,
             device_certificate,
             accept_unexpected_key,
+            accept_lower_sequence_number,
             accept_replacement,
             accept_full_download,
             unload_conflicting_device,
@@ -1686,8 +1704,8 @@ async fn run_programming(
 
 /// Prints every device's progress. A device that does not hold the
 /// configured program takes a full download in place of a partial one, as
-/// `load` and `program` always did. The access key, a replacement device and
-/// an unexpected key are answered from the command line; every other decision
+/// `load` and `program` always did. The access key, a replacement device,
+/// an unexpected key and a lower sequence number are answered from the command line; every other decision
 /// declines and so stops the device's load with an error that names it.
 struct ProgressPrinter {
     programming_mode_wait: Duration,
@@ -1699,6 +1717,9 @@ struct ProgressPrinter {
     /// `--accept-unexpected-key`: a device answering under another key than
     /// the one last loaded is loaded all the same.
     accept_unexpected_key: bool,
+    /// `--accept-lower-sequence-number`: a device that continues below a
+    /// sequence number it already sent is listened to all the same.
+    accept_lower_sequence_number: bool,
     /// `--accept-replacement`: a device answering with another serial
     /// number than the one last loaded is programmed in its place.
     accept_replacement: bool,
@@ -1878,6 +1899,23 @@ impl ProgrammingObserver for ProgressPrinter {
         }
 
         self.accept_unexpected_key
+    }
+
+    async fn confirm_lower_sequence_number(&mut self, device: &ProjectDeviceId, serial: [u8; 6]) -> bool {
+        // Decided beforehand too: a batch may run unattended, and going on
+        // gives up part of the protection against replayed telegrams.
+        let serial = format_serial(&serial);
+
+        if self.accept_lower_sequence_number {
+            eprintln!("warning: {device} ({serial}) continues at a lower sequence number than before; accepting it");
+        } else {
+            eprintln!(
+                "{device} ({serial}): continues at a lower sequence number than it already sent, as after a factory \
+                 reset; if that is expected, accept it with --accept-lower-sequence-number"
+            );
+        }
+
+        self.accept_lower_sequence_number
     }
 }
 
@@ -2890,6 +2928,7 @@ mod tests {
                 access_key: None,
                 device_certificate: None,
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: false,
                 accept_replacement: false,
                 accept_full_download: decided,
                 unload_conflicting_device: false,
@@ -2908,6 +2947,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_lower_sequence_number_is_accepted_only_by_the_operators_flag() {
+        let device = ProjectDeviceId::new("button").expect("literal is an identifier");
+
+        for arguments in [&["knx-loader", "info", "button"][..], &["knx-loader", "program", "button"]] {
+            let args = Args::try_parse_from(arguments).expect("the command parses");
+            assert!(!args.accept_lower_sequence_number);
+
+            let flagged = arguments.iter().chain(&["--accept-lower-sequence-number"]);
+            let args = Args::try_parse_from(flagged).expect("the flag parses after the command");
+            assert!(args.accept_lower_sequence_number);
+        }
+
+        for decided in [false, true] {
+            let mut observer = ProgressPrinter {
+                programming_mode_wait: PROGRAMMING_MODE_WAIT,
+                access_key: None,
+                device_certificate: None,
+                accept_unexpected_key: false,
+                accept_lower_sequence_number: decided,
+                accept_replacement: false,
+                accept_full_download: false,
+                unload_conflicting_device: false,
+                interface_programming_mode: false,
+                reading: false,
+            };
+
+            assert_eq!(observer.confirm_lower_sequence_number(&device, [0, 0xFA, 1, 2, 3, 4]).await, decided);
+        }
+    }
+
+    #[tokio::test]
     async fn an_occupied_address_is_freed_only_by_the_operators_flag() {
         let device = ProjectDeviceId::new("button").expect("literal is an identifier");
         let address = IndividualAddress::new(1, 1, 5);
@@ -2918,6 +2988,7 @@ mod tests {
                 access_key: None,
                 device_certificate: None,
                 accept_unexpected_key: false,
+                accept_lower_sequence_number: false,
                 accept_replacement: false,
                 accept_full_download: false,
                 unload_conflicting_device: decided,
@@ -2938,6 +3009,7 @@ mod tests {
             access_key: None,
             device_certificate: None,
             accept_unexpected_key: false,
+            accept_lower_sequence_number: false,
             accept_replacement: false,
             accept_full_download: false,
             unload_conflicting_device: false,
@@ -2971,6 +3043,7 @@ mod tests {
             access_key: None,
             device_certificate,
             accept_unexpected_key: false,
+            accept_lower_sequence_number: false,
             accept_replacement: false,
             accept_full_download: false,
             unload_conflicting_device: false,

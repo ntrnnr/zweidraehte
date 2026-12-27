@@ -240,6 +240,11 @@ impl<D: ToolAccess, C: LoadCallbacks> Security<'_, '_, D, C> {
         let serial = match self.link.reach(true, &credential).await {
             Ok(()) => self.link.device_object_serial().await.ok().flatten(),
             Err(error) if error.kind == AccessErrorKind::DeviceNotFound => return Err(error.into()),
+            // The device answered its key, so no other key is tried: the
+            // caller first has to accept the number the device goes on with.
+            Err(error) if matches!(error.kind, AccessErrorKind::SequenceNumberBehind { .. }) => {
+                return Err(error.into());
+            }
             Err(_) => None,
         };
 

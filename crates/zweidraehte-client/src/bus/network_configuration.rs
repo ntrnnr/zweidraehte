@@ -144,7 +144,14 @@ fn form(form: LoadForm) -> BroadcastForm {
 }
 
 fn failed(error: BusError) -> AccessError {
-    AccessError::new(AccessErrorKind::Failed, error.to_string())
+    let kind = match error {
+        BusError::SecuritySequenceBehind { serial, reported, .. } => {
+            AccessErrorKind::SequenceNumberBehind { serial, reported }
+        }
+        _ => AccessErrorKind::Failed,
+    };
+
+    AccessError::new(kind, error.to_string())
 }
 
 impl NetworkConfiguration for BusNetworkConfiguration<'_> {

@@ -424,6 +424,21 @@ impl KnxBus {
         driver::request(&self.cmd_tx, |tx| BusCommand::DeviceSequenceFloor { serial, tx }).await
     }
 
+    /// Accept secure frames of the device with `serial` from sequence number
+    /// `next` on, although it sent higher ones before.
+    ///
+    /// This answers [`BusError::SecuritySequenceBehind`], whose `reported`
+    /// number is the one to give, and gives up part of the replay protection:
+    /// frames recorded from the device with numbers from `next` on are
+    /// accepted once more. 03/03/07 §5.3.2 (comparison 1, option 2) therefore
+    /// asks for the user's confirmation first.
+    ///
+    /// It holds until this bus is closed. The stored number stays, as the
+    /// device's other receivers may know it too.
+    pub async fn accept_device_sequence(&self, serial: [u8; 6], next: u64) -> Result<()> {
+        driver::request(&self.cmd_tx, |tx| BusCommand::AcceptDeviceSequence { serial, next, tx }).await
+    }
+
     // ========================================================================
     // Lifecycle
     // ========================================================================

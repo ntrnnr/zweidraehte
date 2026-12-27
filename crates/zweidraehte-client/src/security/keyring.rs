@@ -210,6 +210,14 @@ pub struct SecurityStore {
     /// protection, same gate a device applies to its secured group
     /// objects).
     group_keys: HashMap<GroupAddress, SecretBytes>,
+    /// Lower receive floors the user accepted for devices whose sending
+    /// number fell behind the stored one, by serial number.
+    ///
+    /// They live as long as the bus. The stored number is the highest the
+    /// device ever sent, which its other receivers may have seen too, so an
+    /// accepted floor never replaces it. A device still behind it when the
+    /// next bus is opened is asked about again.
+    accepted_floors: HashMap<[u8; 6], u64>,
     seq_store: Box<dyn SeqNumberStore>,
 }
 
@@ -234,6 +242,7 @@ impl SecurityStore {
             entries: HashMap::new(),
             synchronized_credentials: HashMap::new(),
             group_keys: HashMap::new(),
+            accepted_floors: HashMap::new(),
             seq_store,
         }
     }
@@ -302,7 +311,7 @@ impl SecurityStore {
 
         Ok(Some(match entry.serial {
             Some(serial) => {
-                let table_seq = self.seq_store.load_device_seq(&serial);
+                let table_seq = self.receive_floor(&serial);
                 SecureChannel::new(*key, serial, table_seq)
             }
             None => SecureChannel::new_unpersisted(*key, 1),
@@ -346,6 +355,27 @@ impl SecurityStore {
             .insert(serial, SynchronizedCredential { key: (*active_key).into(), synchronized_at: Instant::now() });
     }
 
+    /// Forget that `serial` synchronized: the next connection has to do it
+    /// again, whichever credential it is opened under.
+    pub(crate) fn forget_sync(&mut self, serial: &[u8; 6]) {
+        self.synchronized_credentials.remove(serial);
+    }
+
+    /// Accept frames of the device with `serial` from `next` on, although it
+    /// sent higher numbers before. Lasts as long as the bus; the stored
+    /// number stays.
+    pub(crate) fn accept_device_sequence(&mut self, serial: [u8; 6], next: u64) {
+        if next < self.seq_store.load_device_seq(&serial) {
+            self.accepted_floors.insert(serial, next);
+        }
+    }
+
+    /// The lowest number accepted from the device with `serial`: the one the
+    /// user accepted for this bus, else the stored one.
+    fn receive_floor(&self, serial: &[u8; 6]) -> u64 {
+        self.accepted_floors.get(serial).copied().unwrap_or_else(|| self.seq_store.load_device_seq(serial))
+    }
+
     /// The client-wide next sending value advertised in S-A_Sync.
     pub fn client_sequence(&self) -> u64 {
         self.seq_store.load_client_seq().max(knx_sequence_timestamp_floor())
@@ -371,7 +401,19 @@ impl SecurityStore {
     }
 
     /// Persist a managed device's authenticated incoming floor before delivery.
+    ///
+    /// An accepted lower floor advances with the frames of its device, so a
+    /// frame is still taken once only. The store keeps its higher number until
+    /// the device has passed it.
     pub fn save_device_seq(&mut self, serial: &[u8; 6], seq: u64) -> std::io::Result<()> {
+        if let Some(accepted) = self.accepted_floors.get_mut(serial) {
+            *accepted = seq.max(*accepted);
+
+            if *accepted >= self.seq_store.load_device_seq(serial) {
+                self.accepted_floors.remove(serial);
+            }
+        }
+
         self.seq_store.save_device_seq(serial, seq)
     }
 
@@ -399,7 +441,7 @@ impl SecurityStore {
         self.entries
             .get(&ia)
             .and_then(|entry| entry.serial)
-            .map_or_else(|| self.seq_store.load_sender_seq(ia), |serial| self.seq_store.load_device_seq(&serial))
+            .map_or_else(|| self.seq_store.load_sender_seq(ia), |serial| self.receive_floor(&serial))
     }
 
     /// Persist a sender's replay floor after a verified group frame;
@@ -409,7 +451,7 @@ impl SecurityStore {
     // the same way).
     pub fn save_sender_seq(&mut self, ia: IndividualAddress, seq: u64) -> std::io::Result<()> {
         if let Some(serial) = self.entries.get(&ia).and_then(|entry| entry.serial) {
-            self.seq_store.save_device_seq(&serial, seq)
+            self.save_device_seq(&serial, seq)
         } else {
             self.seq_store.save_sender_seq(ia, seq)
         }
@@ -513,6 +555,32 @@ mod tests {
         assert!(!store.can_send_with(&SERIAL, &KEY), "a different credential must synchronize before broadcast use");
     }
 
+    /// A frame accepted under a lower floor is as little accepted twice as
+    /// any other, and the stored number never falls.
+    #[test]
+    fn an_accepted_lower_floor_advances_and_ends_at_the_stored_one() {
+        let mut store = SecurityStore::new();
+        store.set_device_security(ia(), SecurityEntry::secure_with_fdsk(FDSK, SERIAL));
+        store.save_device_seq(&SERIAL, 500).expect("in-memory save cannot fail");
+
+        store.accept_device_sequence(SERIAL, 100);
+        assert_eq!(store.receive_floor(&SERIAL), 100);
+        assert_eq!(store.sender_seq_floor(ia()), 100, "group telegrams of the device follow");
+        assert_eq!(store.device_sequence_floor(&SERIAL), 500);
+
+        store.save_device_seq(&SERIAL, 102).expect("in-memory save cannot fail");
+        assert_eq!(store.receive_floor(&SERIAL), 102);
+        assert_eq!(store.device_sequence_floor(&SERIAL), 500);
+
+        store.save_device_seq(&SERIAL, 501).expect("in-memory save cannot fail");
+        assert_eq!(store.receive_floor(&SERIAL), 501);
+        assert!(store.accepted_floors.is_empty());
+
+        // A number that is not behind needs no permission and gets none.
+        store.accept_device_sequence(SERIAL, 600);
+        assert_eq!(store.receive_floor(&SERIAL), 501);
+    }
+
     #[test]
     fn secure_without_key_is_an_error() {
         assert!(matches!(
@@ -583,6 +651,6 @@ mod tests {
         let mut ch = store.make_channel(&entry).expect("keyed entry").expect("secure mode");
 
         assert!(store.client_sequence() >= floor);
-        assert_eq!(ch.apply_remote_sync(1), 17, "channel inherits only the receive floor");
+        assert_eq!(ch.apply_remote_sync(1), Err(SecureError::Replay { received: 1, expected: 17 }));
     }
 }

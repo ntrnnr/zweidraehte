@@ -87,6 +87,18 @@ pub trait ProgrammingObserver {
         false
     }
 
+    /// Decide whether to go on with a device that holds the right key but
+    /// continues at a lower sequence number than it has already sent, as after
+    /// a factory reset. `serial` is its serial number.
+    ///
+    /// Approval gives up part of the replay protection for as long as the bus
+    /// is open: telegrams recorded from the device earlier could be accepted
+    /// again. KNX 03/03/07 §5.3.2 therefore leaves it to the user. The default
+    /// declines, and the task ends with the error that says so.
+    async fn confirm_lower_sequence_number(&mut self, _device: &ProjectDeviceId, _serial: [u8; 6]) -> bool {
+        false
+    }
+
     /// Request the FDSK from the certificate for serial number `serial`. This
     /// callback runs when secure programming requires a factory key, the project has
     /// none for the device and no certificate for `serial`, and its other keys failed.

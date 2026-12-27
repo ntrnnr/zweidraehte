@@ -403,6 +403,9 @@ fn access_error(error: BusError) -> AccessError {
         BusError::VerifyMismatch { .. } => AccessErrorKind::VerificationMismatch,
         // A device that does not hold the key leaves its sync unanswered.
         BusError::SecuritySyncTimeout => AccessErrorKind::NoSecureResponse,
+        BusError::SecuritySequenceBehind { serial, reported, .. } => {
+            AccessErrorKind::SequenceNumberBehind { serial: *serial, reported: *reported }
+        }
         BusError::DeviceError(code) => match PropertyReturnCode::from(*code) {
             PropertyReturnCode::AccessReadOnly | PropertyReturnCode::AccessDenied => AccessErrorKind::WriteProtected,
             PropertyReturnCode::DataVoid => AccessErrorKind::ValueVoid,

@@ -209,6 +209,8 @@ pub(crate) enum BusCommand {
     SetGroupKey { group: GroupAddress, key: [u8; 16], tx: oneshot::Sender<()> },
     /// Read the durable incoming floor for one managed device.
     DeviceSequenceFloor { serial: [u8; 6], tx: oneshot::Sender<u64> },
+    /// Accept a device's frames from `next` on, below its durable floor.
+    AcceptDeviceSequence { serial: [u8; 6], next: u64, tx: oneshot::Sender<()> },
     /// Send a local device management frame (`M_PropRead.req`,
     /// `M_PropWrite.req`, `M_FuncPropCommand.req`) to the interface itself
     /// and await its confirmation, which answers with the request's object
@@ -866,6 +868,11 @@ impl<C: KnxConnector> BusTask<C> {
 
             BusCommand::DeviceSequenceFloor { serial, tx } => {
                 let _ = tx.send(self.security.device_sequence_floor(&serial));
+            }
+
+            BusCommand::AcceptDeviceSequence { serial, next, tx } => {
+                self.security.accept_device_sequence(serial, next);
+                let _ = tx.send(());
             }
 
             BusCommand::TlClose { connection, tx } => {
@@ -2119,11 +2126,34 @@ impl<C: KnxConnector> BusTask<C> {
         let seq_nr_remote = seq_from_bytes(&payload[0..6].try_into().expect("6-byte slice"));
         let seq_nr_local = seq_from_bytes(&payload[6..12].try_into().expect("6-byte slice"));
 
-        let (serial, table_seq) = {
+        let (serial, adopted) = {
             let sec = self.sync_channel(scope).expect("checked above");
             (sec.serial().copied(), sec.apply_remote_sync(seq_nr_remote))
         };
         let client_seq = self.security.advance_client_sequence(seq_nr_local)?;
+
+        let table_seq = match (adopted, serial) {
+            (Ok(table_seq), _) => table_seq,
+            // The response is authentic, as it answers this sync's challenge,
+            // but every later frame of the device would be dropped. The open
+            // fails here with the reason, rather than its first request with a
+            // timeout.
+            (Err(SecureError::Replay { received: reported, expected }), Some(serial)) => {
+                log::warn!("the device continues at sequence number {reported}, below the expected {expected}");
+                self.security.forget_sync(&serial);
+                self.resolve_sync_open(scope, Err(Error::SecuritySequenceBehind { serial, reported, expected }));
+
+                return self.abandon_sync_scope(scope).await;
+            }
+            // A channel without a serial number starts at the lowest number
+            // with every sync, so nothing is behind it.
+            (Err(error), _) => {
+                log::error!("a new secure channel refused its first sequence number: {error}");
+                self.resolve_sync_open(scope, Err(Error::Parse("S-A_Sync_Res sequence number")));
+
+                return self.abandon_sync_scope(scope).await;
+            }
+        };
 
         if let Some(serial) = serial {
             self.security.save_device_seq(&serial, table_seq)?;
