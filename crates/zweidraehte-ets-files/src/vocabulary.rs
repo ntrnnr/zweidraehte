@@ -19,8 +19,13 @@ use crate::MasterDataError;
 use crate::schema::Languages;
 use crate::schema::schema_version_from_namespace;
 
+mod format;
+
+pub use format::{Content, DecodedPart, Format, WrongLength};
+use format::{FormatElement, Parts};
+
 /// The names of one Master Data document.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Vocabulary {
     schema: u16,
     version: u64,
@@ -70,11 +75,11 @@ pub struct FunctionTypePoint {
 }
 
 /// The datapoint types of one Master Data document, in its order.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct DatapointTypes(Vec<MainType>);
 
 /// A main type, which decides how a value is encoded.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct MainType {
     pub number: u16,
@@ -84,7 +89,7 @@ pub struct MainType {
 }
 
 /// A subtype, which decides what a value means.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Subtype {
     pub main: u16,
@@ -93,6 +98,9 @@ pub struct Subtype {
     pub name: String,
     /// What it is, such as `switch`.
     pub text: Text,
+    /// How to read a value. `None` if the document does not say, or says
+    /// something that cannot be true.
+    pub format: Option<Format>,
 }
 
 impl Subtype {
@@ -146,11 +154,11 @@ struct Document {
     #[serde(rename = "@xmlns", default)]
     namespace: String,
     #[serde(rename = "MasterData")]
-    master_data: Content,
+    master_data: ContentElement,
 }
 
 #[derive(Deserialize)]
-struct Content {
+struct ContentElement {
     #[serde(rename = "@Version")]
     version: String,
     #[serde(rename = "DatapointTypes", default)]
@@ -177,6 +185,8 @@ struct TypeElement {
     number: u16,
     #[serde(rename = "@Text", default)]
     text: String,
+    #[serde(rename = "@SizeInBit", default)]
+    size: usize,
     #[serde(rename = "DatapointSubtypes", default)]
     subtypes: SubtypeList,
 }
@@ -197,6 +207,8 @@ struct SubtypeElement {
     name: String,
     #[serde(rename = "@Text", default)]
     text: String,
+    #[serde(rename = "Format", default)]
+    format: FormatElement,
 }
 
 #[derive(Default, Deserialize)]
@@ -246,7 +258,7 @@ impl FromStr for Vocabulary {
 
     fn from_str(xml: &str) -> Result<Self, Self::Err> {
         let Document { namespace, master_data } = from_str(xml).map_err(MasterDataError::Xml)?;
-        let Content { version, datapoint_types, roles, function_types, languages } = master_data;
+        let ContentElement { version, datapoint_types, roles, function_types, languages } = master_data;
 
         let schema = schema_version_from_namespace(&namespace)
             .ok_or(MasterDataError::MissingSchema { namespace: Some(namespace).filter(|name| !name.is_empty()) })?;
@@ -271,12 +283,15 @@ impl FromStr for Vocabulary {
         }
 
         let mut text = |id: &str, default| Text { default, translations: translations.remove(id).unwrap_or_default() };
+        let subtypes = datapoint_types.types.iter().flat_map(|main| &main.subtypes.types);
+        let parts = Parts::new(subtypes.map(|subtype| &subtype.format));
         let main_types = datapoint_types.types.into_iter().map(|main| {
             let subtypes = main.subtypes.types.into_iter().map(|subtype| Subtype {
                 main: main.number,
                 number: subtype.number,
                 name: subtype.name.trim().to_owned(),
                 text: text(&subtype.id, subtype.text),
+                format: parts.resolve(subtype.format, main.size),
             });
             let subtypes = subtypes.collect();
 
