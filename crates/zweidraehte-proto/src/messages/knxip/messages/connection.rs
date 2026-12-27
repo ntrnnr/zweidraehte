@@ -140,12 +140,16 @@ impl SerializablePacket for ConnectRequestBuilder {
 /// KNXnet/IP CONNECT_RESPONSE
 ///
 /// Response to a CONNECT_REQUEST. The CRD (Connection Response Data) is
-/// polymorphic via the [`CRD`] enum. On error responses, `crd` is `None`.
+/// polymorphic via the [`CRD`] enum.
+///
+/// Only a successful response has to have more than the channel and the status
+/// (03/08/02 §7.8.2). Of any other, `data_endpoint` and `crd` are `None`,
+/// whatever follows.
 #[derive(Debug, Clone)]
 pub struct ConnectResponse {
     pub communication_channel_id: u8,
     pub status: ConnectionStatus,
-    pub data_endpoint: HPAI,
+    pub data_endpoint: Option<HPAI>,
     pub crd: Option<CRD>,
 }
 
@@ -163,11 +167,14 @@ impl<B: SplitByteSlice> ParsablePacket<B, ()> for ConnectResponse {
         let communication_channel_id = response_info.communication_channel_id;
         let status: ConnectionStatus = response_info.status.into();
 
-        let data_endpoint = HPAI::parse(buffer, ())?;
+        // Some servers put an endpoint into a refusal as well, others end it
+        // here. Nobody has a use for it, so it cannot make a refusal invalid.
+        if status != ConnectionStatus::NoError {
+            return Ok(ConnectResponse { communication_channel_id, status, data_endpoint: None, crd: None });
+        }
 
-        // CRD is only present if connection was successful
-        let crd =
-            if status == ConnectionStatus::NoError && buffer.len() > 0 { Some(CRD::parse(buffer, ())?) } else { None };
+        let data_endpoint = Some(HPAI::parse(buffer, ())?);
+        let crd = if buffer.len() > 0 { Some(CRD::parse(buffer, ())?) } else { None };
 
         Ok(ConnectResponse { communication_channel_id, status, data_endpoint, crd })
     }
@@ -577,12 +584,25 @@ mod tests {
 
         assert_eq!(parsed.communication_channel_id, 5);
         assert_eq!(parsed.status, ConnectionStatus::NoError);
-        assert_eq!(parsed.data_endpoint.address(), data_endpoint.address());
+        assert_eq!(parsed.data_endpoint, Some(data_endpoint));
         assert!(parsed.crd.is_some());
         match parsed.crd.unwrap() {
             CRD::Tunnel(crd) => assert_eq!(crd.individual_address, IndividualAddress::new(1, 1, 1)),
             _ => panic!("expected Tunnel CRD"),
         }
+    }
+
+    #[test]
+    fn a_refusal_needs_no_endpoint_but_a_successful_response_does() {
+        let response = |status: u8| [0x06, 0x10, 0x02, 0x06, 0x00, 0x08, 0x00, status];
+
+        let refusal = response(0x24);
+        let parsed = { &refusal[..] }.parse::<ConnectResponse>().expect("a refusal");
+        assert_eq!(parsed.status, ConnectionStatus::NoMoreConnections);
+        assert_eq!(parsed.data_endpoint, None);
+
+        let cut_off = response(0x00);
+        assert!({ &cut_off[..] }.parse::<ConnectResponse>().is_err());
     }
 
     #[test]

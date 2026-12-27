@@ -539,9 +539,13 @@ impl TunnelSession {
             self.state = State::Dead;
 
             // Whether a server offers bus monitor mode shows only here:
-            // nothing it says about itself tells.
+            // nothing it says about itself tells. The layer is the only option
+            // of the request, so a refused option means the same.
             let error = match (self.kind, response.status) {
-                (ConnectionKind::BusMonitor, ConnectionStatus::LayerNotSupported) => SessionError::BusMonitorRefused,
+                (
+                    ConnectionKind::BusMonitor,
+                    ConnectionStatus::LayerNotSupported | ConnectionStatus::ConnectionOptionsNotSupported,
+                ) => SessionError::BusMonitorRefused,
                 (_, status) => SessionError::Refused(status),
             };
 
@@ -569,7 +573,7 @@ impl TunnelSession {
         // protocol (03/08/02 §6.5.1.1.3).
         let expected = matches!(
             (self.transport, response.data_endpoint),
-            (Transport::Udp, HPAI::Ipv4Udp { .. }) | (Transport::Tcp, HPAI::Ipv4Tcp { .. })
+            (Transport::Udp, Some(HPAI::Ipv4Udp { .. })) | (Transport::Tcp, Some(HPAI::Ipv4Tcp { .. }))
         );
         if !expected {
             self.state = State::Dead;
@@ -577,7 +581,7 @@ impl TunnelSession {
             return vec![Effect::Fatal(SessionError::Malformed)];
         }
 
-        self.data_endpoint = Some(response.data_endpoint);
+        self.data_endpoint = response.data_endpoint;
 
         let Some(assigned) = assigned else {
             // A device management connection has no tunnelling features
@@ -1000,6 +1004,23 @@ mod tests {
         ] {
             let mut session = TunnelSession::start_kind(t0(), Transport::Udp, kind).0;
             let refusal = serialize(&ConnectResponseBuilder::new(0, status, nat_hpai(), None));
+            assert_eq!(session.handle_packet(&refusal, t0()), [Effect::Fatal(error)]);
+        }
+    }
+
+    /// A refusal is only the channel and the status (03/08/02 §7.8.2). It is
+    /// an answer, and not to be waited past.
+    #[test]
+    fn a_refusal_without_an_endpoint_is_heard() {
+        for (kind, status, error) in [
+            (ConnectionKind::BusMonitor, 0x29, SessionError::BusMonitorRefused),
+            // The layer is the only option that is asked for.
+            (ConnectionKind::BusMonitor, 0x23, SessionError::BusMonitorRefused),
+            (ConnectionKind::BusMonitor, 0x24, SessionError::Refused(ConnectionStatus::NoMoreConnections)),
+            (ConnectionKind::Tunnel(None), 0x24, SessionError::Refused(ConnectionStatus::NoMoreConnections)),
+        ] {
+            let mut session = TunnelSession::start_kind(t0(), Transport::Udp, kind).0;
+            let refusal = [0x06, 0x10, 0x02, 0x06, 0x00, 0x08, 0x00, status];
             assert_eq!(session.handle_packet(&refusal, t0()), [Effect::Fatal(error)]);
         }
     }
