@@ -637,7 +637,8 @@ those of the product.
 ### Addresses that every coupler passes on
 
 A coupler with `routing filter` passes on the group addresses that the project
-needs on both sides of it: those with an active device on each. It cannot know
+needs on both sides of it: those with an active device on each. The coupler of a
+sub-segment, which has no `routing`, always does so. It cannot know
 of traffic that the project does not describe, such as that of a visualization
 or of a device that is not in it. `unfiltered true` has every filtering coupler
 pass an address on, whoever is linked with it:

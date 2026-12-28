@@ -392,4 +392,6 @@ impl RevisionHasher {
 }
 
 #[cfg(test)]
+mod outdated_tests;
+#[cfg(test)]
 mod tests;

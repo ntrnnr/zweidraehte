@@ -426,8 +426,21 @@ impl<'a> PlacedDevice<'a> {
     ) -> Result<TopologyConfiguration> {
         let Self { project, device: project_device } = *self;
 
+        let filter_failure = |error| {
+            Error::InvalidProject(ErrorDetail::new(format!(
+                "could not derive group filter for `{}`: {error}",
+                project_device.id
+            )))
+        };
+
         let group_filter = match (project_device.coupler_role(), project_device.routing) {
-            (None, None) => None,
+            // The coupler of a sub-segment has a device address and no routing
+            // policy, and it filters all the same (AN195). Any other device
+            // couples nothing and gets no filter.
+            (None, None) => project
+                .coupled_addresses(&project_device.id)
+                .map_err(filter_failure)?
+                .map(|addresses| GroupFilterConfiguration { policy: CouplerRoutingPolicy::Filter, addresses }),
             (None, Some(_)) => {
                 return Err(Error::InvalidProject(ErrorDetail::new(format!(
                     "device `{}` declares group routing but is not an address-zero topology coupler",
@@ -444,12 +457,7 @@ impl<'a> PlacedDevice<'a> {
                 let addresses = match policy {
                     CouplerRoutingPolicy::Filter => project
                         .coupler_filter_addresses(&project_device.id)
-                        .map_err(|error| {
-                            Error::InvalidProject(ErrorDetail::new(format!(
-                                "could not derive group filter for `{}`: {error}",
-                                project_device.id
-                            )))
-                        })?
+                        .map_err(filter_failure)?
                         .ok_or_else(|| {
                             Error::InvalidProject(ErrorDetail::new(format!(
                                 "filtering coupler `{}` produced no group-filter configuration",
