@@ -5,7 +5,7 @@
 //! them is stored at once, and there is nothing to save or undo.
 
 use std::num::NonZeroU8;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use eframe::egui::{RichText, Ui};
 use zweidraehte_editor::ip::tunnel_address;
@@ -350,34 +350,36 @@ pub enum KeyringUse {
     Export,
 }
 
-/// The dialog for the password of a keyring file.
-pub struct KeyringForm {
+/// The dialog for the password of a keyring file, whatever it is for.
+pub struct KeyringPassword {
     file: PathBuf,
-    does: KeyringUse,
     password: String,
     problem: Option<String>,
     wants_focus: bool,
 }
 
-impl KeyringForm {
-    pub fn new(file: PathBuf, does: KeyringUse) -> Self {
-        Self { file, does, password: String::new(), problem: None, wants_focus: true }
+impl KeyringPassword {
+    pub fn new(file: PathBuf) -> Self {
+        Self { file, password: String::new(), problem: None, wants_focus: true }
     }
 
-    /// Returns whether to go on, once that is decided.
-    pub fn show(&mut self, ui: &Ui) -> Option<bool> {
-        let palette = Palette::from_ui(ui);
-        let (title, go_on, icon) = match self.does {
-            KeyringUse::Import => (texts().import_keyring, texts().import, icons::IMPORT),
-            KeyringUse::Export => (texts().export_keyring, texts().export, icons::EXPORT),
-        };
+    /// Ask for the password of a file that is there already. Returns whether to
+    /// go on, once that is decided.
+    pub fn show(&mut self, ui: &Ui, title: &'static str, icon: &'static str, go_on: &'static str) -> Option<bool> {
+        self.show_with(ui, title, icon, go_on, |password| !password.is_empty(), None)
+    }
 
-        // Another tool may be more generous with the passwords it takes. One
-        // that is chosen here should work everywhere.
-        let is_valid = match self.does {
-            KeyringUse::Import => !self.password.is_empty(),
-            KeyringUse::Export => parse_password(&self.password).is_ok(),
-        };
+    fn show_with(
+        &mut self,
+        ui: &Ui,
+        title: &'static str,
+        icon: &'static str,
+        go_on: &'static str,
+        is_valid: impl Fn(&str) -> bool,
+        help: Option<&str>,
+    ) -> Option<bool> {
+        let palette = Palette::from_ui(ui);
+        let is_valid = is_valid(&self.password);
         let problem = (!is_valid && !self.password.is_empty()).then_some(texts().password_rule);
 
         let heading = Heading { id: "keyring", icon, title, width: dialog::WIDTH };
@@ -390,8 +392,8 @@ impl KeyringForm {
             if std::mem::take(&mut self.wants_focus) {
                 input.request_focus();
             }
-            if self.does == KeyringUse::Export {
-                ui.label(texts().export_help);
+            if let Some(help) = help {
+                ui.label(help);
             }
             if let Some(problem) = &self.problem {
                 ui.colored_label(palette.error, problem);
@@ -401,21 +403,61 @@ impl KeyringForm {
         answer.or((is_valid && dialog::is_entered(ui)).then_some(true))
     }
 
+    /// Do something with the file and its password. If it does not work, the
+    /// dialog says why.
+    pub fn apply<T>(&mut self, act: impl FnOnce(&Path, &str) -> zweidraehte_editor::Result<T>) -> Option<T> {
+        act(&self.file, &self.password).map_err(|error| self.problem = Some(error_message(&error))).ok()
+    }
+
+    pub fn file(&self) -> &Path {
+        &self.file
+    }
+}
+
+/// The dialog to import the keys of a project, or to export them.
+pub struct KeyringForm {
+    entered: KeyringPassword,
+    does: KeyringUse,
+}
+
+impl KeyringForm {
+    pub fn new(file: PathBuf, does: KeyringUse) -> Self {
+        Self { entered: KeyringPassword::new(file), does }
+    }
+
+    /// Returns whether to go on, once that is decided.
+    pub fn show(&mut self, ui: &Ui) -> Option<bool> {
+        match self.does {
+            KeyringUse::Import => self.entered.show(ui, texts().import_keyring, icons::IMPORT, texts().import),
+            // Another tool may be more generous with the passwords it takes. One
+            // that is chosen here should work everywhere.
+            KeyringUse::Export => self.entered.show_with(
+                ui,
+                texts().export_keyring,
+                icons::EXPORT,
+                texts().export,
+                |password| parse_password(password).is_ok(),
+                Some(texts().export_help),
+            ),
+        }
+    }
+
     /// Import or export, and return what to tell of it. If it did not work, the
     /// dialog says why.
     pub fn apply(&mut self, session: &mut Session) -> Option<String> {
-        let done = match self.does {
-            KeyringUse::Import => session
-                .editor_mut()
-                .import_keyring(&self.file, &self.password)
-                .map(|summary| describe_import(session, &summary)),
-            KeyringUse::Export => session
-                .editor()
-                .export_keyring(&self.file, &self.password)
-                .map(|()| (texts().exported_to)(&self.file.display().to_string())),
-        };
+        match self.does {
+            KeyringUse::Import => {
+                let summary =
+                    self.entered.apply(|file, password| session.editor_mut().import_keyring(file, password))?;
 
-        done.map_err(|error| self.problem = Some(error_message(&error))).ok()
+                Some(describe_import(session, &summary))
+            }
+            KeyringUse::Export => {
+                self.entered.apply(|file, password| session.editor().export_keyring(file, password))?;
+
+                Some((texts().exported_to)(&self.entered.file().display().to_string()))
+            }
+        }
     }
 }
 

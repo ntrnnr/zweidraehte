@@ -61,7 +61,12 @@ impl Field {
     /// This is a method of the field and not of its value, as hexadecimal
     /// numbers are written with all digits that the width of the field has.
     pub fn shown_value(&self) -> impl Display {
-        ShownValue(self)
+        ShownValue { field: self, is_hidden: self.is_secret }
+    }
+
+    /// The same with a secret in clear text, for somebody who asked for it.
+    pub fn revealed_value(&self) -> impl Display {
+        ShownValue { field: self, is_hidden: false }
     }
 
     /// Digits of a hexadecimal number.
@@ -70,16 +75,19 @@ impl Field {
     }
 }
 
-struct ShownValue<'a>(&'a Field);
+struct ShownValue<'a> {
+    field: &'a Field,
+    is_hidden: bool,
+}
 
 impl Display for ShownValue<'_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        if self.0.is_secret {
+        if self.is_hidden {
             return f.write_str("••••••••");
         }
 
-        let width = self.0.hex_width();
-        match &self.0.value {
+        let width = self.field.hex_width();
+        match &self.field.value {
             FieldValue::None => Ok(()),
             FieldValue::Number(number) => write!(f, "{number}"),
             FieldValue::Hex(number) => write!(f, "0x{number:0width$X}"),

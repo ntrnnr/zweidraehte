@@ -11,11 +11,12 @@ use eframe::egui::{
     Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, RichText, Sense, Ui, WidgetInfo, accesskit,
 };
 use egui_extras::{Column, TableBuilder};
-use zweidraehte_dissect::{Destination, Severity, Value};
+use zweidraehte_dissect::{Destination, Opening, Severity, Value};
 use zweidraehte_editor::error_message;
-use zweidraehte_editor::monitor::{Entry, Event, Recording};
+use zweidraehte_editor::monitor::{Entry, Event, Openings, Recording};
 
 use super::names::Names;
+use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
 
@@ -62,7 +63,7 @@ impl List {
     ///
     /// The list follows its end until it is scrolled up, and again once it is
     /// scrolled down to the end.
-    pub fn show(&mut self, ui: &mut Ui, recording: &Recording, names: &Names) -> Option<u64> {
+    pub fn show(&mut self, ui: &mut Ui, recording: &Recording, openings: &Openings, names: &Names) -> Option<u64> {
         if recording.is_empty() {
             ui.centered_and_justified(|ui| ui.weak(texts().monitor_empty));
             return None;
@@ -119,7 +120,8 @@ impl List {
             body.rows(ROW_HEIGHT, recording.len(), |mut drawn| {
                 let index = drawn.index();
                 let number = recording.dropped() + index as u64;
-                let row = describe(number, recording.get(index).expect("the table has a row for each entry"), names);
+                let entry = recording.get(index).expect("the table has a row for each entry");
+                let row = describe(number, entry, openings.get(number), names);
                 let is_selected = self.selected == Some(number);
                 drawn.set_selected(is_selected);
 
@@ -215,14 +217,14 @@ fn index_of(recording: &Recording, number: u64) -> Option<usize> {
 
 /// The cells of entry `number`: number, time, source, destination, service and
 /// value.
-fn describe(number: u64, entry: &Entry, names: &Names) -> Row {
+fn describe(number: u64, entry: &Entry, opening: Option<&Opening>, names: &Names) -> Row {
     let number = (number + 1).to_string();
     let time = DateTime::<Local>::from(entry.time).format("%H:%M:%S%.3f").to_string();
     let nobody = || (String::new(), String::new());
 
     let ((source, destination), service, value, severity) = match &entry.event {
         Event::Frame(telegram) => {
-            let dissection = names.dissect(telegram);
+            let dissection = names.dissect(telegram, opening);
             let summary = dissection.summary;
             let source = summary.source.map(|address| names.individual(address)).unwrap_or_default();
             let destination =
@@ -237,7 +239,13 @@ fn describe(number: u64, entry: &Entry, names: &Names) -> Row {
                 None => summary.value_text.or(summary.value.as_ref().map(describe_value)).unwrap_or_default(),
             };
 
-            ((source, destination), summary.service.into_owned(), value, worst.map(|finding| finding.kind.severity()))
+            // Otherwise one that was decrypted would look like any other.
+            let service = match summary.is_secured {
+                true => format!("{} {}", icons::SECURITY, summary.service),
+                false => summary.service.into_owned(),
+            };
+
+            ((source, destination), service, value, worst.map(|finding| finding.kind.severity()))
         }
         Event::Connected(source) => (nobody(), texts().monitor_connected.to_owned(), source.interface.clone(), None),
         Event::FramesLost(count) => {

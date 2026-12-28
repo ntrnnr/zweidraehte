@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::Ui;
 use zweidraehte_client::{GroupAddress, IndividualAddress};
-use zweidraehte_dissect::Dissection;
+use zweidraehte_dissect::{Dissection, Dissector, Opening};
 use zweidraehte_editor::Session;
 use zweidraehte_editor::monitor::{Directory, Frame as Telegram};
 
@@ -44,8 +44,13 @@ pub struct Names {
 }
 
 impl Names {
-    /// Look at the open projects, and at the one `in_front`.
-    pub fn update<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
+    /// Look at the open projects, and at the one `in_front`. Returns the one
+    /// that the names come from.
+    pub fn update<'a>(
+        &mut self,
+        projects: impl Iterator<Item = &'a Session>,
+        in_front: Option<&Path>,
+    ) -> Option<&'a Session> {
         let path = |session: &&'a Session| session.editor().path();
         let projects: Vec<&Session> = projects.collect();
 
@@ -61,14 +66,14 @@ impl Names {
 
         // A project that was chosen and closed since has no names to give. They
         // come back with it.
-        let source = self.source().and_then(|source| projects.iter().find(|session| path(session) == source));
+        let source = self.source().and_then(|source| projects.iter().copied().find(|session| path(session) == source));
         let basis = source.map(|session| Basis {
-            project: path(session).to_owned(),
+            project: path(&session).to_owned(),
             revision: session.editor().revision(),
             vocabulary: session.vocabulary_revision(),
         });
         if basis == self.basis {
-            return;
+            return source;
         }
 
         self.basis = basis;
@@ -76,6 +81,8 @@ impl Names {
             .map(|session| Directory::new(session.editor().project(), session.datapoint_types()))
             .unwrap_or_default();
         self.revision += 1;
+
+        source
     }
 
     /// Counts up whenever something may be called differently.
@@ -84,7 +91,7 @@ impl Names {
     }
 
     /// The project to take the names from.
-    fn source(&self) -> Option<&Path> {
+    pub fn source(&self) -> Option<&Path> {
         // In a project everything is called as it is there.
         let choice = if self.is_in_project { &Choice::Automatic } else { &self.choice };
 
@@ -128,8 +135,8 @@ impl Names {
         }
     }
 
-    pub fn dissect(&self, telegram: &Telegram) -> Dissection {
-        super::dissect(telegram, &self.directory)
+    pub fn dissect(&self, telegram: &Telegram, opening: Option<&Opening>) -> Dissection {
+        telegram.dissect(Dissector::default().with_values(&self.directory).with_opening(opening))
     }
 
     /// `address`, followed by the name of the device.

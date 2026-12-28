@@ -9,7 +9,7 @@ use eframe::egui::{
     Align2, CentralPanel, CursorIcon, FontId, Frame, Label, Panel, RichText, ScrollArea, Sense, TextFormat, TextStyle,
     Ui, WidgetInfo, accesskit, pos2, vec2,
 };
-use zweidraehte_dissect::{Dissection, Field, FieldKey, FieldValue, Severity};
+use zweidraehte_dissect::{Dissection, Field, FieldKey, FieldValue, Severity, SourceKind};
 
 use super::names::Names;
 use crate::hex::Hex;
@@ -26,6 +26,8 @@ const INDENT: f32 = 16.0;
 #[derive(Default)]
 pub struct FieldLayout {
     folded: HashSet<FieldKey>,
+    /// Which source has its octets shown, where the telegram has that many.
+    source: usize,
 }
 
 /// Where a field is in the tree: the index at each level.
@@ -34,8 +36,10 @@ type FieldPath = Vec<usize>;
 pub struct Fields {
     dissection: Dissection,
     selected: Option<FieldPath>,
-    /// The octets of keys, which are not to be seen.
-    hidden: Vec<Range<u32>>,
+    /// The octets of keys in each source, which are not to be seen.
+    hidden: Vec<Vec<Range<u32>>>,
+    /// The user asked for the keys. This ends with the telegram.
+    reveals_keys: bool,
     /// Scroll the tree to the selected field.
     reveals_field: bool,
     /// Scroll the octets to this one.
@@ -51,10 +55,14 @@ struct Row<'a> {
 
 impl Fields {
     pub fn new(dissection: Dissection) -> Self {
+        let mut hidden = vec![Vec::new(); dissection.sources.len()];
         let secrets = dissection.layers.iter().flat_map(Field::descendants).filter(|field| field.is_secret);
-        let hidden = secrets.filter_map(octets_of).map(|octets| octets.start as u32..octets.end as u32).collect();
+        for at in secrets.filter_map(|field| field.at) {
+            let octets = at.octets();
+            hidden[at.source].push(octets.start as u32..octets.end as u32);
+        }
 
-        Self { dissection, selected: None, hidden, reveals_field: false, revealed_octet: None }
+        Self { dissection, selected: None, hidden, reveals_keys: false, reveals_field: false, revealed_octet: None }
     }
 
     pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
@@ -77,17 +85,44 @@ impl Fields {
                 ui.add(Label::new(RichText::new(text).color(colour)).wrap());
             }
 
+            if self.hidden.iter().any(|hidden| !hidden.is_empty()) {
+                let (icon, text) = match self.reveals_keys {
+                    true => (icons::HIDE, texts().monitor_hide_keys),
+                    false => (icons::REVEAL, texts().monitor_show_keys),
+                };
+                if ui.button(format!("{icon} {text}")).clicked() {
+                    self.reveals_keys = !self.reveals_keys;
+                }
+            }
+
             self.show_tree(ui, layout, names);
         });
     }
 
     fn show_octets(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
-        // TODO: A tab for each source, once there is a decrypted one.
-        let Some(source) = self.dissection.sources.first() else { return };
-        let marked = self.selected.as_ref().and_then(|path| octets_of(self.field_at(path)));
+        let sources = &self.dissection.sources;
+        if sources.len() > 1 {
+            ui.horizontal(|ui| {
+                for (index, source) in sources.iter().enumerate() {
+                    let name = match source.kind {
+                        SourceKind::Decrypted => texts().monitor_decrypted,
+                        _ => texts().monitor_frame,
+                    };
+                    ui.selectable_value(&mut layout.source, index, name);
+                }
+            });
+        }
 
-        let hex = Hex { octets: &source.octets, hidden: &self.hidden, marked, ..Hex::default() };
-        let Some(octet) = hex.show(ui, self.revealed_octet.take()) else { return };
+        // The choice stays for the next telegram that has something decrypted.
+        let shown = if layout.source < sources.len() { layout.source } else { 0 };
+        let Some(source) = sources.get(shown) else { return };
+        let marked = self.selected.as_ref().and_then(|path| octets_of(self.field_at(path), shown));
+        let hidden: &[Range<u32>] = if self.reveals_keys { &[] } else { &self.hidden[shown] };
+
+        let hex = Hex { octets: &source.octets, hidden, marked, ..Hex::default() };
+        let revealed = self.revealed_octet.take();
+        // Each has a scroll position of its own.
+        let Some(octet) = ui.push_id(shown, |ui| hex.show(ui, revealed)).inner else { return };
 
         // The narrowest field says the most about the octet. Of several that
         // share it, that is the first one.
@@ -95,7 +130,7 @@ impl Fields {
         collect(&self.dissection.layers, &mut Vec::new(), &|_| true, &mut fields);
         let innermost = fields
             .into_iter()
-            .filter(|row| octets_of(row.field).is_some_and(|octets| octets.contains(&octet)))
+            .filter(|row| octets_of(row.field, shown).is_some_and(|octets| octets.contains(&octet)))
             .min_by_key(|row| (row.field.at.map(|at| at.len), std::cmp::Reverse(row.path.len())));
         let Some(path) = innermost.map(|row| row.path) else { return };
 
@@ -186,7 +221,11 @@ impl Fields {
             }
         }
         if let Some(path) = clicked {
-            self.revealed_octet = octets_of(self.field_at(&path)).map(|octets| octets.start);
+            // Its octets may be those of the other source.
+            if let Some(at) = self.field_at(&path).at {
+                layout.source = at.source;
+                self.revealed_octet = Some(at.octets().start);
+            }
             self.selected = Some(path);
             ui.ctx().request_repaint();
         }
@@ -210,6 +249,7 @@ impl Fields {
             let value = match field.value {
                 FieldValue::Individual(address) => names.individual(address),
                 FieldValue::Group(address) => names.group(address),
+                _ if self.reveals_keys => field.revealed_value().to_string(),
                 _ => field.shown_value().to_string(),
             };
             text.append(&value, 0.0, TextFormat::simple(body, palette.text));
@@ -219,9 +259,9 @@ impl Fields {
     }
 }
 
-/// The octets of the frame that the field has at least a bit of.
-fn octets_of(field: &Field) -> Option<Range<usize>> {
-    field.at.filter(|at| at.source == 0).map(|at| at.octets())
+/// The octets of a source that the field has at least a bit of.
+fn octets_of(field: &Field, source: usize) -> Option<Range<usize>> {
+    field.at.filter(|at| at.source == source).map(|at| at.octets())
 }
 
 /// Append `fields` to `rows`, each followed by what is below it as far as

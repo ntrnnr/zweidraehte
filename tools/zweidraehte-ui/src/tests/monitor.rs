@@ -1,9 +1,15 @@
 //! The monitor, in its tab and in a pane of a project. Nothing here opens an
 //! interface or searches for one.
 
+use std::path::Path;
+
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode};
+use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::monitor::{Event, Frame, Source};
+use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
+use zweidraehte_proto::crypto::ccm;
+use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_plaintext};
 
 use super::*;
 
@@ -307,6 +313,26 @@ fn the_monitor_draws_in_both_themes() {
         let picture = harness.render().expect("the adapter draws");
         picture.save(directory.join(format!("monitor-{name}.png"))).expect("the directory can be written to");
 
+        let keys = tempfile::tempdir().expect("a temporary directory can be made");
+        harness.state_mut().monitor_mut().add_keyring(&keyring(&keys));
+        harness.run();
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-password-{name}.png"))).expect("the directory can be written to");
+
+        type_property(&mut harness, texts().password, "secret");
+        harness.key_press(Key::Enter);
+        harness.run();
+        record(&mut harness, [secured_key_write(&TOOL_KEY, 1), secured_key_write(&NEXT_TOOL_KEY, 2)]);
+        click_entry(&mut harness, "10");
+        harness.get_by_label(texts().monitor_decrypted).click();
+        harness.run();
+        harness.get_by_label_contains("house.knxkeys").click();
+        harness.run();
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-keys-{name}.png"))).expect("the directory can be written to");
+        harness.key_press(Key::Escape);
+        harness.run();
+
         harness.get_by_role_and_label(Role::Tab, "house").click();
         harness.run();
         press(&mut harness, &(texts().view_named)(texts().buildings));
@@ -456,4 +482,158 @@ fn a_pane_of_a_project_shows_the_same_recording() {
     harness.get_all_by_label_contains("Topology").last().expect("the menu is open").click();
     harness.run();
     harness.get_by_label("View: Topology");
+}
+
+// ================================================================================
+// Keys
+// ================================================================================
+
+const TOOL_KEY: [u8; 16] = [0x11; 16];
+const NEXT_TOOL_KEY: [u8; 16] = [0x22; 16];
+/// Its octets as they are shown.
+const ACCESS_KEY: &str = "DE AD BE EF";
+
+/// `A_Key_Write` of [`ACCESS_KEY`] for level 2 from 1.1.5 to 1.1.100, encrypted
+/// and authenticated (03/03/07 §5) with `key`.
+fn secured_key_write(key: &[u8; 16], sequence: u8) -> Event {
+    let mut message = vec![0x3C, 0x11, 0x05, 0x11, 0x64, 0x60, 0x03, 0xD3, 0x02, 0xDE, 0xAD, 0xBE, 0xEF];
+    let len = message.len();
+    message.resize(len + OVERHEAD, 0);
+
+    let (scf, sequence) = (0x90, [0, 0, 0, 0, 0, sequence]);
+    let layout = wrap_plaintext(&mut message, len, scf, &sequence).expect("there is room for it");
+    let context = SecureApduRef::parse(&message).expect("the envelope is complete").ccm_context(0x1105);
+    let mac = ccm::encrypt_and_mac(key, &context, scf, &mut message[layout.payload_start..layout.payload_end]);
+    message[layout.mac_start..].copy_from_slice(&mac);
+
+    let tpdu = &message[6..];
+    let header = [0x29, 0x00, 0x3C, 0x60, 0x11, 0x05, 0x11, 0x64, tpdu.len() as u8 - 1];
+
+    Event::Frame(Frame::new([&header, tpdu].concat(), Some(BusMedium::Tp1)))
+}
+
+/// A keyring file with the tool key of 1.1.100, under the password "secret".
+fn keyring(directory: &tempfile::TempDir) -> PathBuf {
+    let device = KeyringDevice::new(IndividualAddress([0x11, 100])).with_tool_key(TOOL_KEY);
+    let keyring = Keyring::new("house".into(), "test".into(), "2026-01-01T00:00:00Z".into());
+    let xml = keyring.with_devices(vec![device]).to_xml("secret").expect("the keyring can be written");
+
+    let file = directory.path().join("house.knxkeys");
+    fs::write(&file, xml).expect("a new file can be written");
+
+    file
+}
+
+fn open_keyring(harness: &mut Harness<'_, App>, file: &Path, password: &str) {
+    harness.state_mut().monitor_mut().add_keyring(file);
+    harness.run();
+    type_property(harness, "Password", password);
+    harness.key_press(Key::Enter);
+    harness.run();
+}
+
+#[test]
+fn a_keyring_file_opens_telegrams_without_a_project() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = keyring(&directory);
+    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1)]);
+    let secured = format!("1 1.1.5 1.1.100 {} S-A_Data", icons::SECURITY);
+    assert!(rows(&harness)[0].starts_with(&secured), "{:?}", rows(&harness));
+    click_entry(&mut harness, "1");
+    assert!(harness.query_by_label("Decrypted").is_none());
+
+    open_keyring(&mut harness, &file, "wrong");
+    harness.get_by_role_and_label(Role::TextInput, "Password");
+    type_property(&mut harness, "Password", "secret");
+    harness.key_press(Key::Enter);
+    harness.run();
+
+    // The list, and the telegram that was selected before.
+    let opened = format!("1 1.1.5 1.1.100 {} A_Key_Write", icons::SECURITY);
+    assert!(rows(&harness)[0].starts_with(&opened), "{:?}", rows(&harness));
+    harness.get_by_label("Decrypted");
+
+    harness.get_by_label_contains("Keys: house.knxkeys").click();
+    harness.run();
+    harness.get_by_label_contains("Remove house.knxkeys").click();
+    harness.run();
+    harness.run_steps(2);
+    assert!(rows(&harness)[0].starts_with(&secured), "{:?}", rows(&harness));
+    assert!(harness.query_by_label("Decrypted").is_none());
+    harness.get_by_label_contains("Keys: None");
+}
+
+#[test]
+fn a_key_in_a_telegram_is_seen_only_on_request() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = keyring(&directory);
+    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1), secured_key_write(&TOOL_KEY, 2)]);
+    open_keyring(&mut harness, &file, "secret");
+    click_entry(&mut harness, "1");
+    let is_seen = |harness: &Harness<'_, App>| harness.query_all_by_label_contains(ACCESS_KEY).count() > 0;
+
+    harness.get_by_label("Decrypted").click();
+    harness.run();
+    assert!(harness.query_all_by_label_contains("0000 03 D3 02").count() > 0);
+    assert!(!is_seen(&harness));
+
+    harness.get_by_label_contains("Show keys").click();
+    harness.run();
+    assert!(is_seen(&harness));
+
+    // The next telegram was not asked for.
+    click_entry(&mut harness, "2");
+    assert!(!is_seen(&harness));
+    harness.get_by_label_contains("Show keys");
+}
+
+#[test]
+fn selecting_a_field_shows_the_octets_it_is_from() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = keyring(&directory);
+    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1)]);
+    open_keyring(&mut harness, &file, "secret");
+    click_entry(&mut harness, "1");
+    let is_decrypted = |harness: &Harness<'_, App>| harness.query_all_by_label_contains("0000 03 D3 02").count() > 0;
+    assert!(!is_decrypted(&harness));
+
+    // The decrypted fields are below the others.
+    for layer in ["Link layer", "Transport layer", "Application layer"] {
+        fold(&mut harness, layer);
+    }
+    field(&harness, "Decrypted").click();
+    harness.run();
+    assert!(is_decrypted(&harness));
+
+    field(&harness, "Link layer").click();
+    harness.run();
+    assert!(!is_decrypted(&harness));
+}
+
+#[test]
+fn the_keys_of_the_project_stay_known_when_they_are_replaced() {
+    let project = plain_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::S);
+    harness.run();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().persist_key(&key, &"11".repeat(16)).expect("the key can be stored");
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    record(&mut harness, [secured_key_write(&TOOL_KEY, 1)]);
+    let is_opened = |harness: &Harness<'_, App>, index: usize| rows(harness)[index].contains("A_Key_Write");
+    assert!(is_opened(&harness, 0), "{:?}", rows(&harness));
+
+    // The device has the old one until it is loaded.
+    harness.state_mut().editor_mut().replace_key(&key, &"22".repeat(16)).expect("the key can be replaced");
+    record(&mut harness, [secured_key_write(&TOOL_KEY, 2), secured_key_write(&NEXT_TOOL_KEY, 3)]);
+    assert!((0..3).all(|index| is_opened(&harness, index)), "{:?}", rows(&harness));
+
+    harness.get_by_label_contains("Keys: house").click();
+    harness.run();
+    harness.get_by_label("Keys of house").click();
+    harness.run_steps(3);
+    harness.run();
+    assert!((0..3).all(|index| !is_opened(&harness, index)), "{:?}", rows(&harness));
 }

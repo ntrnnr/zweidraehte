@@ -13,10 +13,11 @@
 //! It has a tab of its own, which needs no project, and is one of the views
 //! that a pane of a project can show.
 //!
-//! TODO: Keys from a project or a keyring; a filter; and copying a telegram.
+//! TODO: A filter; and copying a telegram.
 //! A tab that can be dragged out into a window.
 
 mod fields;
+mod keys;
 mod list;
 mod names;
 
@@ -26,10 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{Button, CentralPanel, Context, Frame, Label, Panel, RadioButton, RichText, Ui, ViewportId};
-use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
+use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, SecureCredentials};
-use zweidraehte_dissect::{Dissection, Dissector, Medium, Values};
-use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Frame as Telegram, Recording, capture_target};
+use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, Recording, capture_target};
 use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
@@ -37,6 +37,7 @@ use crate::icons;
 use crate::language::texts;
 use crate::theme::Palette;
 use fields::Fields;
+use keys::MonitorKeys;
 use list::List;
 use names::Names;
 
@@ -46,6 +47,10 @@ const SILENCE_LIMIT: Duration = Duration::from_secs(10);
 
 /// How often to look what was recorded while no monitor is in sight.
 const HIDDEN_POLL: Duration = Duration::from_secs(1);
+
+/// How long opening telegrams may hold up a frame of the window. Only a long
+/// recording that is gone through again takes several.
+const OPENING_LIMIT: Duration = Duration::from_millis(5);
 
 /// The one recording there is, and what is recorded.
 ///
@@ -59,7 +64,11 @@ pub struct Monitor {
     credential_form: Option<CredentialForm>,
 
     names: Names,
+    keys: MonitorKeys,
     capture: Capture,
+    openings: Openings,
+    /// Whether every telegram was tried with the keys there are now.
+    is_opened: bool,
     /// How often the recording was cleared, for the views to notice.
     clears: u64,
 
@@ -75,14 +84,21 @@ pub struct Monitor {
 #[derive(Default)]
 pub struct MonitorView {
     list: List,
-    /// The number of the telegram whose fields are shown. It stays when the
-    /// recording has dropped it.
-    fields: Option<(u64, Fields)>,
+    shown: Option<Shown>,
     /// How the fields look, over all telegrams.
     layout: fields::FieldLayout,
     /// What of the monitor this was drawn with.
     clears: u64,
     names_revision: u64,
+}
+
+/// The telegram whose fields are shown. It stays when the recording has dropped
+/// it.
+struct Shown {
+    number: u64,
+    fields: Fields,
+    /// The revision of the keys that it was tried with, if it had its turn.
+    keys_revision: Option<u64>,
 }
 
 impl Monitor {
@@ -94,10 +110,24 @@ impl Monitor {
         self.is_in_sight.store(was_drawn, Ordering::Relaxed);
     }
 
-    /// Take names and data types from one of the open `projects`. The one that
-    /// is `in_front` gives its own to the monitor in it.
+    /// Take names, data types and keys from one of the open `projects`. The one
+    /// that is `in_front` gives its own to the monitor in it.
     pub fn know<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
-        self.names.update(projects, in_front);
+        let project = self.names.update(projects, in_front);
+
+        // Without telegrams there is no reason to read any keys.
+        if self.capture.recording().is_empty() {
+            return;
+        }
+        if self.keys.update(project) {
+            self.openings.restart();
+        }
+        self.is_opened = self.openings.follow(self.capture.recording(), self.keys.ring(), OPENING_LIMIT);
+    }
+
+    #[cfg(test)]
+    pub fn add_keyring(&mut self, file: &Path) {
+        self.keys.ask_for_password(file.to_owned());
     }
 
     pub fn is_running(&self) -> bool {
@@ -116,14 +146,22 @@ impl Monitor {
     }
 
     /// The fields of entry `number`. `None` if it is no telegram, or gone.
-    fn fields_of(&self, number: u64) -> Option<Fields> {
+    fn fields_of(&self, number: u64) -> Option<Shown> {
         let recording = self.capture.recording();
         let index = usize::try_from(number.checked_sub(recording.dropped())?).ok()?;
 
         match &recording.get(index)?.event {
-            Event::Frame(telegram) => Some(Fields::new(self.names.dissect(telegram))),
+            Event::Frame(telegram) => Some(Shown {
+                number,
+                fields: Fields::new(self.names.dissect(telegram, self.openings.get(number))),
+                keys_revision: self.keys_revision_of(number),
+            }),
             _ => None,
         }
+    }
+
+    fn keys_revision_of(&self, number: u64) -> Option<u64> {
+        self.openings.has_reached(number).then_some(self.keys.revision())
     }
 
     fn mode(&self) -> CaptureMode {
@@ -171,15 +209,22 @@ impl Monitor {
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.panel).inner_margin(8);
         Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces));
+        // They are looked at again only when there is something to open.
+        if !self.capture.recording().is_empty() {
+            self.keys.show_problem(ui);
+        }
         self.show_notice(ui);
         view.follow(self);
+        if !self.is_opened && !self.capture.recording().is_empty() {
+            ui.ctx().request_repaint();
+        }
 
         // A pane of a project may be low.
         let details = Frame::new().fill(palette.surface);
         let height = (size.y * 0.4).clamp(80.0, 300.0);
         Panel::bottom("telegram").resizable(true).default_size(height).min_size(60.0).frame(details).show(ui, |ui| {
-            match &mut view.fields {
-                Some((_, fields)) => fields.show(ui, &mut view.layout, &self.names),
+            match &mut view.shown {
+                Some(shown) => shown.fields.show(ui, &mut view.layout, &self.names),
                 None => {
                     ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
                 }
@@ -187,20 +232,26 @@ impl Monitor {
         });
 
         CentralPanel::default().frame(details).show(ui, |ui| {
-            let Some(number) = view.list.show(ui, self.capture.recording(), &self.names) else { return };
+            let list = view.list.show(ui, self.capture.recording(), &self.openings, &self.names);
+            let Some(number) = list else { return };
 
-            view.fields = self.fields_of(number).map(|fields| (number, fields));
+            view.shown = self.fields_of(number);
         });
     }
 
     /// Whether [`show_dialog`](Self::show_dialog) has something to ask.
     pub fn has_dialog(&self) -> bool {
-        self.credential_form.is_some()
+        self.credential_form.is_some() || self.keys.has_dialog()
     }
 
-    /// Ask for what it takes to get into the interface. There is one dialog,
-    /// however many views there are.
+    /// Ask for what it takes to get into the interface, or into a keyring file.
+    /// There is one dialog, however many views there are.
     pub fn show_dialog(&mut self, ui: &Ui) {
+        self.keys.show_dialog(ui);
+        if self.keys.has_dialog() {
+            return;
+        }
+
         let Some(mut form) = self.credential_form.take() else { return };
 
         match form.show(ui) {
@@ -254,10 +305,12 @@ impl Monitor {
             let clear = Button::new(format!("{} {}", icons::DELETE, texts().monitor_clear));
             if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
                 self.capture.clear();
+                self.openings.restart();
                 self.clears += 1;
             }
 
             self.names.show_menu(ui);
+            self.keys.show_menu(ui, self.names.source());
 
             let state = match state {
                 CaptureState::Connecting => texts().monitor_connecting,
@@ -333,17 +386,22 @@ impl MonitorView {
     fn follow(&mut self, monitor: &Monitor) {
         if std::mem::replace(&mut self.clears, monitor.clears) != monitor.clears {
             self.list = List::default();
-            self.fields = None;
+            self.shown = None;
         }
 
-        // The fields as they are called now. Those of a telegram that the
-        // recording has dropped stay as they were.
+        // The fields as they are called now, and with the keys there are now
+        // once it is their turn. Those of a telegram that the recording has
+        // dropped stay as they were.
         let revision = monitor.names.revision();
-        if std::mem::replace(&mut self.names_revision, revision) != revision
-            && let Some((number, _)) = self.fields
-            && let Some(fields) = monitor.fields_of(number)
+        let is_renamed = std::mem::replace(&mut self.names_revision, revision) != revision;
+
+        let Some(shown) = &self.shown else { return };
+        let keys_revision = monitor.keys_revision_of(shown.number);
+        let is_opened_anew = keys_revision.is_some() && keys_revision != shown.keys_revision;
+        if (is_renamed || is_opened_anew)
+            && let Some(fields) = monitor.fields_of(shown.number)
         {
-            self.fields = Some((number, fields));
+            self.shown = Some(fields);
         }
     }
 }
@@ -363,22 +421,11 @@ fn is_router(found: &FoundInterface) -> bool {
     matches!(found.access, InterfaceAccess::Ip { routing: Some(_), .. })
 }
 
-fn dissect(telegram: &Telegram, values: &impl Values) -> Dissection {
-    let medium = match telegram.medium {
-        Some(BusMedium::Tp1) => Medium::Tp1,
-        Some(BusMedium::Pl110) => Medium::Pl110,
-        Some(BusMedium::Rf) => Medium::Rf,
-        Some(BusMedium::Ip) => Medium::Ip,
-        _ => Medium::Unknown,
-    };
-
-    Dissector::default().with_values(values).dissect_cemi(&telegram.octets, medium)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zweidraehte_editor::monitor::Source;
+    use zweidraehte_client::BusMedium;
+    use zweidraehte_editor::monitor::{Frame as Telegram, Source};
 
     #[test]
     fn an_interface_is_silent_until_it_delivers_something() {
