@@ -36,6 +36,8 @@ pub struct Source {
 pub enum SourceKind {
     /// The frame as it was received.
     Frame,
+    /// What a telegram of Data Secure had encrypted.
+    Decrypted,
 }
 
 /// What a list of telegrams shows in one line.
@@ -48,6 +50,8 @@ pub struct Summary {
     pub source: Option<IndividualAddress>,
     pub destination: Option<Destination>,
     pub priority: Option<Priority>,
+    /// The telegram is one of Data Secure, whether it could be opened or not.
+    pub is_secured: bool,
     /// The value of a group service.
     pub value: Option<Value>,
     /// What it means, if the datapoint type of the group address is known.

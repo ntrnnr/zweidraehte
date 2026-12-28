@@ -21,12 +21,16 @@
 //! A [`Dissector`] also reads the values of group services, given somebody who
 //! knows the datapoint types of the group addresses: see [`Values`].
 //!
+//! Telegrams of Data Secure are shown as they are on the bus. A [`Decrypter`]
+//! opens them, given somebody who has [`Keys`], and the [`Dissector`] shows what
+//! was in them as a [`Source`] of its own.
+//!
 //! # What can be relied on
 //!
 //! - No input panics. What cannot be understood is shown as octets, with a
 //!   finding that says why.
-//! - The innermost fields that have a position cover every bit of the frame
-//!   exactly once, so nothing in a frame goes unnoticed.
+//! - The innermost fields that have a position cover every bit of the
+//!   frame, and of what was decrypted, exactly once, so nothing goes unnoticed.
 //! - Values come from the parsers in `zweidraehte-proto`. This crate adds
 //!   where they are and what they are called, and never reads a service in a
 //!   way of its own.
@@ -39,10 +43,12 @@
 mod apdu;
 mod cemi;
 mod contents;
+mod decrypter;
 mod dissect;
 mod dissector;
 mod field;
 mod finding;
+mod keys;
 mod link;
 mod load_control;
 mod render;
@@ -52,7 +58,9 @@ mod tpdu;
 mod values;
 
 pub use cemi::Medium;
+pub use decrypter::{Decrypter, Opening};
 pub use dissector::{Dissector, dissect_cemi, dissect_tp1};
 pub use field::{BitRange, Destination, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary, Value};
 pub use finding::{Finding, FindingKind, Severity};
+pub use keys::{KeyKind, KeyName, KeyOwner, Keys, KnownKey};
 pub use values::{DecodedValue, Undecoded, ValuePart, Values};

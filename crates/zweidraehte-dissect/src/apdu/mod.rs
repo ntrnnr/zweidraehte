@@ -22,6 +22,7 @@ use zweidraehte_proto::messages::apdu::system_network_parameter::SystemNetworkPa
 use zweidraehte_proto::messages::knx::{ApciCode, decode_apci_code, offsets};
 use zweidraehte_proto::properties::PropertyDescriptionResponse;
 
+use crate::decrypter::Outcome;
 use crate::dissect::{Dissect, Read, Response, Service, Write};
 use crate::field::FieldValue;
 use crate::finding::FindingKind;
@@ -215,6 +216,10 @@ impl Dissect for Apdu {
 
             self.add_service(scope, code);
         });
+        // An envelope has taken what was found out about it.
+        if scope.opening.is_some_and(|opening| opening.0 == Outcome::NotSecured) {
+            scope.finding_here(FindingKind::NotSecured);
+        }
     }
 }
 

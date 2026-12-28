@@ -49,6 +49,19 @@ pub enum FindingKind {
     /// A message code, control octet or service whose contents are not known
     /// here.
     NotUnderstood,
+    /// No key is known that the telegram could be secured with.
+    NoKey,
+    /// The MAC is wrong with all keys that are known: the telegram was altered,
+    /// or the sender has another key.
+    NoKeyFits,
+    /// The answer to a synchronisation cannot be read without its request,
+    /// which was not seen or not opened.
+    SyncRequestUnseen,
+    /// The sender had used a higher sequence number before, or this one for
+    /// another telegram. Receivers discard the telegram.
+    OldSequenceNumber { highest: u64 },
+    /// The telegram is plain, and its group address has a key.
+    NotSecured,
 }
 
 /// How much a finding matters.
@@ -66,12 +79,15 @@ pub enum Severity {
 impl FindingKind {
     pub fn severity(&self) -> Severity {
         match self {
-            Self::ReservedBitsSet | Self::NotUnderstood => Severity::Note,
+            Self::ReservedBitsSet | Self::NotUnderstood | Self::NoKey | Self::SyncRequestUnseen => Severity::Note,
             Self::CountMismatch { .. }
             | Self::SurplusOctets
             | Self::NotConfirmed
             | Self::Refused
             | Self::OtherDataType
+            | Self::NoKeyFits
+            | Self::OldSequenceNumber { .. }
+            | Self::NotSecured
             | Self::UndefinedValue => Severity::Warning,
             Self::CutOff
             | Self::WrongChecksum { .. }
@@ -104,6 +120,13 @@ impl fmt::Display for FindingKind {
             Self::UndefinedValue => f.write_str("The value is not defined"),
             Self::OtherDataType => f.write_str("The value does not fit the data type"),
             Self::NotUnderstood => f.write_str("The contents are not understood"),
+            Self::NoKey => f.write_str("No key is known for the telegram"),
+            Self::NoKeyFits => f.write_str("The MAC is wrong with all known keys"),
+            Self::SyncRequestUnseen => f.write_str("The request for this synchronisation was not seen"),
+            Self::OldSequenceNumber { highest } => {
+                write!(f, "The sequence number is not new, the sender was at {highest}")
+            }
+            Self::NotSecured => f.write_str("The telegram is not secured, but its group address has a key"),
         }
     }
 }

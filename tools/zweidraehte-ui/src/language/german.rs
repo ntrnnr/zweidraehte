@@ -164,6 +164,15 @@ pub const TEXTS: Texts = Texts {
         FindingKind::UndefinedValue => "Der Wert ist nicht definiert".to_owned(),
         FindingKind::OtherDataType => "Der Wert passt nicht zum Datentyp".to_owned(),
         FindingKind::NotUnderstood => "Der Inhalt ist nicht bekannt".to_owned(),
+        FindingKind::NoKey => "Für das Telegramm ist kein Schlüssel bekannt".to_owned(),
+        FindingKind::NoKeyFits => "Der MAC ist mit allen bekannten Schlüsseln falsch".to_owned(),
+        FindingKind::SyncRequestUnseen => "Die Anfrage zu dieser Synchronisation wurde nicht gesehen".to_owned(),
+        FindingKind::OldSequenceNumber { highest } => {
+            format!("Die Sequenznummer ist nicht neu, der Absender war schon bei {highest}")
+        }
+        FindingKind::NotSecured => {
+            "Das Telegramm ist nicht gesichert, aber seine Gruppenadresse hat einen Schlüssel".to_owned()
+        }
         // One that was added since is said in the words of the library.
         other => other.to_string(),
     },

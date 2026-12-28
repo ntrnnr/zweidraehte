@@ -2,7 +2,7 @@
 
 use std::fmt::{self, Display, Formatter, Write};
 
-use crate::field::{BitRange, Dissection, Field, FieldValue};
+use crate::field::{BitRange, Dissection, Field, FieldValue, SourceKind};
 
 impl Display for Dissection {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
@@ -13,7 +13,7 @@ impl Display for Dissection {
         for finding in &self.findings {
             write!(f, "! {}", finding.kind)?;
             if let Some(at) = finding.at {
-                write!(f, " [{}]", Octets(at))?;
+                write!(f, " [{}]", self.position(at))?;
             }
             writeln!(f)?;
         }
@@ -31,6 +31,10 @@ impl Dissection {
         Some(Bits { octets: &self.sources[at.source].octets, at, is_hidden: field.is_secret })
     }
 
+    fn position(&self, at: BitRange) -> impl Display {
+        Position { kind: self.sources[at.source].kind, at }
+    }
+
     fn write_field(&self, f: &mut Formatter<'_>, field: &Field, depth: usize) -> fmt::Result {
         write!(f, "{:1$}", "", depth * 2)?;
 
@@ -43,7 +47,7 @@ impl Dissection {
             write!(f, ": {}", field.shown_value())?;
         }
         if let Some(at) = field.at {
-            write!(f, " [{}]", Octets(at))?;
+            write!(f, " [{}]", self.position(at))?;
         }
         writeln!(f)?;
 
@@ -96,12 +100,20 @@ impl Display for ShownValue<'_> {
     }
 }
 
-/// The octets a range touches, such as `6` or `6-7`.
-struct Octets(BitRange);
+/// The octets a range touches, such as `6` or `6-7`, or `decrypted 0-1` if they
+/// are not those of the frame.
+struct Position {
+    kind: SourceKind,
+    at: BitRange,
+}
 
-impl Display for Octets {
+impl Display for Position {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
-        let octets = self.0.octets();
+        match self.kind {
+            SourceKind::Frame => {}
+            SourceKind::Decrypted => f.write_str("decrypted ")?,
+        }
+        let octets = self.at.octets();
 
         if octets.len() <= 1 { write!(f, "{}", octets.start) } else { write!(f, "{}-{}", octets.start, octets.end - 1) }
     }

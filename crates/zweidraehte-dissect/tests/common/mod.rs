@@ -1,6 +1,7 @@
 //! Frames to take apart. Each test binary uses a part of them.
 #![allow(dead_code)]
 
+use zweidraehte_dissect::{BitRange, Dissection, Field, FieldValue};
 use zweidraehte_proto::encoding::tp1::calculate_tp1_checksum;
 
 pub const SOURCE: [u8; 2] = [0x11, 0x05];
@@ -158,4 +159,69 @@ pub const SERVICES: &[(&str, &[&str])] = &[
 /// Whether the services are ones for groups and broadcasts.
 pub fn is_group(tpdu: &[u8]) -> bool {
     tpdu[0] & 0xFC == 0
+}
+
+// ================================================================================
+// What holds for every dissection
+// ================================================================================
+
+fn bits_of(octets: &[u8], at: BitRange) -> u64 {
+    (at.start..at.end()).fold(0, |value, bit| value << 1 | u64::from(octets[bit / 8] >> (7 - bit % 8) & 1))
+}
+
+pub fn all_fields(dissection: &Dissection) -> impl Iterator<Item = &Field> {
+    dissection.layers.iter().flat_map(Field::descendants)
+}
+
+/// The innermost fields cover the frame and what was decrypted, each has the value that its bits
+/// have, and a group spans what is in it.
+pub fn check(dissection: &Dissection, frame: &[u8]) {
+    assert_eq!(dissection.sources[0].octets, frame);
+    let mut next = vec![0; dissection.sources.len()];
+
+    for field in all_fields(dissection) {
+        let Some(at) = field.at else {
+            assert!(field.children.iter().all(|child| child.at.is_none()), "{} has no position", field.key);
+            continue;
+        };
+        let octets_of_source = &dissection.sources[at.source].octets;
+
+        // Something derived, such as the name of a key, has no position.
+        let children: Vec<BitRange> = field.children.iter().filter_map(|child| child.at).collect();
+        if let (Some(first), Some(last)) = (children.first(), children.last()) {
+            assert!(children.iter().all(|child| child.source == at.source));
+            assert_eq!((at.start, at.end()), (first.start, last.end()), "{} spans its children", field.key);
+            continue;
+        }
+
+        assert_eq!(at.start, next[at.source], "{} follows the field before it in {frame:02X?}", field.key);
+        next[at.source] = at.end();
+
+        match &field.value {
+            FieldValue::Number(value)
+            | FieldValue::Hex(value)
+            | FieldValue::Named { code: value, .. }
+            | FieldValue::NamedHex { code: value, .. } => {
+                assert_eq!(*value, bits_of(octets_of_source, at), "{} in {frame:02X?}", field.key);
+            }
+            FieldValue::Individual(address) => assert_eq!(address.as_bytes(), &octets_of_source[at.octets()]),
+            FieldValue::Group(address) => assert_eq!(address.as_bytes(), &octets_of_source[at.octets()]),
+            FieldValue::Octets(octets) => {
+                assert!(at.is_whole_octets());
+                assert_eq!(octets, &octets_of_source[at.octets()], "{}", field.key);
+            }
+            other => panic!("{} has nothing below it, and the value {other:?}", field.key),
+        }
+    }
+
+    for (source, next) in dissection.sources.iter().zip(next) {
+        assert_eq!(next, source.octets.len() * 8, "all of {:02X?} is covered", source.octets);
+    }
+
+    for at in dissection.findings.iter().filter_map(|finding| finding.at) {
+        assert!(at.end() <= dissection.sources[at.source].octets.len() * 8);
+    }
+
+    // Printing slices the frame at the positions.
+    let _ = dissection.to_string();
 }

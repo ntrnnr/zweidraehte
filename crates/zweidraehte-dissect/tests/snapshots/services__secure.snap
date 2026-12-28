@@ -20,7 +20,7 @@ Application layer: A_Secure_Service [9-26]
   Encrypted APDU: 01 02 03 04 05 [18-22]
   MAC: AA BB CC DD [23-26]
 
-== S-A_Data ==
+== A_GroupValue_Write ==
 Transport layer: T_Data_Group [9]
   0... .... Type: Data (0) [9]
   .0.. .... Numbering: Unnumbered (0) [9]
@@ -35,8 +35,14 @@ Application layer: A_Secure_Service [9-24]
     .... .0.. Reserved: 0x0 [11]
     .... ..00 Service: S-A_Data (0) [11]
   Sequence number: 1 [12-17]
-  APDU: 00 81 01 [18-20]
+  Authenticated APDU [18-20]
+    0000 00.. Reserved: 0x00 [18]
+    Application layer: A_GroupValue_Write [18-20]
+      .... ..00 10.. .... APCI: A_GroupValue_Write (0x2) [18-19]
+      ..00 0001 Reserved: 0x01 [19]
+      Value: 01 [20]
   MAC: AA BB CC DD [21-24]
+! Reserved bits are set [19]
 
 == S-A_Sync_Req ==
 Transport layer: T_Data_Group [9]

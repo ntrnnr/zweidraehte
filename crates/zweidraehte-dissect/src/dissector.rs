@@ -1,6 +1,7 @@
 //! Where a dissection starts.
 
 use crate::cemi::{Medium, Message};
+use crate::decrypter::Opening;
 use crate::field::Dissection;
 use crate::scope::Scope;
 use crate::tp1::RawFrame;
@@ -10,12 +11,13 @@ use crate::values::Values;
 #[derive(Clone, Copy)]
 pub struct Dissector<'a> {
     values: &'a dyn Values,
+    opening: Option<&'a Opening>,
 }
 
 impl Default for Dissector<'_> {
     /// One that knows nothing but the frame.
     fn default() -> Self {
-        Self { values: &() }
+        Self { values: &(), opening: None }
     }
 }
 
@@ -28,15 +30,22 @@ impl<'a> Dissector<'a> {
         self
     }
 
+    /// Show what a [`Decrypter`](crate::Decrypter) found out about the frame.
+    pub fn with_opening(mut self, opening: Option<&'a Opening>) -> Self {
+        self.opening = opening;
+
+        self
+    }
+
     /// Take a cEMI message apart, as a KNXnet/IP or USB interface delivers it.
     pub fn dissect_cemi(&self, message: &[u8], medium: Medium) -> Dissection {
-        Scope::dissect_frame(message, self.values, &Message { medium })
+        Scope::dissect_frame(message, self.values, self.opening, &Message { medium }).0
     }
 
     /// Take a frame apart as it is on TP1, with its check octet. An
     /// acknowledgement is a frame of one octet.
     pub fn dissect_tp1(&self, frame: &[u8]) -> Dissection {
-        Scope::dissect_frame(frame, self.values, &RawFrame)
+        Scope::dissect_frame(frame, self.values, self.opening, &RawFrame).0
     }
 }
 

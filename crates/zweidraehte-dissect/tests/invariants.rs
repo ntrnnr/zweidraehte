@@ -4,72 +4,16 @@ mod common;
 
 use std::collections::{HashMap, HashSet};
 
+use common::{all_fields, check};
 use quickcheck::TestResult;
 use quickcheck_macros::quickcheck;
-use zweidraehte_dissect::{BitRange, Destination, Dissection, Field, FieldValue, Medium, dissect_cemi, dissect_tp1};
+use zweidraehte_dissect::{Destination, Dissection, Medium, dissect_cemi, dissect_tp1};
 use zweidraehte_proto::encoding::cemi::cemi_to_knx_message;
 use zweidraehte_proto::messages::knx::{ApciCode, decode_apci_code};
 
 // ================================================================================
 // The checks
 // ================================================================================
-
-fn bits_of(octets: &[u8], at: BitRange) -> u64 {
-    (at.start..at.end()).fold(0, |value, bit| value << 1 | u64::from(octets[bit / 8] >> (7 - bit % 8) & 1))
-}
-
-fn all_fields(dissection: &Dissection) -> impl Iterator<Item = &Field> {
-    dissection.layers.iter().flat_map(Field::descendants)
-}
-
-/// The innermost fields cover the frame, each has the value that its bits
-/// have, and a group spans what is in it.
-fn check(dissection: &Dissection, frame: &[u8]) {
-    let mut next = 0;
-
-    for field in all_fields(dissection) {
-        let Some(at) = field.at else {
-            assert!(field.children.iter().all(|child| child.at.is_none()), "{} has no position", field.key);
-            continue;
-        };
-        assert_eq!(at.source, 0);
-
-        if let (Some(first), Some(last)) = (field.children.first(), field.children.last()) {
-            let first = first.at.expect("a child of a field with a position has one");
-            let last = last.at.expect("a child of a field with a position has one");
-            assert_eq!((at.start, at.end()), (first.start, last.end()), "{} spans its children", field.key);
-            continue;
-        }
-
-        assert_eq!(at.start, next, "{} follows the field before it in {frame:02X?}", field.key);
-        next = at.end();
-
-        match &field.value {
-            FieldValue::Number(value)
-            | FieldValue::Hex(value)
-            | FieldValue::Named { code: value, .. }
-            | FieldValue::NamedHex { code: value, .. } => {
-                assert_eq!(*value, bits_of(frame, at), "{} in {frame:02X?}", field.key);
-            }
-            FieldValue::Individual(address) => assert_eq!(address.as_bytes(), &frame[at.octets()]),
-            FieldValue::Group(address) => assert_eq!(address.as_bytes(), &frame[at.octets()]),
-            FieldValue::Octets(octets) => {
-                assert!(at.is_whole_octets());
-                assert_eq!(octets, &frame[at.octets()], "{}", field.key);
-            }
-            other => panic!("{} has nothing below it, and the value {other:?}", field.key),
-        }
-    }
-
-    assert_eq!(next, frame.len() * 8, "all of {frame:02X?} is covered");
-
-    for at in dissection.findings.iter().filter_map(|finding| finding.at) {
-        assert!(at.end() <= frame.len() * 8);
-    }
-
-    // Printing slices the frame at the positions.
-    let _ = dissection.to_string();
-}
 
 fn check_cemi(frame: &[u8]) -> Dissection {
     let mut dissection = dissect_cemi(frame, Medium::Tp1);

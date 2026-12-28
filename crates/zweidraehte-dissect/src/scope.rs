@@ -6,6 +6,7 @@ use std::mem;
 
 use zweidraehte_proto::address::IndividualAddress;
 
+use crate::decrypter::Opening;
 use crate::dissect::Dissect;
 use crate::field::{
     BitRange, Destination, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary, Value,
@@ -31,11 +32,30 @@ pub(crate) struct Scope<'a> {
     findings: Vec<Finding>,
     /// What is known so far for the one line of a list.
     pub summary: Summary,
+    /// What was found out about the telegram before. Whoever has a use for it
+    /// takes it, as it is about the outermost envelope only.
+    pub opening: Option<&'a Opening>,
+    envelope: Envelope,
+}
+
+/// What comes of the outermost envelope of Data Secure.
+#[derive(Default)]
+struct Envelope {
+    /// The telegram in the internal format.
+    message: Option<Vec<u8>>,
+    /// What was in it, and its fields.
+    decrypted: Option<(Source, Vec<Field>)>,
 }
 
 impl<'a> Scope<'a> {
-    /// Takes a whole frame apart.
-    pub fn dissect_frame(frame: &'a [u8], values: &'a dyn Values, content: &impl Dissect) -> Dissection {
+    /// Takes a whole frame apart. If its telegram is one of Data Secure, that
+    /// is returned as well, in the internal format.
+    pub fn dissect_frame(
+        frame: &'a [u8],
+        values: &'a dyn Values,
+        opening: Option<&'a Opening>,
+        content: &impl Dissect,
+    ) -> (Dissection, Option<Vec<u8>>) {
         let mut scope = Self {
             octets: frame,
             source: 0,
@@ -45,15 +65,23 @@ impl<'a> Scope<'a> {
             fields: Vec::new(),
             findings: Vec::new(),
             summary: Summary::default(),
+            opening,
+            envelope: Envelope::default(),
         };
         scope.add(content);
 
-        Dissection {
+        let mut dissection = Dissection {
             summary: scope.summary,
             sources: vec![Source { kind: SourceKind::Frame, octets: frame.to_vec() }],
             layers: scope.fields,
             findings: scope.findings,
+        };
+        if let Some((source, layers)) = scope.envelope.decrypted {
+            dissection.sources.push(source);
+            dissection.layers.extend(layers);
         }
+
+        (dissection, scope.envelope.message)
     }
 
     /// Adds all fields of a part.
@@ -305,11 +333,14 @@ impl<'a> Scope<'a> {
             fields: Vec::new(),
             findings: Vec::new(),
             summary: mem::take(&mut self.summary),
+            opening: self.opening,
+            envelope: mem::take(&mut self.envelope),
         };
         build(&mut inner);
 
         self.at = inner.at;
         self.summary = inner.summary;
+        self.envelope = inner.envelope;
         self.findings.append(&mut inner.findings);
 
         let len = self.at - start;
@@ -321,6 +352,43 @@ impl<'a> Scope<'a> {
             is_secret: false,
             children: inner.fields,
         });
+    }
+
+    // ------------------------------------------------------------------------
+    // Data Secure
+    // ------------------------------------------------------------------------
+
+    /// Remembers the telegram of an envelope, unless this one is within
+    /// another.
+    pub fn secured(&mut self, message: &[u8]) {
+        self.envelope.message.get_or_insert_with(|| message.to_vec());
+    }
+
+    /// Adds what was in an envelope: octets that are not in the frame, whose
+    /// fields come after those of the frame.
+    pub fn decrypted(&mut self, octets: &[u8], build: impl FnOnce(&mut Scope<'_>)) {
+        /// Only the outermost envelope is ever opened.
+        const SOURCE: usize = 1;
+
+        let mut inner = Scope {
+            octets,
+            source: SOURCE,
+            values: self.values,
+            at: 0,
+            end: octets.len() * 8,
+            fields: Vec::new(),
+            findings: Vec::new(),
+            summary: mem::take(&mut self.summary),
+            opening: None,
+            envelope: Envelope::default(),
+        };
+        build(&mut inner);
+
+        self.summary = inner.summary;
+        self.findings.append(&mut inner.findings);
+
+        let source = Source { kind: SourceKind::Decrypted, octets: octets.to_vec() };
+        self.envelope.decrypted = Some((source, inner.fields));
     }
 
     // ------------------------------------------------------------------------
