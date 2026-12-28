@@ -398,6 +398,24 @@ fn a_sequence_number_that_moves_on_makes_nobody_outdated() {
     assert!(bench.outdated(&project).is_empty());
 }
 
+/// The project still says the same of the receiver, which has the sender in its
+/// table until that is loaded again.
+#[test]
+fn a_sender_that_is_not_loaded_is_the_only_one_outdated() {
+    let (project, mut bench) = secured();
+
+    bench.state.programming.insert("sender".into(), DeviceProgrammingRecord::default());
+    assert_eq!(bench.outdated(&project), ["sender"]);
+
+    // Loading the receiver in between does not take the sender out of it.
+    bench.load(&project, &["receiver"]);
+    bench.load(&project, &["sender"]);
+    assert!(bench.outdated(&project).is_empty());
+
+    bench.state.inconsistent_devices.push("sender".into());
+    assert_eq!(bench.outdated(&project), ["sender"], "its load failed");
+}
+
 #[test]
 fn a_changed_group_key_makes_every_device_with_it_outdated() {
     let (project, mut bench) = secured();

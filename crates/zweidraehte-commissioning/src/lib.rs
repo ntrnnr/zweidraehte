@@ -1157,16 +1157,9 @@ fn derive_senders(
         let authored = &project.devices[id];
         let Some(address) = authored.address.filter(|_| authored.active) else { continue };
 
-        // A device whose record says its application is not loaded (it was
-        // unloaded, or its load failed) sends nothing secure, so it must not
-        // remain a sender merely because the authored topology still
-        // describes the desired application. Fresh devices have no record
-        // and remain in the desired installation, so programming order does
-        // not change the eventual SIAT.
-        if !application_may_send(id, state) {
-            continue;
-        }
-
+        // Whether the device was loaded does not matter. The table follows
+        // the project alone, or a load that fails here would have other
+        // devices programmed again, though nothing about them was changed.
         let flags: BTreeMap<_, _> =
             device.resolved.com_objects().iter().map(|object| (object.number, object.flags)).collect();
 
@@ -1208,16 +1201,6 @@ fn derive_senders(
     }
 
     senders
-}
-
-/// Whether a device's record allows it to send secure group telegrams: it
-/// has none yet, or its application is loaded. An imported record counts as
-/// none here: a device that was not loaded before the import is still to be
-/// loaded for the first time, and was not unloaded.
-fn application_may_send(id: &ProjectDeviceId, state: Option<&MutableProjectState>) -> bool {
-    state
-        .and_then(|state| state.programming(id.as_str()))
-        .is_none_or(|record| record.application_program_loaded || record.is_imported)
 }
 
 impl PlacedDevice<'_> {

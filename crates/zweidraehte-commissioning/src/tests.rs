@@ -5,37 +5,13 @@ use zweidraehte_download::provider::{ProcedureParameter, ProcedureParameterValue
 use zweidraehte_ets_files::MasterData;
 use zweidraehte_ets_files::product::SelectedProduct;
 use zweidraehte_project::{
-    DeviceProgrammingRecord, KeyId, KeyKind, KeyOrigin as AccessKeyOrigin, KeyScope, MutableProjectState,
-    ProjectDeviceId,
+    KeyId, KeyKind, KeyOrigin as AccessKeyOrigin, KeyScope, MutableProjectState, ProjectDeviceId,
 };
 use zweidraehte_proto::address::IndividualAddress;
 
-use super::application_may_send;
 use super::session::ProjectCommissioningSession;
 use super::*;
 use zweidraehte_project::{DeviceProgrammingStatus, ProjectStore};
-
-#[test]
-fn an_unloaded_application_removes_a_sender_from_regenerated_siat() {
-    let sender = ProjectDeviceId::new("sender").expect("literal is an identifier");
-    let mut state = MutableProjectState::new("state".into());
-
-    assert!(application_may_send(&sender, Some(&state)), "a fresh device is a sender");
-
-    let loaded = DeviceProgrammingRecord { application_program_loaded: true, ..Default::default() };
-    state.programming.insert(sender.to_string(), loaded);
-
-    assert!(application_may_send(&sender, Some(&state)));
-
-    state.programming.insert(sender.to_string(), DeviceProgrammingRecord::default());
-
-    assert!(!application_may_send(&sender, Some(&state)));
-
-    let imported = DeviceProgrammingRecord { is_imported: true, ..Default::default() };
-    state.programming.insert(sender.to_string(), imported);
-
-    assert!(application_may_send(&sender, Some(&state)), "it was never loaded, and not unloaded");
-}
 
 pub(crate) struct SecureFixture {
     pub project: AuthoredProject,
