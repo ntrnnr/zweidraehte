@@ -28,6 +28,7 @@ cli = ["zweidraehte-client/cli"]
 tempfile = "=3.25.0"
 time = "0.3.47"
 tokio = { version = "1", features = ["test-util", "macros", "rt"] }
+zweidraehte-dissect = { path = "../zweidraehte-dissect" }
 zweidraehte-ets-files = { path = "../zweidraehte-ets-files", default-features = false, features = ["test-fixtures"] }
 zweidraehte-fdsk-label = { path = "../zweidraehte-fdsk-label" }
 # The keyring round-trip tests export what an import stored.

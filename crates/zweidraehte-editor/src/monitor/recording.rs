@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use zweidraehte_client::{BusError, BusMedium, CaptureMode};
+use zweidraehte_dissect::{Decrypter, Dissection, Dissector, Keys, Medium, Opening};
 
 /// One line of a recording.
 #[derive(Debug, Clone)]
@@ -52,6 +53,25 @@ pub struct Frame {
 impl Frame {
     pub fn new(octets: impl Into<Box<[u8]>>, medium: Option<BusMedium>) -> Self {
         Self { octets: octets.into(), medium }
+    }
+
+    pub fn dissect(&self, dissector: Dissector<'_>) -> Dissection {
+        dissector.dissect_cemi(&self.octets, self.medium())
+    }
+
+    /// Open it if it is the one that comes next for `decrypter`.
+    pub(super) fn open(&self, decrypter: &mut Decrypter, keys: &dyn Keys) -> Option<Opening> {
+        decrypter.open_cemi(&self.octets, self.medium(), keys)
+    }
+
+    fn medium(&self) -> Medium {
+        match self.medium {
+            Some(BusMedium::Tp1) => Medium::Tp1,
+            Some(BusMedium::Pl110) => Medium::Pl110,
+            Some(BusMedium::Rf) => Medium::Rf,
+            Some(BusMedium::Ip) => Medium::Ip,
+            _ => Medium::Unknown,
+        }
     }
 }
 

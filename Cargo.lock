@@ -9723,6 +9723,7 @@ dependencies = [
  "time",
  "tokio",
  "zweidraehte-client",
+ "zweidraehte-dissect",
  "zweidraehte-download",
  "zweidraehte-ets-files",
  "zweidraehte-fdsk-label",

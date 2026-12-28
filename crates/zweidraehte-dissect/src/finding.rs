@@ -60,7 +60,7 @@ pub enum FindingKind {
     /// The sender had used a higher sequence number before, or this one for
     /// another telegram. Receivers discard the telegram.
     OldSequenceNumber { highest: u64 },
-    /// The telegram is plain, and its group address has a key.
+    /// The telegram is plain, and its group address is secured.
     NotSecured,
 }
 
@@ -126,7 +126,7 @@ impl fmt::Display for FindingKind {
             Self::OldSequenceNumber { highest } => {
                 write!(f, "The sequence number is not new, the sender was at {highest}")
             }
-            Self::NotSecured => f.write_str("The telegram is not secured, but its group address has a key"),
+            Self::NotSecured => f.write_str("The telegram is plain, but its group address is secured"),
         }
     }
 }

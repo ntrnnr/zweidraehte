@@ -68,7 +68,7 @@ pub(crate) enum Outcome {
     NoKeyFits,
     /// An `S-A_Sync_Res` to a request that was not seen, or not opened.
     RequestUnseen,
-    /// A plain telegram to a group address that has a key.
+    /// A plain telegram to a group address that is secured.
     NotSecured,
 }
 
@@ -138,11 +138,7 @@ impl Decrypter {
 
         let outcome = match (secured, dissection.summary.destination) {
             (Some(message), _) => self.open_message(&message, keys)?,
-            (None, Some(Destination::Group(group))) => {
-                // Without a key in use the group address may be plain by now.
-                let is_secured = keys.of_group(group).iter().any(|key| !key.name.is_replaced);
-                is_secured.then_some(Outcome::NotSecured)?
-            }
+            (None, Some(Destination::Group(group))) if keys.is_secured(group) => Outcome::NotSecured,
             (None, _) => return None,
         };
 

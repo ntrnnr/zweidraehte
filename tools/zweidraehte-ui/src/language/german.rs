@@ -170,9 +170,7 @@ pub const TEXTS: Texts = Texts {
         FindingKind::OldSequenceNumber { highest } => {
             format!("Die Sequenznummer ist nicht neu, der Absender war schon bei {highest}")
         }
-        FindingKind::NotSecured => {
-            "Das Telegramm ist nicht gesichert, aber seine Gruppenadresse hat einen Schlüssel".to_owned()
-        }
+        FindingKind::NotSecured => "Das Telegramm ist ungesichert, aber seine Gruppenadresse ist gesichert".to_owned(),
         // One that was added since is said in the words of the library.
         other => other.to_string(),
     },

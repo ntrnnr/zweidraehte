@@ -3,7 +3,9 @@ use crate::secure_peer::{PeerBus, PeerDevice, PeerFaults, PeerLog};
 use crate::tests::secure_fixture;
 use std::collections::BTreeMap;
 use zweidraehte_client::ConnectorInfo;
+use zweidraehte_client::GroupAddress;
 use zweidraehte_client::security::{SecurityStore, SeqNumberStore};
+use zweidraehte_dissect::{Decrypter, Dissector, KeyKind, KeyName, KeyOwner, Keys, KnownKey, Medium};
 use zweidraehte_project::{ParamValue, ParameterAssignment, ProjectStoreError};
 
 fn recovery_fixture() -> (tempfile::TempDir, ProjectCommissioningSession, AuthoredProject, Vec<ProjectManagementTarget>)
@@ -384,4 +386,63 @@ fn memory_reads_locate_relative_segments_through_their_load_machine() {
     for (pointer, length) in [(&[0x34, 0x84][..], 1), (&[0, 1, 0, 0][..], 1), (&[0, 0, 0xff, 0xf8][..], 9)] {
         assert!(relative_segment_start(pointer, length).is_err(), "{pointer:02x?} with {length} bytes");
     }
+}
+
+// ============================================================================
+// The same traffic, seen by somebody else
+// ============================================================================
+
+/// The tool keys of the fixture's devices, for a bus monitor.
+struct ToolKeys([(IndividualAddress, [u8; 16]); 2]);
+
+impl Keys for ToolKeys {
+    fn of_group(&self, _group: GroupAddress) -> Vec<KnownKey<'_>> {
+        Vec::new()
+    }
+
+    fn is_secured(&self, _group: GroupAddress) -> bool {
+        false
+    }
+
+    fn of_device(&self, address: IndividualAddress) -> Vec<KnownKey<'_>> {
+        self.of_all_devices().into_iter().filter(|key| key.name.owner == KeyOwner::Device(address)).collect()
+    }
+
+    fn of_serial_number(&self, _serial: [u8; 6]) -> Vec<KnownKey<'_>> {
+        Vec::new()
+    }
+
+    fn of_all_devices(&self) -> Vec<KnownKey<'_>> {
+        let name = |address| KeyName { kind: KeyKind::ToolKey, owner: KeyOwner::Device(address), is_replaced: false };
+
+        self.0.iter().map(|(address, key)| KnownKey { key, name: name(*address) }).collect()
+    }
+}
+
+/// What the bus task secures is readable to a monitor with the keys, up to the
+/// property that is read.
+#[tokio::test(start_paused = true)]
+async fn a_monitor_with_the_tool_keys_can_read_a_recovery() {
+    let (_directory, session, project, targets) = recovery_fixture();
+    let keys = ToolKeys(peers().map(|device| (device.address, device.key)));
+    let (operation, log) = operation(session, peers(), PeerFaults::default()).await;
+    recover(operation, &project, &targets, None).await.expect("both devices answer");
+
+    let mut decrypter = Decrypter::new();
+    let mut services = BTreeMap::new();
+    for message in log.heard() {
+        let opening = decrypter.open_cemi(&message, Medium::Tp1, &keys);
+        let dissection = Dissector::default().with_opening(opening.as_ref()).dissect_cemi(&message, Medium::Tp1);
+
+        assert!(dissection.findings.is_empty(), "{dissection}");
+        if dissection.summary.is_secured {
+            assert_eq!(dissection.sources.len(), 2, "{dissection}");
+            *services.entry(dissection.summary.service.into_owned()).or_insert(0) += 1;
+        }
+    }
+
+    // Four reads of each of the two devices, after one synchronisation.
+    let expected =
+        [("A_PropertyExtValue_Read", 8), ("A_PropertyExtValue_Response", 8), ("S-A_Sync_Req", 2), ("S-A_Sync_Res", 2)];
+    assert_eq!(services, BTreeMap::from(expected.map(|(name, count)| (name.to_owned(), count))));
 }

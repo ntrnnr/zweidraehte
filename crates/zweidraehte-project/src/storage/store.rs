@@ -126,7 +126,7 @@ impl ProjectStore {
         let root = project_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let source = fs::read_to_string(&project_path)?;
         let authored = AuthoredProject::parse_at(source, Some(project_path.clone()))?;
-        let keys_path = root.join("keys.toml");
+        let keys_path = Self::keys_path(&project_path);
         let keys = keys_path.exists().then(|| ProjectKeyStore::open(keys_path)).transpose()?;
         let state = load_state(&root)?;
         let state_identity_matches = match (&keys, &state) {
@@ -137,10 +137,16 @@ impl ProjectStore {
         Ok(Self { root, project_path, authored, keys, state, state_identity_matches })
     }
 
+    /// The file with the keys of the project in `project_path`, which does not
+    /// have to exist.
+    pub fn keys_path(project_path: &Path) -> PathBuf {
+        project_path.with_file_name("keys.toml")
+    }
+
     /// The keys of the project in `project_path` alone, without reading the
     /// rest of it. `None` where it was never initialized.
     pub fn open_keys(project_path: &Path) -> Result<Option<ProjectKeyStore>, ProjectStoreError> {
-        let path = project_path.with_file_name("keys.toml");
+        let path = Self::keys_path(project_path);
 
         Ok(path.exists().then(|| ProjectKeyStore::open(path)).transpose()?)
     }

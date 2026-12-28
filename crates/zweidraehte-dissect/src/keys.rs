@@ -15,6 +15,10 @@ pub trait Keys {
     /// The keys for telegrams to `group`.
     fn of_group(&self, group: GroupAddress) -> Vec<KnownKey<'_>>;
 
+    /// Whether telegrams to `group` have to be secured. It can have a key and
+    /// be plain, as when its security was turned off.
+    fn is_secured(&self, group: GroupAddress) -> bool;
+
     /// The tool keys and the FDSK of the device with `address`.
     fn of_device(&self, address: IndividualAddress) -> Vec<KnownKey<'_>>;
 
@@ -31,6 +35,10 @@ pub trait Keys {
 impl Keys for () {
     fn of_group(&self, _group: GroupAddress) -> Vec<KnownKey<'_>> {
         Vec::new()
+    }
+
+    fn is_secured(&self, _group: GroupAddress) -> bool {
+        false
     }
 
     fn of_device(&self, _address: IndividualAddress) -> Vec<KnownKey<'_>> {

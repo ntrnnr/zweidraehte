@@ -30,6 +30,9 @@ const SYNC_RESPONSE: &str = "2900 3C60 FF00 FF67 18 43F1 93 AAAAAAAAAAA9 9C023AD
 #[derive(Default)]
 struct KeyList(Vec<([u8; 16], KeyName)>);
 
+/// Keys of group addresses that do not use them any more.
+struct TurnedOff(KeyList);
+
 impl KeyList {
     fn with(mut self, key: [u8; 16], kind: KeyKind, owner: KeyOwner, is_replaced: bool) -> Self {
         self.0.push((key, KeyName { kind, owner, is_replaced }));
@@ -49,6 +52,10 @@ impl Keys for KeyList {
         self.select(|owner| owner == KeyOwner::Group(group))
     }
 
+    fn is_secured(&self, group: GroupAddress) -> bool {
+        !self.of_group(group).is_empty()
+    }
+
     fn of_device(&self, address: IndividualAddress) -> Vec<KnownKey<'_>> {
         self.select(|owner| owner == KeyOwner::Device(address))
     }
@@ -59,6 +66,28 @@ impl Keys for KeyList {
 
     fn of_all_devices(&self) -> Vec<KnownKey<'_>> {
         self.select(|owner| !matches!(owner, KeyOwner::Group(_)))
+    }
+}
+
+impl Keys for TurnedOff {
+    fn of_group(&self, group: GroupAddress) -> Vec<KnownKey<'_>> {
+        self.0.of_group(group)
+    }
+
+    fn is_secured(&self, _group: GroupAddress) -> bool {
+        false
+    }
+
+    fn of_device(&self, address: IndividualAddress) -> Vec<KnownKey<'_>> {
+        self.0.of_device(address)
+    }
+
+    fn of_serial_number(&self, serial: [u8; 6]) -> Vec<KnownKey<'_>> {
+        self.0.of_serial_number(serial)
+    }
+
+    fn of_all_devices(&self) -> Vec<KnownKey<'_>> {
+        self.0.of_all_devices()
     }
 }
 
@@ -301,10 +330,10 @@ fn a_plain_telegram_to_a_secured_group_address_is_a_finding() {
     assert_eq!(kinds(&dissect(&plain, &group_keys())), [&FindingKind::NotSecured]);
     assert!(dissect(&plain, &tool_key()).findings.is_empty());
 
-    // Security was turned off, and only the old key is left.
-    let group = KeyOwner::Group(GroupAddress(common::DESTINATION));
-    let before = KeyList::default().with(OLD_GROUP_KEY, KeyKind::GroupKey, group, true);
-    assert!(dissect(&plain, &before).findings.is_empty());
+    // Telegrams from before it was turned off can still be read.
+    let turned_off = TurnedOff(group_keys());
+    assert!(dissect(&plain, &turned_off).findings.is_empty());
+    assert_eq!(dissect(&secured_value(&GROUP_KEY, 1), &turned_off).summary.value, Some(Value::Short(1)));
 }
 
 // ================================================================================

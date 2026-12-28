@@ -13,8 +13,6 @@ use zweidraehte_project::{AuthoredProject, Labels};
 ///
 /// It is made once for each state of the project, since a list looks up every
 /// address it shows with every frame.
-///
-/// TODO: Keys, also those of a keyring file.
 #[derive(Debug, Clone, Default)]
 pub struct Directory {
     devices: BTreeMap<IndividualAddress, String>,

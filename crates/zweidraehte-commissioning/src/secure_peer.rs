@@ -77,6 +77,7 @@ pub(crate) struct PeerFaults {
 #[derive(Clone, Default)]
 pub(crate) struct PeerLog {
     frames: Arc<Mutex<Vec<Vec<u8>>>>,
+    heard: Arc<Mutex<Vec<Vec<u8>>>>,
     restarts: Arc<AtomicUsize>,
 }
 
@@ -84,6 +85,12 @@ impl PeerLog {
     /// How many frames the bus task sent.
     pub fn sent(&self) -> usize {
         self.frames.lock().expect("log mutex is not poisoned").len()
+    }
+
+    /// The cEMI messages that the interface delivered, in order: the frames of
+    /// the bus task as it confirmed them, and what the devices answered.
+    pub fn heard(&self) -> Vec<Vec<u8>> {
+        self.heard.lock().expect("log mutex is not poisoned").clone()
     }
 
     /// How many secured restarts the devices took.
@@ -122,9 +129,12 @@ impl PeerBus {
     }
 
     fn indicate(&self, internal: &[u8], code: CemiMessageCode) {
+        let message = indication(internal, code);
+        self.log.heard.lock().expect("log mutex is not poisoned").push(message.clone());
+
         // The bus task may already be gone when a test ends early; the
         // frame then has nobody to reach.
-        let _ = self.indications.send(indication(internal, code));
+        let _ = self.indications.send(message);
     }
 
     /// Everything that follows one frame the bus task sent.
