@@ -5,8 +5,10 @@ use std::sync::mpsc::Sender;
 
 use zweidraehte_commissioning::{ProgrammingSnapshot, ProjectPlanner, ProjectProduct};
 use zweidraehte_editor::status::StatusOutcome;
+use zweidraehte_editor::worker::ProgrammingOperation;
 use zweidraehte_project::{AuthoredProject, DeviceProgrammingRecord, MutableProjectState};
 
+use super::operations::{Bus, program, window_on_bus};
 use super::*;
 use crate::contents::tree;
 use crate::navigation::{Item, View};
@@ -29,8 +31,9 @@ fn device(name: &str) -> ProjectDeviceId {
 }
 
 /// What the planner says of `project` where only the hall button was ever
-/// programmed, and no more than its address.
-fn snapshot(project: &AuthoredProject) -> ProgrammingSnapshot {
+/// programmed, and no more than its address. Nothing is said of the devices in
+/// `unknown`.
+fn snapshot(project: &AuthoredProject, unknown: &[ProjectDeviceId]) -> ProgrammingSnapshot {
     let mut project = project.clone();
     // The program above has no objects.
     for device in project.devices.values_mut() {
@@ -52,8 +55,8 @@ fn snapshot(project: &AuthoredProject) -> ProgrammingSnapshot {
     };
     state.programming.insert("hall_button".into(), record);
 
-    let all = project.devices.keys().cloned().collect();
-    ProjectPlanner::new(&project, &products).with_state(&state).programming_snapshot_for(&all).expect("a status")
+    let asked = project.devices.keys().filter(|id| !unknown.contains(id)).cloned().collect();
+    ProjectPlanner::new(&project, &products).with_state(&state).programming_snapshot_for(&asked).expect("a status")
 }
 
 /// Stand in for the thread of the next calculation.
@@ -68,7 +71,11 @@ fn calculation(app: &mut App) -> Sender<StatusMessage> {
 const LOADED_AT: i64 = 1_781_524_800;
 
 fn calculate(harness: &mut Harness<'_, App>) {
-    let snapshot = snapshot(harness.state_mut().editor_mut().project());
+    calculate_without(harness, &[]);
+}
+
+fn calculate_without(harness: &mut Harness<'_, App>, unknown: &[ProjectDeviceId]) {
+    let snapshot = snapshot(harness.state_mut().editor_mut().project(), unknown);
     let worker = calculation(harness.state_mut());
 
     let planned = StatusMessage::Planned {
@@ -88,12 +95,53 @@ fn show_information_of(harness: &mut Harness<'_, App>, row: &str) {
     show_section(harness, "Info");
 }
 
-/// How many devices the search folder says there are.
+/// How many devices the search folder says there are, in both of the views
+/// that have it.
 fn outdated(harness: &mut Harness<'_, App>) -> Option<usize> {
     let session = harness.state_mut().session_mut();
-    let nodes = tree(session, View::Topology);
+    let [in_buildings, in_topology] = [View::Buildings, View::Topology].map(|view| {
+        let nodes = tree(session, view);
+        let folder = *path_to(&nodes, &Item::Outdated).expect("the view has the folder").last().expect("it ends there");
+        assert_eq!(folder.children.len(), folder.count.unwrap_or_default());
 
-    path_to(&nodes, &Item::Outdated).and_then(|path| path.last().and_then(|node| node.count))
+        folder.count
+    });
+    assert_eq!(in_buildings, in_topology);
+
+    in_topology
+}
+
+const FOLDER: &str = "Needs programming";
+const HALL_BUTTON: &str = "1.1.9 Hall button";
+
+fn open_folder(harness: &mut Harness<'_, App>) {
+    select(harness, FOLDER);
+    harness.key_press(Key::ArrowRight);
+    harness.run();
+}
+
+/// Whether each node of the hall button is selected, from the top down. The
+/// search folders come first.
+fn selected_nodes(harness: &Harness<'_, App>) -> Vec<bool> {
+    let nodes = harness.query_all_by_role_and_label(Role::TreeItem, HALL_BUTTON);
+
+    nodes.map(|node| node.accesskit_node().toggled() == Some(Toggled::True)).collect()
+}
+
+/// A window with the hall button selected in the search folder, and its room
+/// open as well.
+fn hall_button_in_folder<'a>(project: &Project, bus: &Bus) -> Harness<'a, App> {
+    let mut harness = window_on_bus(project, bus);
+    double_click_row(&mut harness, "1.1.9 Hall button Hall");
+    harness.run();
+    calculate(&mut harness);
+    assert_eq!(selected_nodes(&harness), [true], "only its room is open");
+
+    open_folder(&mut harness);
+    harness.get_all_by_role_and_label(Role::TreeItem, HALL_BUTTON).next().expect("the folder has it").click();
+    harness.run_steps(40);
+
+    harness
 }
 
 #[test]
@@ -172,4 +220,79 @@ fn the_status_is_calculated_once_the_edits_are_over() {
 
     harness.run_steps(20);
     assert!(harness.state_mut().editor_mut().status().is_some());
+}
+
+#[test]
+fn a_device_in_the_search_folder_is_the_same_as_in_its_room() {
+    let project = plain_house();
+    let mut harness = hall_button_in_folder(&project, &Bus::default());
+    assert_eq!(selected_nodes(&harness), [true, false], "only what was clicked is selected");
+    harness.get_by_role_and_label(Role::Tab, "Parameters");
+
+    enter_property(&mut harness, "Name", "Front door");
+    assert!(source_of(&mut harness).contains("Front door"));
+    let is_selected = |node: egui_kittest::Node<'_>| node.accesskit_node().toggled() == Some(Toggled::True);
+    let nodes = harness.query_all_by_role_and_label(Role::TreeItem, "1.1.9 Front door").map(is_selected);
+    assert_eq!(nodes.collect::<Vec<_>>(), [true, false]);
+}
+
+#[test]
+fn a_device_is_programmed_from_the_search_folder() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = hall_button_in_folder(&project, &bus);
+
+    harness.get_all_by_role_and_label(Role::TreeItem, HALL_BUTTON).next().expect("it is there").click_secondary();
+    harness.run();
+    harness.get_by_label(&format!("{}  Program", icons::PROGRAM_DEVICE)).click();
+    harness.run();
+    harness.get_all_by_label_contains("Program changes").last().expect("the menu is open").click();
+    harness.run();
+
+    assert_eq!(bus.requests(), [program("hall_button", ProgrammingOperation::Partial)]);
+}
+
+#[test]
+fn a_device_that_leaves_the_search_folder_stays_in_sight() {
+    let project = plain_house();
+    let mut harness = hall_button_in_folder(&project, &Bus::default());
+
+    // Any status takes it out that does not say it is to be programmed.
+    let editor = harness.state_mut().editor_mut();
+    editor.set_language(Some("de-DE")).expect("the language can be set");
+    calculate_without(&mut harness, &[device("hall_button")]);
+    assert_eq!(outdated(&mut harness), Some(2));
+    assert_eq!(selected_nodes(&harness), [true], "it is selected in its room");
+
+    // The way back leads to where it is now, and not past it.
+    select(&mut harness, FOLDER);
+    harness.key_press_modifiers(Modifiers::ALT, Key::ArrowLeft);
+    harness.run();
+    assert_eq!(selected_nodes(&harness), [true]);
+}
+
+#[test]
+fn a_device_opened_from_the_table_of_the_search_folder_stays_in_it() {
+    let mut harness = window(Theme::Light, Some(&plain_house()));
+    calculate(&mut harness);
+    select(&mut harness, FOLDER);
+
+    // The row ends with a time of day, which depends on where this runs.
+    let row = harness
+        .query_all_by_role(Role::Row)
+        .filter_map(|row| row.accesskit_node().label())
+        .find(|label| label.starts_with(HALL_BUTTON))
+        .expect("the folder lists it");
+    double_click_row(&mut harness, &row);
+    harness.run();
+    assert_eq!(selected_nodes(&harness), [true]);
+    assert!(has_tree_item(&harness, "1.1.10 Kitchen button"), "its folder is open");
+}
+
+#[test]
+fn a_coupler_is_in_the_search_folder_as_well() {
+    let mut harness = window(Theme::Light, Some(&networked_house()));
+    calculate(&mut harness);
+
+    open_folder(&mut harness);
+    assert!(has_tree_item(&harness, "1.3.0 Coupler"));
 }

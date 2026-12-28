@@ -585,6 +585,7 @@ pub fn properties(session: &Session, item: &Item, keys: &StoredKeys) -> Option<P
 
         Item::SearchFolders => new,
         Item::Unlinked => new.shown(Information, texts().shows, texts().shows_unlinked),
+        Item::OutdatedDevice(_) => return properties(session, &item.found(), keys),
         Item::Outdated => new.shown(Information, texts().shows, texts().shows_outdated),
         Item::NoLine => new.shown(Information, texts().devices, project.devices_without_line().len().to_string()),
         Item::NoSpace => new.shown(Information, texts().devices, project.devices_without_location().len().to_string()),
@@ -1468,7 +1469,7 @@ fn edit_labels(editor: &mut ProjectEditor, item: &Item, edit: impl FnOnce(&mut L
         }
 
         Item::SearchFolders | Item::Object(..) => Ok(()),
-        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated => Ok(()),
+        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated | Item::OutdatedDevice(_) => Ok(()),
         Item::FunctionPoint(..) | Item::Task(_) => Ok(()),
         Item::Manufacturer(_) | Item::CatalogSection(_) | Item::Product(_) | Item::Certificate(_) => Ok(()),
     }

@@ -62,7 +62,8 @@ use crate::widgets::{
 struct Pane {
     place: Place,
     nodes: Vec<Node<Item>>,
-    /// Shared by the views: an item with something below it is in one only.
+    /// Shared by the views: an item with something below it is in one only,
+    /// or is the same search folder in both.
     tree: TreeState<Item>,
     tabs: Vec<Tab>,
     active_tab: usize,
@@ -119,6 +120,14 @@ impl Pane {
         let above = self.path();
         self.nodes = contents::tree(session, self.place.view);
 
+        // A device that has been programmed leaves the search folder. It is
+        // still the one that is shown, with what is typed into its parameters.
+        let found = self.place.item.found();
+        if path_to(&self.nodes, &self.place.item).is_none() && path_to(&self.nodes, &found).is_some() {
+            self.tree.reveal(&self.nodes, &found);
+            self.place.item = found;
+        }
+
         if path_to(&self.nodes, &self.place.item).is_none() {
             let left =
                 above.into_iter().rev().map(|(_, _, item)| item).find(|item| path_to(&self.nodes, item).is_some());
@@ -152,12 +161,17 @@ impl Pane {
         }
     }
 
+    /// What the pane shows, wherever in the tree that was selected.
+    fn item(&self) -> Item {
+        self.place.item.found()
+    }
+
     /// What the properties are about: the row selected in the table, or
     /// else the item the table belongs to.
-    fn subject(&self) -> &Item {
+    fn subject(&self) -> Item {
         let row = self.tabs.get(self.active_tab).and_then(Tab::selected);
 
-        row.unwrap_or(&self.place.item)
+        row.cloned().unwrap_or_else(|| self.item())
     }
 
     /// What the properties are about where several rows are selected. Two rows
@@ -167,7 +181,7 @@ impl Pane {
         let items = self.selection().into_iter().map(|entry| entry.item);
         let items: Vec<_> = items.filter(|item| seen.insert(item.clone())).collect();
 
-        if items.len() > 1 { items } else { vec![self.subject().clone()] }
+        if items.len() > 1 { items } else { vec![self.subject()] }
     }
 
     /// What the user means by "delete". A row that stands for a group object
@@ -179,7 +193,7 @@ impl Pane {
             return structure::unlinking(project, &stand_for(&rows), linked_here(&self.place.item));
         }
 
-        let items = if rows.is_empty() { vec![self.place.item.clone()] } else { stand_for(&rows) };
+        let items = if rows.is_empty() { vec![self.item()] } else { stand_for(&rows) };
         items.iter().all(structure::can_be_deleted).then_some(Action::Delete(items))
     }
 
@@ -621,7 +635,7 @@ impl Workspace {
             self.operations.translate();
         }
 
-        let places: Vec<Item> = self.panes.values().map(|pane| pane.place.item.clone()).collect();
+        let places: Vec<Item> = self.panes.values().map(Pane::item).collect();
         for item in &places {
             self.prepare(item);
         }
@@ -738,7 +752,7 @@ impl Workspace {
             .filter_map(|pane| {
                 let change = pane.typed()?.take()?;
 
-                Some((pane.place.item.clone(), change))
+                Some((pane.item(), change))
             })
             .collect();
         for (item, change) in typed {
@@ -1461,7 +1475,7 @@ impl Workspace {
         // The pane forgets what is typed in it when it leaves the place.
         self.finish_typing();
         self.focused = pane;
-        self.prepare(&place.item);
+        self.prepare(&place.item.found());
 
         if let Some(pane) = self.panes.get_mut(&pane) {
             pane.go_to(&self.session, place);
@@ -1470,7 +1484,7 @@ impl Workspace {
 
     fn go_back(&mut self) {
         while let Some((pane, place)) = self.history.back() {
-            if self.is_there(&place) {
+            if let Some(place) = self.still_there(place) {
                 return self.move_to(pane, place);
             }
         }
@@ -1478,15 +1492,22 @@ impl Workspace {
 
     fn go_forward(&mut self) {
         while let Some((pane, place)) = self.history.forward() {
-            if self.is_there(&place) {
+            if let Some(place) = self.still_there(place) {
                 return self.move_to(pane, place);
             }
         }
     }
 
-    /// Whether what was visited is still in the project.
-    fn is_there(&self, place: &Place) -> bool {
-        path_to(&contents::tree(&self.session, place.view), &place.item).is_some()
+    /// Where what was visited is now, if it is still in the project. What has
+    /// left a search folder is where it belongs.
+    fn still_there(&self, place: Place) -> Option<Place> {
+        let nodes = contents::tree(&self.session, place.view);
+        let found = place.item.found();
+
+        [place.item, found]
+            .into_iter()
+            .find(|item| path_to(&nodes, item).is_some())
+            .map(|item| Place { view: place.view, item })
     }
 
     /// Go to `item` in the pane itself if its view has it, else in the first
@@ -1516,6 +1537,13 @@ impl Workspace {
                 let Some(device) = device_of(self.session.editor().project(), &key) else { return };
                 Item::Device(device.clone())
             }
+            // From the table of a search folder it goes on in that folder.
+            Item::Device(id) if self.panes[&pane].place.item == Item::Outdated => {
+                let listed = Item::OutdatedDevice(id.clone());
+                let is_listed = path_to(&self.panes[&pane].nodes, &listed).is_some();
+
+                if is_listed { listed } else { Item::Device(id) }
+            }
             item => item,
         };
 
@@ -1536,6 +1564,7 @@ impl Workspace {
             Item::Project
             | Item::SearchFolders
             | Item::Outdated
+            | Item::OutdatedDevice(_)
             | Item::NoLine
             | Item::Area(_)
             | Item::Segment(_)
@@ -2151,7 +2180,7 @@ impl Workspace {
         // its own as well, which may leave the place that was typed in.
         for pane in panes.iter().map(|(pane, _)| pane) {
             let Some(pane) = self.panes.get_mut(pane) else { continue };
-            let item = pane.place.item.clone();
+            let item = pane.item();
 
             for change in std::mem::take(&mut pane.entered) {
                 self.edit_or_explain(&item, change);
@@ -2172,7 +2201,7 @@ impl Workspace {
             Some((pane, PaneAction::Open(item))) => self.open(pane, item),
             Some((pane, PaneAction::Switch(view))) => self.go_to(pane, Place::start(view)),
             Some((pane, PaneAction::LoadAgain)) => {
-                if let Item::Device(id) = self.panes[&pane].place.item.clone() {
+                if let Item::Device(id) = self.panes[&pane].item() {
                     let result = self.session.load_device(&id);
                     self.message = result.err().map(|error| Message::Problem(error_message(&error)));
 
@@ -2214,9 +2243,10 @@ impl Workspace {
             let mut asked = None;
 
             let selected = pane.tree.show_with(ui, &pane.nodes, &pane.place.item, |response, node| {
-                let along = || vec![node.key.clone()];
+                let item = node.key.found();
+                let along = || vec![item.clone()];
                 let label = |_: &[Item]| (node.icon, node.label.clone());
-                let dropped = drag::handle_row(response, &self.session, view, &node.key, along, label);
+                let dropped = drag::handle_row(response, &self.session, view, &item, along, label);
                 let from_menu = row_menu(response, &self.session, view, &pane.nodes, &node.key, along);
 
                 asked = asked.take().or(dropped.map(PaneAction::from)).or(from_menu);

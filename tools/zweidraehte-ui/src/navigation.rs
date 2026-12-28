@@ -71,6 +71,11 @@ pub enum Item {
     Unlinked,
     /// The devices that do not hold what the project says.
     Outdated,
+    /// One of these where the search folder lists it. The device is in the
+    /// same tree a second time, and only the node that was clicked is
+    /// selected. Nothing but the trees tells the two apart: what is done with
+    /// it is done with [`Self::found`].
+    OutdatedDevice(ProjectDeviceId),
     Area(u8),
     /// A line, as its main segment, or a segment of one.
     Segment(SegmentRef),
@@ -98,6 +103,16 @@ pub enum Item {
     Product(PackageCatalogSelector),
     /// The certificate of a device, in tables only as well.
     Certificate(EditableKey),
+}
+
+impl Item {
+    /// The item itself, where this is how a search folder lists it.
+    pub fn found(&self) -> Self {
+        match self {
+            Self::OutdatedDevice(id) => Self::Device(id.clone()),
+            item => item.clone(),
+        }
+    }
 }
 
 /// What one pane shows.

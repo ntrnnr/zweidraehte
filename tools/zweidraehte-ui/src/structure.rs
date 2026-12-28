@@ -159,7 +159,7 @@ pub fn can_be_deleted(item: &Item) -> bool {
         // device.
         Item::Interface(..) | Item::AdditionalAddress(..) => false,
         Item::Project | Item::SearchFolders | Item::Object(..) => false,
-        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated => false,
+        Item::NoSpace | Item::NoLine | Item::Unlinked | Item::Outdated | Item::OutdatedDevice(_) => false,
         // Its properties delete it, after a question: that cannot be undone.
         Item::Certificate(_) => false,
         // TODO: Take a package out of the project that no device is made of.

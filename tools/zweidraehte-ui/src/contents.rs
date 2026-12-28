@@ -216,23 +216,14 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
             let count = unplaced.len();
             let devices = device_nodes(project, unplaced).collect();
 
-            vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices)]
+            vec![folder(Item::NoSpace, texts().in_no_room, count).with_children(devices), outdated_folder(session)]
         }
-        // The outdated ones are in the tree already, as the nets below are.
         View::Topology => {
-            let folder = Node::new(Item::Outdated, icons::SEARCH_FOLDER, texts().needs_programming);
-            // None would be a number, too.
-            let is_known = project.devices.values().any(|device| status::is_outdated(session, device).is_some());
-            let count = project.devices.values().filter(|device| status::is_outdated(session, device) == Some(true));
-
-            let outdated = if is_known { folder.with_count(count.count()) } else { folder };
-
             let unplaced = project.devices_without_line();
             let count = unplaced.len();
             let devices = device_nodes(project, unplaced).collect();
-            let folder = Node::new(Item::NoLine, icons::SEARCH_FOLDER, texts().in_no_line).with_count(count);
 
-            vec![folder.with_children(devices), outdated]
+            vec![folder(Item::NoLine, texts().in_no_line, count).with_children(devices), outdated_folder(session)]
         }
         View::Trades | View::Catalog | View::Monitor => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
@@ -241,6 +232,25 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
             vec![folder(Item::Unlinked, texts().linked_with_nothing, unlinked_nets(project).count())]
         }
     }
+}
+
+/// The devices that do not hold what the project says, couplers among them.
+fn outdated_folder(session: &Session) -> Node<Item> {
+    let project = session.editor().project();
+    let folder = Node::new(Item::Outdated, icons::SEARCH_FOLDER, texts().needs_programming);
+
+    // As long as nothing is known there is no number: none would be one, too.
+    if project.devices.values().all(|device| status::is_outdated(session, device).is_none()) {
+        return folder;
+    }
+
+    let is_outdated = |device: &&ProjectDevice| status::is_outdated(session, device) == Some(true);
+    let mut outdated: Vec<_> = project.devices.values().filter(is_outdated).collect();
+    by_address(&mut outdated);
+
+    let node = |device: &ProjectDevice| Node { key: Item::OutdatedDevice(device.id.clone()), ..device_node(device) };
+
+    folder.with_count(outdated.len()).with_children(outdated.into_iter().map(node).collect())
 }
 
 fn unlinked_nets(project: &AuthoredProject) -> impl Iterator<Item = &NetId> {
@@ -566,6 +576,8 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
         Item::Function(id) => functions::point_tab(session, id).into_iter().collect(),
         Item::Trade(id) => trades::tabs(session, Some(id)),
         Item::Manufacturer(_) | Item::CatalogSection(_) => vec![catalog::product_tab(session, item)],
+        Item::OutdatedDevice(_) => tabs(session, view, &item.found()),
+
         Item::Object(..) | Item::Product(_) | Item::Certificate(_) => Vec::new(),
         Item::FunctionPoint(..) | Item::Task(_) | Item::Interface(..) | Item::AdditionalAddress(..) => Vec::new(),
     }
