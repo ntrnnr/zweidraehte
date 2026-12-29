@@ -1,0 +1,81 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: "raw_frames(&frames, Medium::Pl110)"
+---
+== standard: A_GroupValue_Write ==
+Link layer [2-7]
+  1... .... Frame type: Standard (1) [2]
+  .0.. .... Reserved: 0x0 [2]
+  ..1. .... Repeat: Not repeated (1) [2]
+  ...1 .... Always 1: 1 [2]
+  .... 11.. Priority: Low (3) [2]
+  .... ..00 Reserved: 0x0 [2]
+  Source: 1.1.5 [3-4]
+  Destination: 1/2/3 [5-6]
+  1... .... Address type: Group (1) [7]
+  .110 .... Hop count: 6 [7]
+  .... 0001 Length: 1 [7]
+Transport layer: T_Data_Group [8]
+  0... .... Type: Data (0) [8]
+  .0.. .... Numbering: Unnumbered (0) [8]
+  ..00 00.. Reserved: 0x0 [8]
+Application layer: A_GroupValue_Write [8-9]
+  .... ..00 10.. .... APCI: A_GroupValue_Write (0x2) [8-9]
+  ..00 0001 Value: 0x01 [9]
+Check octet: 0x3E [10]
+Domain address: 0x2A [11]
+
+== system broadcast: A_DomainAddress_Read ==
+Link layer [2-7]
+  1... .... Frame type: Standard (1) [2]
+  .0.. .... Reserved: 0x0 [2]
+  ..1. .... Repeat: Not repeated (1) [2]
+  ...1 .... Always 1: 1 [2]
+  .... 00.. Priority: System (0) [2]
+  .... ..00 Reserved: 0x0 [2]
+  Source: 1.1.5 [3-4]
+  Destination: System broadcast (0) [5-6]
+  1... .... Address type: Group (1) [7]
+  .110 .... Hop count: 6 [7]
+  .... 0001 Length: 1 [7]
+Transport layer: T_Data_SystemBroadcast [8]
+  0... .... Type: Data (0) [8]
+  .0.. .... Numbering: Unnumbered (0) [8]
+  ..00 00.. Reserved: 0x0 [8]
+Application layer: A_DomainAddress_Read [8-9]
+  .... ..11 1110 0001 APCI: A_DomainAddress_Read (0x3E1) [8-9]
+Check octet: 0x58 [10]
+Domain address: 0x00 [11]
+
+== without domain address: A_GroupValue_Write ==
+Link layer [2-7]
+  1... .... Frame type: Standard (1) [2]
+  .0.. .... Reserved: 0x0 [2]
+  ..1. .... Repeat: Not repeated (1) [2]
+  ...1 .... Always 1: 1 [2]
+  .... 11.. Priority: Low (3) [2]
+  .... ..00 Reserved: 0x0 [2]
+  Source: 1.1.5 [3-4]
+  Destination: 1/2/3 [5-6]
+  1... .... Address type: Group (1) [7]
+  .110 .... Hop count: 6 [7]
+  .... 0001 Length: 1 [7]
+Transport layer: T_Data_Group [8]
+  0... .... Type: Data (0) [8]
+  .0.. .... Numbering: Unnumbered (0) [8]
+  ..00 00.. Reserved: 0x0 [8]
+Application layer: A_GroupValue_Write [8-9]
+  .... ..00 10.. .... APCI: A_GroupValue_Write (0x2) [8-9]
+  ..00 0001 Value: 0x01 [9]
+Check octet: 0x3E [10]
+! The frame is cut off
+
+== ACK: ACK ==
+Acknowledgement: ACK (0xCC) [2]
+
+== NAK: NAK ==
+Acknowledgement: NAK (0x0C) [2]
+
+== damaged acknowledgement: NAK ==
+Acknowledgement: NAK (0xC0) [2]
+! The value is not defined [2]

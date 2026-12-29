@@ -1,4 +1,4 @@
-//! What L_Data has in common in cEMI and on TP1.
+//! What L_Data has in common in cEMI and on the media.
 
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 use zweidraehte_proto::messages::knx::{AddressType, Ctrl1Field, Ctrl2Field, FrameType, Priority};
@@ -29,12 +29,18 @@ impl LinkHeader {
     pub fn tpdu(&self, trailer_len: usize) -> Tpdu {
         let [s0, s1, d0, d1] = self.addresses.octets();
 
+        // Bit 6 is reserved and always 0 in the internal format. Bit 4 is the
+        // flag for system broadcasts, which only cEMI has in this octet.
+        let mut control_1 = u8::from(self.control_1) & 0xBF;
+        if self.addresses.destination == Destination::SystemBroadcast {
+            control_1 &= 0xEF;
+        }
+
         Tpdu {
             len: usize::from(self.length) + 1,
             trailer_len,
-            // Bit 6 is reserved and always 0 in the internal format, which has
-            // the fields of an extended frame where a standard one has them.
-            header: [u8::from(self.control_1) & 0xBF, s0, s1, d0, d1, u8::from(self.control_2)],
+            // The fields of an extended frame are where a standard one has them.
+            header: [control_1, s0, s1, d0, d1, u8::from(self.control_2)],
             address_type: self.addresses.address_type(),
         }
     }
@@ -62,22 +68,37 @@ pub(crate) struct AddressFlags(pub Ctrl2Field);
 
 impl Dissect for AddressFlags {
     fn dissect(&self, scope: &mut Scope<'_>) {
-        scope.flag("ldata.address_type", "Address type", self.0.is_group_addressed(), ["Individual", "Group"]);
+        scope.add(&AddressTypeFlag(self.0));
         scope.number("ldata.hop_count", "Hop count", 3, self.0.hop_count());
+    }
+}
+
+pub(crate) struct AddressTypeFlag(pub Ctrl2Field);
+
+impl Dissect for AddressTypeFlag {
+    fn dissect(&self, scope: &mut Scope<'_>) {
+        scope.flag("ldata.address_type", "Address type", self.0.is_group_addressed(), ["Individual", "Group"]);
+    }
+}
+
+pub(crate) struct ExtendedFormat(pub Ctrl2Field);
+
+impl Dissect for ExtendedFormat {
+    fn dissect(&self, scope: &mut Scope<'_>) {
+        let format = self.0.extended_frame_format();
+        let name = match (self.0.is_group_addressed(), format) {
+            (_, 0b0000) => "Standard",
+            (true, 0b0100..=0b0111) => "Zone addressed",
+            _ => "Reserved",
+        };
+        scope.named("ldata.format", "Extended frame format", 4, format, name);
     }
 }
 
 impl Dissect for Ctrl2Field {
     fn dissect(&self, scope: &mut Scope<'_>) {
         scope.add(&AddressFlags(*self));
-
-        let format = self.extended_frame_format();
-        let name = match (self.is_group_addressed(), format) {
-            (_, 0b0000) => "Standard",
-            (true, 0b0100..=0b0111) => "Zone addressed",
-            _ => "Reserved",
-        };
-        scope.named("ldata.format", "Extended frame format", 4, format, name);
+        scope.add(&ExtendedFormat(*self));
     }
 }
 

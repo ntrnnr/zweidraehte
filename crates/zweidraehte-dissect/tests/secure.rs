@@ -236,6 +236,26 @@ fn raw_frames_are_opened_as_well() {
     assert_eq!(dissection.summary.value, Some(Value::Short(1)));
 }
 
+/// On RF the envelope is spread over several blocks, and what was in it is a
+/// third set of octets.
+#[test]
+fn rf_frames_are_opened_as_well() {
+    let cemi = secured_value(&GROUP_KEY, 1);
+    let mut frame = common::busmon(&common::rf(&cemi[9..], true));
+
+    let opening = Decrypter::new().open_cemi(&frame, Medium::Rf, &group_keys());
+    let dissection = Dissector::default().with_opening(opening.as_ref()).dissect_cemi(&frame, Medium::Rf);
+    common::check(&dissection, &frame);
+
+    assert_eq!(dissection.summary.value, Some(Value::Short(1)));
+    let sources: Vec<SourceKind> = dissection.sources.iter().map(|source| source.kind).collect();
+    assert_eq!(sources, [SourceKind::Frame, SourceKind::Reassembled, SourceKind::Decrypted]);
+
+    // A wrong check octet is the fault of the radio and not of the key.
+    *frame.last_mut().expect("the frame has octets") ^= 0x01;
+    assert_eq!(Decrypter::new().open_cemi(&frame, Medium::Rf, &group_keys()), None);
+}
+
 /// A load tells a device its tool key. It is hidden, whichever way it is
 /// printed.
 #[test]

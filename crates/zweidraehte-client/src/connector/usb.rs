@@ -53,6 +53,9 @@ mod interface {
     pub const CEMI_SERVER_OBJECT: u16 = 0x08;
     /// Communication mode on the cEMI Server Object (PID 52).
     pub const PID_COMM_MODE: u8 = 0x34;
+    /// Nanoseconds per tick of the extended timestamps, on the cEMI Server
+    /// Object (PID 55).
+    pub const PID_TIME_BASE: u8 = 0x37;
     /// Data-link-layer communication mode value.
     pub const COMM_MODE_DATA_LINK_LAYER: u8 = 0x00;
     /// Raw bus-monitor mode; received cEMI messages are L_Busmon.ind.
@@ -195,6 +198,8 @@ pub struct UsbConnector {
     writer: DeviceWriter,
     reassembly: ReassemblyBuffer,
     bus_monitor: bool,
+    /// See [`read_time_base`](Self::read_time_base).
+    time_base: Option<u32>,
 }
 
 impl UsbConnector {
@@ -245,7 +250,13 @@ impl UsbConnector {
             let (reader, writer): DeviceReaderWriter =
                 device.open().await.map_err(|e| Error::Usb(format!("open failed: {e:?}")))?;
 
-            return Ok(Self { reader, writer, reassembly: ReassemblyBuffer::new(), bus_monitor: false });
+            return Ok(Self {
+                reader,
+                writer,
+                reassembly: ReassemblyBuffer::new(),
+                bus_monitor: false,
+                time_base: None,
+            });
         }
 
         Err(Error::Usb("no matching KNX USB interface found".into()))
@@ -263,6 +274,10 @@ impl UsbConnector {
     /// without the mode, which is optional (03/06/03 §4.2.2.4.2).
     pub async fn connect_bus_monitor(selector: &UsbSelector) -> Result<(Self, ConnectorInfo)> {
         let (mut connector, info) = Self::connect(selector).await?;
+
+        // The interface may answer nothing but the way back once it is in bus
+        // monitor mode (03/08/04 §2.2.4).
+        connector.read_time_base().await;
 
         // Set before the answer: an interface may have switched although its
         // confirmation got lost, and is then put back below.
@@ -405,6 +420,25 @@ impl UsbConnector {
                 None
             }
         }
+    }
+
+    /// Ask the interface how long a tick of its extended timestamps is. This is
+    /// not a part of the bring-up, as only a capture has a use for it.
+    pub(super) async fn read_time_base(&mut self) {
+        // Optional: an interface that has none sends no such timestamps
+        // (03/06/03 §4.1.4.3.3).
+        self.time_base = match self.prop_read(interface::CEMI_SERVER_OBJECT, interface::PID_TIME_BASE).await {
+            Ok(data) => <[u8; 4]>::try_from(data.as_slice()).ok().map(u32::from_be_bytes),
+            Err(error) => {
+                log::debug!("Interface did not report its time base: {error}");
+                None
+            }
+        };
+    }
+
+    /// Nanoseconds per tick, as far as the interface was asked and said it.
+    pub(super) fn time_base(&self) -> Option<u32> {
+        self.time_base
     }
 
     /// The interface's device descriptor type 0 (Bus Access Server feature

@@ -12,6 +12,7 @@ use zweidraehte_editor::monitor::{CaptureFormat, Event, Frame, Source};
 use zweidraehte_editor::worker::{ProgrammingOperation, WorkerMessage};
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
 use zweidraehte_proto::crypto::ccm;
+use zweidraehte_proto::encoding::rf;
 use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_plaintext};
 
 use super::operations::{Bus, choose, program, window_on_bus};
@@ -29,6 +30,23 @@ fn raw(octets: &[u8]) -> Event {
     let monitored = [&[0x2B, 0x03, 0x03, 0x01, 0x00], octets].concat();
 
     Event::Frame(Frame::new(monitored, Some(BusMedium::Tp1)))
+}
+
+/// A tool key on its way to 1.1.100, in bus monitor mode on RF. The key is in
+/// two of the three blocks.
+fn key_write_on_rf() -> Event {
+    let first = [0x29, 0x44, 0xFF, 0x02, 0x00, 0xFA, 0xB6, 0xAB, 0xB2, 0x86];
+    let header = [0x00, 0x11, 0x05, 0x11, 0x64, 0x63];
+    let write = [0x41, 0xCE, 0x00, 0x11, 0x00, 0x10, 0x38, 0x01, 0x00, 0x01];
+    let blocks = [&first[..], &[header.as_slice(), &write].concat(), &TOOL_KEY];
+
+    let mut octets = vec![0x2B, 0x00];
+    for block in blocks {
+        octets.extend(block);
+        octets.extend(rf::block_crc(block).to_be_bytes());
+    }
+
+    Event::Frame(Frame::new(octets, Some(BusMedium::Rf)))
 }
 
 fn server(name: &str, is_secured: bool) -> FoundInterface {
@@ -341,6 +359,15 @@ fn the_monitor_draws_in_both_themes() {
         picture.save(directory.join(format!("monitor-keys-{name}.png"))).expect("the directory can be written to");
         harness.key_press(Key::Escape);
         harness.run();
+
+        record(&mut harness, [key_write_on_rf()]);
+        click_entry(&mut harness, "13");
+        fold(&mut harness, "First block");
+        fold(&mut harness, "Link layer");
+        harness.get_by_label(texts().monitor_reassembled).click();
+        harness.run();
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-rf-{name}.png"))).expect("the directory can be written to");
 
         type_filter(&mut harness, "write");
         open_menu(&mut harness, "6");
@@ -933,6 +960,25 @@ fn a_pane_with_the_monitor_shows_what_it_leads_to_in_another() {
     choose_in_menu(&mut harness, "1", "Go to 1.1.10 Kitchen button");
     harness.get_by_label("View: Monitor");
     harness.get_by_label("View: Topology");
+}
+
+#[test]
+fn a_telegram_in_several_blocks_is_put_together() {
+    let mut harness = monitor(Theme::Light, [key_write_on_rf()]);
+    click_entry(&mut harness, "1");
+    harness.get_by_label(texts().monitor_reassembled).click();
+    harness.run();
+
+    // The key is in the frame as well, in between check octets.
+    let text = copy(&mut harness, "1", "Copy as text");
+    assert!(text.contains("A_PropertyExtValue_WriteCon") && !text.contains("The check octets"), "{text}");
+    let octets = copy(&mut harness, "1", "Copy as hexadecimal");
+    let hidden = ["••"; 16].join(" ");
+    assert!(octets.contains(&hidden), "{octets}");
+    for copied in [text, octets] {
+        let key: Vec<String> = TOOL_KEY.iter().map(|octet| format!("{octet:02X}")).collect();
+        assert!(!copied.contains(&key[..4].join(" ")), "{copied}");
+    }
 }
 
 #[test]

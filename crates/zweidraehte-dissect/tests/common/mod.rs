@@ -2,6 +2,7 @@
 #![allow(dead_code)]
 
 use zweidraehte_dissect::{BitRange, Dissection, Field, FieldValue};
+use zweidraehte_proto::encoding::rf::{BLOCK_LEN, BLOCK1_LEN, block_crc};
 use zweidraehte_proto::encoding::tp1::calculate_tp1_checksum;
 
 pub const SOURCE: [u8; 2] = [0x11, 0x05];
@@ -44,6 +45,42 @@ pub fn tp1(tpdu: &[u8], is_group: bool) -> Vec<u8> {
     frame.extend(tpdu);
     frame.push(calculate_tp1_checksum(&frame));
     frame
+}
+
+/// The same frame on PL110, with `domain` as the low octet of the domain
+/// address.
+pub fn pl110(tpdu: &[u8], is_group: bool, domain: u8) -> Vec<u8> {
+    let mut frame = tp1(tpdu, is_group);
+    frame.push(domain);
+    frame
+}
+
+/// An RF frame with a TPDU, from a sender with a domain address.
+pub fn rf(tpdu: &[u8], is_group: bool) -> Vec<u8> {
+    let lpci = if is_group { 0xE3 } else { 0x63 };
+    let length = u8::try_from(BLOCK1_LEN - 1 + 6 + tpdu.len()).expect("the tests stay below the longest frame");
+
+    let mut telegram = vec![length, 0x44, 0xFF, 0x02, 0x00, 0xFA, 0xB6, 0xAB, 0xB2, 0x86, 0x00];
+    telegram.extend(SOURCE);
+    telegram.extend(DESTINATION);
+    telegram.push(lpci);
+    telegram.extend(tpdu);
+    rf_blocks(&telegram)
+}
+
+/// Adds the check octets to an RF telegram.
+pub fn rf_blocks(telegram: &[u8]) -> Vec<u8> {
+    let (first, rest) = telegram.split_at(BLOCK1_LEN);
+
+    std::iter::once(first)
+        .chain(rest.chunks(BLOCK_LEN))
+        .flat_map(|block| [block, &block_crc(block).to_be_bytes()].concat())
+        .collect()
+}
+
+/// An `L_Busmon.ind` with a raw frame.
+pub fn busmon(raw: &[u8]) -> Vec<u8> {
+    [&[0x2B, 0x00], raw].concat()
 }
 
 /// Counts from the octet after the TPCI.

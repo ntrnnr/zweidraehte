@@ -140,6 +140,7 @@ pub const TEXTS: Texts = Texts {
     monitor_show_keys: "Show keys",
     monitor_hide_keys: "Hide keys",
     monitor_frame: "Frame",
+    monitor_reassembled: "Reassembled",
     monitor_decrypted: "Decrypted",
     monitor_clear_filter: "Remove all filters",
     monitor_filter_help: "Words that all have to be there, or conditions on fields:\n\nsource == 1.1.5 and not service ~ Read\nvalue > 21.5 or ldata.priority == System\n\"Kitchen light\" secure.apdu\n\nOperators: == != < <= > >= and ~ for a part. A right click on a field makes a condition of it.",

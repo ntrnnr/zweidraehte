@@ -27,7 +27,7 @@ const INDENT: f32 = 16.0;
 pub struct FieldLayout {
     folded: HashSet<FieldKey>,
     /// Which source has its octets shown, where the telegram has that many.
-    source: usize,
+    source: Option<SourceKind>,
 }
 
 /// Where a field is in the tree: the index at each level.
@@ -137,20 +137,24 @@ impl Fields {
 
     fn show_octets(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
         let sources = &self.dissection.sources;
+        // The choice stays for the next telegram that has such a source.
+        let mut shown = sources.iter().position(|source| Some(source.kind) == layout.source).unwrap_or_default();
         if sources.len() > 1 {
             ui.horizontal(|ui| {
                 for (index, source) in sources.iter().enumerate() {
                     let name = match source.kind {
+                        SourceKind::Reassembled => texts().monitor_reassembled,
                         SourceKind::Decrypted => texts().monitor_decrypted,
                         _ => texts().monitor_frame,
                     };
-                    ui.selectable_value(&mut layout.source, index, name);
+                    if ui.selectable_label(index == shown, name).clicked() {
+                        shown = index;
+                        layout.source = Some(source.kind);
+                    }
                 }
             });
         }
 
-        // The choice stays for the next telegram that has something decrypted.
-        let shown = if layout.source < sources.len() { layout.source } else { 0 };
         let Some(source) = sources.get(shown) else { return };
         let marked = self.selected.as_ref().and_then(|path| octets_of(self.field_at(path), shown));
         let hidden: &[Range<u32>] = if self.reveals_keys { &[] } else { &self.hidden[shown] };
@@ -265,9 +269,9 @@ impl Fields {
             }
         }
         if let Some(path) = clicked {
-            // Its octets may be those of the other source.
+            // Its octets may be those of another source.
             if let Some(at) = self.field_at(&path).at {
-                layout.source = at.source;
+                layout.source = Some(self.dissection.sources[at.source].kind);
                 self.revealed_octet = Some(at.octets().start);
             }
             self.selected = Some(path);

@@ -71,6 +71,53 @@ fn tp1_frames() {
     insta::assert_snapshot!(shown);
 }
 
+#[test]
+fn pl110_frames() {
+    let frames = [
+        ("standard", common::pl110(&[0x00, 0x81], true, 0x2A)),
+        ("system broadcast", common::hex("B0 1105 0000 E1 03 E1 58 00")),
+        ("without domain address", common::tp1(&[0x00, 0x81], true)),
+        ("ACK", vec![0xCC]),
+        ("NAK", vec![0x0C]),
+        ("damaged acknowledgement", vec![0xC0]),
+    ];
+
+    insta::assert_snapshot!(raw_frames(&frames, Medium::Pl110));
+}
+
+#[test]
+fn rf_frames() {
+    let long = common::rf(&common::hex("43D6000B1001000102030405060708090A0B0C"), false);
+    let mut damaged = long.clone();
+    damaged[24] ^= 0x01;
+
+    let frames = [
+        ("one block of data", common::rf(&common::hex("00800CC4"), true)),
+        ("two blocks of data", long.clone()),
+        ("damaged in the second one", damaged),
+        ("cut off", long[..40].to_vec()),
+        ("check octets cut off", long[..long.len() - 1].to_vec()),
+        ("system broadcast", common::rf_blocks(&common::hex("11 44 FF 03 00FA12345678 00 1105 0000 E0 03E1"))),
+        ("Fast_ACK", common::rf_blocks(&common::hex("0F 44 FF 02 00FAB6ABB286 10 1105 1106 61"))),
+        ("only the first block", long[..12].to_vec()),
+        ("not KNX", common::rf_blocks(&common::hex("0C 46 01 02 00FAB6ABB286 101112"))),
+    ];
+
+    insta::assert_snapshot!(raw_frames(&frames, Medium::Rf));
+}
+
+fn raw_frames(frames: &[(&str, Vec<u8>)], medium: Medium) -> String {
+    frames
+        .iter()
+        .map(|(name, frame)| {
+            let mut dissection = dissect_cemi(&common::busmon(frame), medium);
+            dissection.layers.retain(|layer| layer.key.as_str() != "cemi");
+
+            format!("== {name}: {} ==\n{dissection}\n", dissection.summary.service)
+        })
+        .collect()
+}
+
 /// What is left of a value must not pass for one.
 #[test]
 fn a_frame_that_is_cut_off_has_no_value() {
@@ -79,6 +126,14 @@ fn a_frame_that_is_cut_off_has_no_value() {
 
     check_cut_off(&common::cemi(&tpdu, true), dissect_cemi);
     check_cut_off(&common::tp1(&tpdu, true), dissect_tp1);
+    // Once in the second block, and once put together.
+    let dissect_rf = |frame: &[u8]| dissect_raw(frame, Medium::Rf);
+    check_cut_off(&common::rf(&tpdu, true), dissect_rf);
+    check_cut_off(&common::rf(&common::hex("0080000102030405060708090A0B0C0D"), true), dissect_rf);
+}
+
+fn dissect_raw(frame: &[u8], medium: Medium) -> Dissection {
+    dissect_cemi(&common::busmon(frame), medium)
 }
 
 fn check_cut_off(frame: &[u8], dissect: impl Fn(&[u8]) -> Dissection) {
@@ -101,10 +156,16 @@ fn keys_are_not_printed() {
         ("03EE00FA12345678E000170C01000102030405060708090A0B0C0D0E0F", "0A 0B 0C"),
     ] {
         let tpdu = common::hex(tpdu);
-        let shown = dissect_cemi(&common::cemi(&tpdu, common::is_group(&tpdu)), Medium::Tp1).to_string();
+        let is_group = common::is_group(&tpdu);
 
-        assert!(shown.contains('•'), "{shown}");
-        assert!(!shown.contains(key) && !shown.contains("11223344"), "{shown}");
+        // On RF, a long telegram is in the blocks and put together.
+        for shown in [
+            dissect_cemi(&common::cemi(&tpdu, is_group), Medium::Tp1).to_string(),
+            dissect_raw(&common::rf(&tpdu, is_group), Medium::Rf).to_string(),
+        ] {
+            assert!(shown.contains('•'), "{shown}");
+            assert!(!shown.contains(key) && !shown.contains("11223344"), "{shown}");
+        }
     }
 }
 
@@ -116,6 +177,8 @@ fn right_frames_have_no_errors() {
         for dissection in [
             dissect_cemi(&common::cemi(&tpdu, common::is_group(&tpdu)), Medium::Tp1),
             dissect_tp1(&common::tp1(&tpdu, common::is_group(&tpdu))),
+            dissect_raw(&common::pl110(&tpdu, common::is_group(&tpdu), 1), Medium::Pl110),
+            dissect_raw(&common::rf(&tpdu, common::is_group(&tpdu)), Medium::Rf),
         ] {
             assert!(dissection.findings.iter().all(|finding| finding.kind.severity() != Severity::Error));
             assert!(dissection.findings.is_empty(), "{dissection}");

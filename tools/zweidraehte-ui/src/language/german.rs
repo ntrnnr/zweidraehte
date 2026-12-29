@@ -140,6 +140,7 @@ pub const TEXTS: Texts = Texts {
     monitor_show_keys: "Schlüssel anzeigen",
     monitor_hide_keys: "Schlüssel verbergen",
     monitor_frame: "Telegramm",
+    monitor_reassembled: "Zusammengesetzt",
     monitor_decrypted: "Entschlüsselt",
     monitor_clear_filter: "Alle Filter entfernen",
     monitor_filter_help: "Wörter, die alle vorkommen müssen, oder Bedingungen für Felder:\n\nsource == 1.1.5 and not service ~ Read\nvalue > 21.5 or ldata.priority == System\n\"Licht Küche\" secure.apdu\n\nOperatoren: == != < <= > >= und ~ für einen Teil. Ein Rechtsklick auf ein Feld macht daraus eine Bedingung.",
@@ -205,6 +206,9 @@ pub const TEXTS: Texts = Texts {
         }
         FindingKind::WrongChecksum { expected, found } => {
             format!("Das Prüfoktett ist {found:02X} und müsste {expected:02X} sein")
+        }
+        FindingKind::WrongBlockChecksum { expected, found } => {
+            format!("Die Prüfoktette des Blocks sind {found:04X} und müssten {expected:04X} sein")
         }
         FindingKind::FrameError => "Die Schnittstelle meldet einen Rahmenfehler".to_owned(),
         FindingKind::BitError => "Die Schnittstelle meldet ein ungültiges Bit".to_owned(),

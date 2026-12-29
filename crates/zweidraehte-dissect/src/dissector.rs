@@ -45,7 +45,7 @@ impl<'a> Dissector<'a> {
     /// Take a frame apart as it is on TP1, with its check octet. An
     /// acknowledgement is a frame of one octet.
     pub fn dissect_tp1(&self, frame: &[u8]) -> Dissection {
-        Scope::dissect_frame(frame, self.values, self.opening, &RawFrame).0
+        Scope::dissect_frame(frame, self.values, self.opening, &RawFrame::Tp1).0
     }
 }
 

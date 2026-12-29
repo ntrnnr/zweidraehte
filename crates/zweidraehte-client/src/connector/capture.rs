@@ -124,7 +124,8 @@ impl CaptureConnection {
 
             #[cfg(feature = "usb")]
             (BusTarget::Usb(selector), CaptureMode::Telegrams) => {
-                let (connector, info) = super::UsbConnector::connect(selector).await?;
+                let (mut connector, info) = super::UsbConnector::connect(selector).await?;
+                connector.read_time_base().await;
 
                 (Access::Usb(Box::new(connector)), info.medium)
             }
@@ -151,6 +152,22 @@ impl CaptureConnection {
     /// bus monitor mode are built. `None` if the interface does not say.
     pub fn medium(&self) -> Option<BusMedium> {
         self.medium
+    }
+
+    /// How many nanoseconds a tick of the interface's extended timestamps takes
+    /// (additional information 06h, 03/06/03 §4.1.4.3.3). `None` if it did not
+    /// say.
+    ///
+    /// TODO: Ask a KNXnet/IP server as well. It takes a connection of its own,
+    /// for device management, before that for bus monitor mode is opened. A
+    /// server may have none free, and a secure one gives it only to the
+    /// management user, whose password a capture does not have.
+    pub fn time_base(&self) -> Option<u32> {
+        match &self.access {
+            Access::Tunnel(_) | Access::SecureTunnel(_) | Access::Routing(_) => None,
+            #[cfg(feature = "usb")]
+            Access::Usb(connector) => connector.time_base(),
+        }
     }
 
     /// Wait for the next message, and keep the connection alive meanwhile: a

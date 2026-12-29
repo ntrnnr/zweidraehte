@@ -11,7 +11,9 @@ use zweidraehte_dissect::{Decrypter, Dissection, Dissector, Keys, Medium, Openin
 /// One line of a recording.
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// When it reached this program. The interface had it earlier.
+    /// When it reached this program. The interface had it earlier, and if that
+    /// sends the time of each frame along, the delay is taken out as far as it
+    /// differs from that of others.
     pub time: SystemTime,
     pub event: Event,
 }

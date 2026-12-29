@@ -1,4 +1,4 @@
-//! Frames as they are on TP1 (03/02/02 §2.2).
+//! Frames as they are on TP1 (03/02/02 §2.2) and PL110 (03/02/03 §4.1.7).
 
 use zweidraehte_proto::encoding::tp1::calculate_tp1_checksum;
 use zweidraehte_proto::messages::knx::{Ctrl1Field, Ctrl2Field, FrameType};
@@ -11,7 +11,14 @@ use crate::scope::Scope;
 
 /// A frame of any kind. The control field tells them apart (03/02/02 §2.2.2,
 /// Figure 28).
-pub(crate) struct RawFrame;
+///
+/// The data frames of PL110 are those of TP1 with one octet more. It has
+/// acknowledgements of its own, and no polling.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RawFrame {
+    Tp1,
+    Pl110,
+}
 
 impl Dissect for RawFrame {
     fn dissect(&self, scope: &mut Scope<'_>) {
@@ -21,14 +28,16 @@ impl Dissect for RawFrame {
             return;
         };
 
-        if control & 0b0011_0011 == 0 {
+        if *self == Self::Pl110 && frame.len() == 1 {
+            scope.add(&PowerLineAcknowledgement(control));
+        } else if *self == Self::Tp1 && control & 0b0011_0011 == 0 {
             scope.add(&Acknowledgement(control));
-        } else if control == PollFrame::CONTROL {
+        } else if *self == Self::Tp1 && control == PollFrame::CONTROL {
             scope.summary.service = "L_Poll_Data".into();
             scope.add_parsed(PollFrame::parse(frame));
         } else if control & 0b0101_0011 == 0b0001_0000 {
             scope.summary.service = "L_Data".into();
-            scope.add_parsed(DataFrame::parse(frame));
+            scope.add_parsed(DataFrame::parse(frame, *self));
         } else {
             scope.undissected(FindingKind::NotUnderstood);
         }
@@ -58,7 +67,24 @@ impl Dissect for Acknowledgement {
     }
 }
 
-/// The octet at the end of a frame, over all `checked` ones before it
+/// 03/02/03 §4.2.3
+struct PowerLineAcknowledgement(u8);
+
+impl Dissect for PowerLineAcknowledgement {
+    fn dissect(&self, scope: &mut Scope<'_>) {
+        let name = if self.0 == 0xCC { "ACK" } else { "NAK" };
+        scope.summary.service = name.into();
+
+        scope.named_hex("ack", "Acknowledgement", 8, self.0, name);
+        // Anything that is not an ACK counts as a NAK, and only one octet is
+        // sent for it.
+        if !matches!(self.0, 0xCC | 0x0C) {
+            scope.finding_here(FindingKind::UndefinedValue);
+        }
+    }
+}
+
+/// The octet behind a frame, over all `checked` ones before it
 /// (03/02/02 §2.2.4.6). Nothing is added if the frame ends without it.
 struct CheckOctet<'a> {
     checked: &'a [u8],
@@ -80,12 +106,29 @@ impl Dissect for CheckOctet<'_> {
     }
 }
 
+/// The low octet of the domain address, which PL110 has behind the check octet
+/// (03/02/03 §4.1.7.2).
+struct PowerLineDomain;
+
+impl PowerLineDomain {
+    const LEN: usize = 1;
+}
+
+impl Dissect for PowerLineDomain {
+    fn dissect(&self, scope: &mut Scope<'_>) {
+        if let Some(&domain) = scope.remaining().first() {
+            scope.hex("pl110.domain", "Domain address", 8, domain);
+        }
+    }
+}
+
 // ================================================================================
 // L_Data (03/02/02 §2.2.4 and §2.2.5)
 // ================================================================================
 
 struct DataFrame<'a> {
     frame: &'a [u8],
+    line: RawFrame,
     /// Octets in front of the TPDU.
     header_len: usize,
     header: LinkHeader,
@@ -94,7 +137,7 @@ struct DataFrame<'a> {
 impl<'a> DataFrame<'a> {
     /// Both kinds have the same fields. The extended one has the address type
     /// and the hop count in an octet of their own, and a longer length.
-    fn parse(frame: &'a [u8]) -> Option<Self> {
+    fn parse(frame: &'a [u8], line: RawFrame) -> Option<Self> {
         let control_1 = Ctrl1Field::new(*frame.first()?);
 
         let (header_len, control_2, source, destination, length) = match (control_1.ft(), frame) {
@@ -107,10 +150,12 @@ impl<'a> DataFrame<'a> {
             }
             _ => return None,
         };
-        // TP1 has no flag for system broadcasts.
-        let addresses = Addresses::new(source, destination, control_2, false);
+        // TP1 has no flag for system broadcasts, and PL110 a domain of its own.
+        let domain_at = header_len + usize::from(length) + 1 + CheckOctet::LEN;
+        let is_system_broadcast = line == RawFrame::Pl110 && frame.get(domain_at) == Some(&0);
+        let addresses = Addresses::new(source, destination, control_2, is_system_broadcast);
 
-        Some(Self { frame, header_len, header: LinkHeader { control_1, control_2, addresses, length } })
+        Some(Self { frame, line, header_len, header: LinkHeader { control_1, control_2, addresses, length } })
     }
 }
 
@@ -142,11 +187,18 @@ impl Dissect for DataFrame<'_> {
             }
         });
 
-        let tpdu = self.header.tpdu(CheckOctet::LEN);
+        let trailer_len = match self.line {
+            RawFrame::Tp1 => CheckOctet::LEN,
+            RawFrame::Pl110 => CheckOctet::LEN + PowerLineDomain::LEN,
+        };
+        let tpdu = self.header.tpdu(trailer_len);
         scope.add(&tpdu);
 
         let checked_len = (self.header_len + tpdu.len).min(self.frame.len());
         scope.add(&CheckOctet { checked: &self.frame[..checked_len] });
+        if self.line == RawFrame::Pl110 {
+            scope.add(&PowerLineDomain);
+        }
         scope.surplus();
     }
 }

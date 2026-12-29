@@ -123,7 +123,7 @@ impl Decrypter {
     ///
     /// [`Dissector::dissect_tp1`]: crate::Dissector::dissect_tp1
     pub fn open_tp1(&mut self, frame: &[u8], keys: &dyn Keys) -> Option<Opening> {
-        self.open(frame, &RawFrame, keys)
+        self.open(frame, &RawFrame::Tp1, keys)
     }
 
     fn open(&mut self, frame: &[u8], content: &impl Dissect, keys: &dyn Keys) -> Option<Opening> {
@@ -131,7 +131,12 @@ impl Decrypter {
         let (dissection, secured) = Scope::dissect_frame(frame, &(), None, content);
 
         // The MAC of a damaged frame is wrong with every key.
-        let is_damaged = |kind: &FindingKind| matches!(kind, FindingKind::CutOff | FindingKind::WrongChecksum { .. });
+        let is_damaged = |kind: &FindingKind| {
+            matches!(
+                kind,
+                FindingKind::CutOff | FindingKind::WrongChecksum { .. } | FindingKind::WrongBlockChecksum { .. }
+            )
+        };
         if dissection.findings.iter().any(|finding| is_damaged(&finding.kind)) {
             return None;
         }

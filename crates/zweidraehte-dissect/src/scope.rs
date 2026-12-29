@@ -35,16 +35,18 @@ pub(crate) struct Scope<'a> {
     /// What was found out about the telegram before. Whoever has a use for it
     /// takes it, as it is about the outermost envelope only.
     pub opening: Option<&'a Opening>,
-    envelope: Envelope,
+    beside: Beside,
 }
 
-/// What comes of the outermost envelope of Data Secure.
+/// What a frame has beside the fields that are read from it.
 #[derive(Default)]
-struct Envelope {
-    /// The telegram in the internal format.
-    message: Option<Vec<u8>>,
-    /// What was in it, and its fields.
-    decrypted: Option<(Source, Vec<Field>)>,
+struct Beside {
+    /// The telegram of the outermost envelope of Data Secure, in the internal
+    /// format.
+    secured: Option<Vec<u8>>,
+    /// Octets that are not in the frame as they are, each with its fields. The
+    /// first one is source 1 of the dissection.
+    sources: Vec<(Source, Vec<Field>)>,
 }
 
 impl<'a> Scope<'a> {
@@ -66,7 +68,7 @@ impl<'a> Scope<'a> {
             findings: Vec::new(),
             summary: Summary::default(),
             opening,
-            envelope: Envelope::default(),
+            beside: Beside::default(),
         };
         scope.add(content);
 
@@ -76,12 +78,12 @@ impl<'a> Scope<'a> {
             layers: scope.fields,
             findings: scope.findings,
         };
-        if let Some((source, layers)) = scope.envelope.decrypted {
+        for (source, layers) in scope.beside.sources {
             dissection.sources.push(source);
             dissection.layers.extend(layers);
         }
 
-        (dissection, scope.envelope.message)
+        (dissection, scope.beside.secured)
     }
 
     /// Adds all fields of a part.
@@ -334,13 +336,13 @@ impl<'a> Scope<'a> {
             findings: Vec::new(),
             summary: mem::take(&mut self.summary),
             opening: self.opening,
-            envelope: mem::take(&mut self.envelope),
+            beside: mem::take(&mut self.beside),
         };
         build(&mut inner);
 
         self.at = inner.at;
         self.summary = inner.summary;
-        self.envelope = inner.envelope;
+        self.beside = inner.beside;
         self.findings.append(&mut inner.findings);
 
         let len = self.at - start;
@@ -355,40 +357,55 @@ impl<'a> Scope<'a> {
     }
 
     // ------------------------------------------------------------------------
-    // Data Secure
+    // What is not in the frame as it is
     // ------------------------------------------------------------------------
 
     /// Remembers the telegram of an envelope, unless this one is within
     /// another.
     pub fn secured(&mut self, message: &[u8]) {
-        self.envelope.message.get_or_insert_with(|| message.to_vec());
+        self.beside.secured.get_or_insert_with(|| message.to_vec());
     }
 
-    /// Adds what was in an envelope: octets that are not in the frame, whose
-    /// fields come after those of the frame.
+    /// Adds what was in an envelope.
     pub fn decrypted(&mut self, octets: &[u8], build: impl FnOnce(&mut Scope<'_>)) {
-        /// Only the outermost envelope is ever opened.
-        const SOURCE: usize = 1;
+        self.beside(SourceKind::Decrypted, octets, build);
+    }
+
+    /// Adds what several blocks of the frame carry together. Returns whether
+    /// there is a secret in it, which has to be hidden in the blocks as well.
+    pub fn reassembled(&mut self, octets: &[u8], build: impl FnOnce(&mut Scope<'_>)) -> bool {
+        self.beside(SourceKind::Reassembled, octets, build)
+    }
+
+    /// Adds octets that are not in the frame as they are. Their fields come
+    /// after those of the frame.
+    fn beside(&mut self, kind: SourceKind, octets: &[u8], build: impl FnOnce(&mut Scope<'_>)) -> bool {
+        // The place is taken first: what is built can add another source.
+        let index = self.beside.sources.len();
+        self.beside.sources.push((Source { kind, octets: octets.to_vec() }, Vec::new()));
 
         let mut inner = Scope {
             octets,
-            source: SOURCE,
+            source: index + 1,
             values: self.values,
             at: 0,
             end: octets.len() * 8,
             fields: Vec::new(),
             findings: Vec::new(),
             summary: mem::take(&mut self.summary),
-            opening: None,
-            envelope: Envelope::default(),
+            opening: self.opening,
+            beside: mem::take(&mut self.beside),
         };
         build(&mut inner);
 
         self.summary = inner.summary;
+        self.beside = inner.beside;
         self.findings.append(&mut inner.findings);
 
-        let source = Source { kind: SourceKind::Decrypted, octets: octets.to_vec() };
-        self.envelope.decrypted = Some((source, inner.fields));
+        let has_secret = inner.fields.iter().flat_map(Field::descendants).any(|field| field.is_secret);
+        self.beside.sources[index].1 = inner.fields;
+
+        has_secret
     }
 
     // ------------------------------------------------------------------------

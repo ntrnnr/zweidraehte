@@ -119,6 +119,7 @@ impl Display for Position {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         match self.kind {
             SourceKind::Frame => {}
+            SourceKind::Reassembled => f.write_str("reassembled ")?,
             SourceKind::Decrypted => f.write_str("decrypted ")?,
         }
         let octets = self.at.octets();

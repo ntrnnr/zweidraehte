@@ -6,9 +6,11 @@
 //! same 6-byte-header format produced by [`super::tp1`] and consumed by the
 //! network / transport / application layers.
 //!
-//! It deliberately does **not** touch Manchester coding, block CRCs, preamble,
-//! or the SX1211 — those live in the `knxrf` physical-layer crate. The boundary
-//! is the contiguous telegram whose first octet is the length field.
+//! The codec deliberately does **not** touch Manchester coding, block CRCs,
+//! preamble, or the SX1211 — those live in the `knxrf` physical-layer crate. The
+//! boundary is the contiguous telegram whose first octet is the length field.
+//! [`block_crc`] is here for those who get a frame with its CRCs, as from an
+//! interface in bus monitor mode.
 //!
 //! Scope: **KNX RF Ready asynchronous Standard Telegrams** (KNX 03/02/05
 //! §6.1.2.4–6.1.2.5). LTE-extended frames, RF Multi, and BiBat are out of scope.
@@ -78,6 +80,12 @@ pub const DA_IDX: usize = 13;
 pub const LPCI1_IDX: usize = 15;
 /// Index of the block-2 payload (TPCI/APCI/data; block 2, octet 7 onward).
 pub const BLOCK2_PAYLOAD_IDX: usize = 16;
+
+/// Length of the blocks after the first one, before their CRC. The last block of
+/// a telegram may be shorter.
+pub const BLOCK_LEN: usize = 16;
+/// Length of the CRC behind each block, most significant octet first.
+pub const BLOCK_CRC_LEN: usize = 2;
 
 /// Octets a CRC-stripped telegram carries on top of its APDU: the 16-octet RF
 /// block-1 + block-2 link header up to and including LPCI-1
@@ -189,6 +197,39 @@ pub struct RfRxMeta {
     /// Frame-type nibble (`ffff`) from the KNX-Ctrl octet — `0x0`, `0x8`, `0x9`
     /// for async Standard data; other values indicate non-RF-Ready frames.
     pub frame_type: u8,
+}
+
+// ================================================================================
+// Block CRC
+// ================================================================================
+
+/// The CRC of one block, without the two octets that hold it: FT3 of
+/// IEC 870-5-1 (03/02/05 §6.1.2.4).
+///
+/// ```
+/// use zweidraehte_proto::encoding::rf::block_crc;
+///
+/// // The example of the standard.
+/// assert_eq!(block_crc(&[1, 2, 3, 4, 5, 6, 7, 8]), 0xFCBC);
+/// ```
+pub const fn block_crc(block: &[u8]) -> u16 {
+    /// The generator polynomial, without its highest term.
+    const POLYNOMIAL: u16 = 0x3D65;
+
+    let mut crc = 0u16;
+    let mut index = 0;
+    while index < block.len() {
+        crc ^= (block[index] as u16) << 8;
+
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 0x8000 != 0 { crc << 1 ^ POLYNOMIAL } else { crc << 1 };
+            bit += 1;
+        }
+        index += 1;
+    }
+
+    !crc
 }
 
 // ================================================================================

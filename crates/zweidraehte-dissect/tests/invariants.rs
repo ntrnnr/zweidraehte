@@ -7,8 +7,11 @@ use std::collections::{HashMap, HashSet};
 use common::{all_fields, check};
 use quickcheck::TestResult;
 use quickcheck_macros::quickcheck;
-use zweidraehte_dissect::{Destination, Dissection, Medium, dissect_cemi, dissect_tp1};
+use zweidraehte_dissect::{
+    Destination, Dissection, FieldValue, FindingKind, Medium, SourceKind, dissect_cemi, dissect_tp1,
+};
 use zweidraehte_proto::encoding::cemi::cemi_to_knx_message;
+use zweidraehte_proto::encoding::rf::rf_to_knx_message;
 use zweidraehte_proto::messages::knx::{ApciCode, decode_apci_code};
 
 // ================================================================================
@@ -21,8 +24,10 @@ fn check_cemi(frame: &[u8]) -> Dissection {
 
     // The medium matters for raw frames only.
     if matches!(frame.first(), Some(0x10 | 0x2B | 0x2D | 0x2F)) {
-        dissection = dissect_cemi(frame, Medium::Rf);
-        check(&dissection, frame);
+        for medium in [Medium::Pl110, Medium::Ip, Medium::Rf] {
+            dissection = dissect_cemi(frame, medium);
+            check(&dissection, frame);
+        }
     }
 
     dissection
@@ -31,6 +36,14 @@ fn check_cemi(frame: &[u8]) -> Dissection {
 fn check_tp1(frame: &[u8]) -> Dissection {
     let dissection = dissect_tp1(frame);
     check(&dissection, frame);
+    dissection
+}
+
+/// A raw frame as it comes from a bus monitor.
+fn check_raw(raw: &[u8], medium: Medium) -> Dissection {
+    let frame = common::busmon(raw);
+    let dissection = dissect_cemi(&frame, medium);
+    check(&dissection, &frame);
     dissection
 }
 
@@ -53,6 +66,32 @@ fn every_service_with_every_length_is_covered() {
                 let is_group = len % 2 == 0;
                 check_cemi(&common::cemi(&tpdu, is_group));
                 check_tp1(&common::tp1(&tpdu, is_group));
+                check_raw(&common::pl110(&tpdu, is_group, seed), Medium::Pl110);
+                check_raw(&common::rf(&tpdu, is_group), Medium::Rf);
+            }
+        }
+    }
+}
+
+/// Every type of RF frame, with every length that it can announce, and cut off
+/// everywhere.
+#[test]
+fn every_rf_frame_is_covered() {
+    let telegram: Vec<u8> = (0..64u8).map(|index| 0x5Bu8.wrapping_mul(index)).collect();
+
+    for control in 0..=u8::MAX {
+        for length in 0..=54u8 {
+            let mut telegram = telegram[..usize::from(length).max(9) + 1].to_vec();
+            telegram[..3].copy_from_slice(&[length, 0x44, 0xFF]);
+            if let Some(octet) = telegram.get_mut(10) {
+                *octet = control;
+            }
+            let frame = common::rf_blocks(&telegram);
+
+            // The other half of the control field changes no positions.
+            let first_len = if control.is_multiple_of(16) { 0 } else { frame.len() };
+            for len in first_len..=frame.len() {
+                check_raw(&frame[..len], Medium::Rf);
             }
         }
     }
@@ -90,6 +129,8 @@ fn every_additional_information_is_covered() {
 fn random_octets_are_covered(octets: Vec<u8>) {
     check_cemi(&octets);
     check_tp1(&octets);
+    check_raw(&octets, Medium::Pl110);
+    check_raw(&octets, Medium::Rf);
 }
 
 /// Frames that were right until something happened to them.
@@ -99,7 +140,14 @@ fn altered_frames_are_covered(service: usize, changes: Vec<(usize, u8)>, cut: us
     let tpdu = common::hex(tpdus[service % tpdus.len()]);
     let is_group = common::is_group(&tpdu);
 
-    for (is_cemi, mut frame) in [(true, common::cemi(&tpdu, is_group)), (false, common::tp1(&tpdu, is_group))] {
+    type Check = fn(&[u8]) -> Dissection;
+    let frames: [(Check, _); 4] = [
+        (check_cemi, common::cemi(&tpdu, is_group)),
+        (check_tp1, common::tp1(&tpdu, is_group)),
+        (|frame| check_raw(frame, Medium::Pl110), common::pl110(&tpdu, is_group, 1)),
+        (|frame| check_raw(frame, Medium::Rf), common::rf(&tpdu, is_group)),
+    ];
+    for (check, mut frame) in frames {
         for &(at, octet) in &changes {
             let at = at % frame.len();
             frame[at] = octet;
@@ -110,11 +158,7 @@ fn altered_frames_are_covered(service: usize, changes: Vec<(usize, u8)>, cut: us
         }
         frame.extend(&surplus);
 
-        if is_cemi {
-            check_cemi(&frame)
-        } else {
-            check_tp1(&frame)
-        };
+        check(&frame);
     }
 }
 
@@ -165,6 +209,47 @@ fn accepted_frames_are_read_as_the_stack_reads_them(
     TestResult::passed()
 }
 
+/// The same for RF, where the check octets have to be removed for the stack.
+#[quickcheck]
+fn rf_frames_are_read_as_the_stack_reads_them(source: u16, destination: u16, flags: (u8, u8), data: Vec<u8>) {
+    let (control, lpci) = (flags.0 & 0x0F, flags.1);
+    let tpdu = [&[0x00], &data[..data.len().min(200)]].concat();
+
+    let mut telegram = vec![(15 + tpdu.len()) as u8, 0x44, 0xFF, 0x02, 0, 1, 2, 3, 4, 5, control];
+    telegram.extend(source.to_be_bytes());
+    telegram.extend(destination.to_be_bytes());
+    telegram.push(lpci);
+    telegram.extend(&tpdu);
+    let mut message = [0; 256];
+    let meta = rf_to_knx_message(&telegram, &mut message).expect("the telegram is complete");
+
+    let dissection = check_raw(&common::rf_blocks(&telegram), Medium::Rf);
+    // The data are random, so other findings are about the service in them.
+    let is_checksum = |kind: &FindingKind| matches!(kind, FindingKind::WrongBlockChecksum { .. });
+    assert!(!dissection.findings.iter().any(|finding| is_checksum(&finding.kind)));
+
+    let number = |key: &str| match all_fields(&dissection).find(|field| field.key.as_str() == key)?.value {
+        FieldValue::Number(value) | FieldValue::Named { code: value, .. } => Some(value),
+        _ => None,
+    };
+    assert_eq!(dissection.summary.source.expect("a telegram has a source").as_bytes(), &message[1..3]);
+    assert_eq!(number("rf.frame_number"), Some(meta.lfn.into()));
+    assert_eq!(number("rf.repetition"), Some(meta.rc.into()));
+    assert_eq!(number("rf.extension_type"), Some(meta.aet.into()));
+    // The stack marks one by a cleared flag, for a group address only here.
+    if lpci & 0x80 != 0 && control & 0x0C != 0x04 {
+        let is_system_broadcast = dissection.summary.destination == Some(Destination::SystemBroadcast);
+        assert_eq!(is_system_broadcast, message[0] & 0x10 == 0);
+    }
+
+    // Behind the header it is the same telegram, wherever it was put together.
+    let carried = dissection.sources.iter().find(|source| source.kind == SourceKind::Reassembled);
+    match carried {
+        Some(carried) => assert_eq!(carried.octets, message[6..meta.internal_len]),
+        None => assert!(tpdu.len() <= 10),
+    }
+}
+
 // ================================================================================
 // Names
 // ================================================================================
@@ -179,7 +264,12 @@ fn a_key_has_one_label() {
             let tpdu = common::hex(tpdu);
             let is_group = common::is_group(&tpdu);
 
-            for dissection in [check_cemi(&common::cemi(&tpdu, is_group)), check_tp1(&common::tp1(&tpdu, is_group))] {
+            for dissection in [
+                check_cemi(&common::cemi(&tpdu, is_group)),
+                check_tp1(&common::tp1(&tpdu, is_group)),
+                check_raw(&common::pl110(&tpdu, is_group, 1), Medium::Pl110),
+                check_raw(&common::rf(&tpdu, is_group), Medium::Rf),
+            ] {
                 for field in all_fields(&dissection) {
                     labels.entry(field.key).or_default().insert(field.label.clone());
                 }

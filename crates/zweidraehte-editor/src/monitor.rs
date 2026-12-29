@@ -34,7 +34,9 @@ use zweidraehte_client::{
 };
 
 use crate::interface::target_label;
+use clock::InterfaceClock;
 
+mod clock;
 mod directory;
 mod files;
 mod key_ring;
@@ -409,6 +411,7 @@ impl<N: Fn()> Listener<N> {
     /// Record what comes over `connection`, until told to stop.
     async fn receive(&mut self, mut connection: CaptureConnection) -> Result<(), Ended> {
         self.source.medium = connection.medium();
+        let mut clock = InterfaceClock::new(connection.time_base());
         self.record(Event::Connected(self.source.clone()));
         self.set_state(CaptureState::Receiving);
 
@@ -423,8 +426,10 @@ impl<N: Fn()> Listener<N> {
 
             match captured {
                 Ok(Captured::Frame(octets)) => {
+                    let arrival = SystemTime::now();
+                    let time = clock.as_mut().map_or(arrival, |clock| clock.time_of(&octets, arrival));
                     let medium = self.source.medium;
-                    self.record(Event::Frame(Frame::new(octets, medium)));
+                    self.record_at(time, Event::Frame(Frame::new(octets, medium)));
                 }
                 Ok(Captured::Lost(count)) => self.record(Event::FramesLost(count)),
                 Ok(other) => log::warn!("The capture does not know what to do with {other:?}"),
@@ -446,7 +451,11 @@ impl<N: Fn()> Listener<N> {
     }
 
     fn record(&self, event: Event) {
-        lock(&self.inbox).push(Entry { time: SystemTime::now(), event });
+        self.record_at(SystemTime::now(), event);
+    }
+
+    fn record_at(&self, time: SystemTime, event: Event) {
+        lock(&self.inbox).push(Entry { time, event });
         (self.notify)();
     }
 

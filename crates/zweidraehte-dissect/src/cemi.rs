@@ -14,8 +14,8 @@ use crate::field::FieldValue;
 use crate::finding::FindingKind;
 use crate::link::{Addresses, LengthOctet, LinkHeader, PollHeader};
 use crate::scope::Scope;
-use crate::tp1;
 use crate::tpdu::Tpdu;
+use crate::{rf, tp1};
 
 /// The medium behind an interface. It decides how the raw frames of bus
 /// monitor mode are built, which do not say it themselves.
@@ -87,12 +87,11 @@ impl Message {
             Code::LDataReq | Code::LDataCon | Code::LDataInd => scope.add_parsed(LinkData::parse(code, octets)),
             Code::LPollDataReq | Code::LPollDataCon => scope.add_parsed(PollData::parse(code, octets)),
             Code::LRawReq | Code::LRawCon | Code::LRawInd | Code::LBusmonInd => match self.medium {
-                Medium::Tp1 => scope.add(&tp1::RawFrame),
-                // TODO: raw frames of RF, which have a checksum in each block,
-                // and of PL110. KNX IP has no raw frames.
-                Medium::Rf | Medium::Pl110 | Medium::Ip | Medium::Unknown => {
-                    scope.undissected(FindingKind::NotUnderstood);
-                }
+                Medium::Tp1 => scope.add(&tp1::RawFrame::Tp1),
+                Medium::Pl110 => scope.add(&tp1::RawFrame::Pl110),
+                Medium::Rf => scope.add(&rf::RawFrame),
+                // KNX IP has no raw frames.
+                Medium::Ip | Medium::Unknown => scope.undissected(FindingKind::NotUnderstood),
             },
             _ => scope.add_parsed(TransportData::parse(octets)),
         }

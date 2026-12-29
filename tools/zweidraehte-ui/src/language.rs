@@ -212,6 +212,7 @@ pub struct Texts {
     pub monitor_show_keys: &'static str,
     pub monitor_hide_keys: &'static str,
     pub monitor_frame: &'static str,
+    pub monitor_reassembled: &'static str,
     pub monitor_decrypted: &'static str,
     pub monitor_clear_filter: &'static str,
     pub monitor_filter_help: &'static str,

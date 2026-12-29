@@ -36,6 +36,9 @@ pub struct Source {
 pub enum SourceKind {
     /// The frame as it was received.
     Frame,
+    /// What several blocks of an RF frame carry together. The check octets of
+    /// each block are between its pieces in the frame.
+    Reassembled,
     /// What a telegram of Data Secure had encrypted.
     Decrypted,
 }
@@ -229,6 +232,7 @@ const FIELD_KEYS: &[&str] = &[
     "memory.xor",
     "parameter.operand",
     "parameter.test_info",
+    "pl110.domain",
     "poll",
     "poll.answers",
     "poll.control",
@@ -264,6 +268,23 @@ const FIELD_KEYS: &[&str] = &[
     "restart.response",
     "restart.type",
     "return_code",
+    "rf.battery",
+    "rf.block",
+    "rf.c_field",
+    "rf.check",
+    "rf.control",
+    "rf.data",
+    "rf.escape",
+    "rf.extension_type",
+    "rf.first_block",
+    "rf.frame_number",
+    "rf.frame_type",
+    "rf.length",
+    "rf.repetition",
+    "rf.route_last",
+    "rf.sender",
+    "rf.strength",
+    "rf.unidirectional",
     "run",
     "run.event",
     "run.state",

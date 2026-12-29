@@ -27,6 +27,8 @@ pub enum FindingKind {
     CountMismatch { announced: usize, present: usize },
     /// The check octet does not fit the frame.
     WrongChecksum { expected: u8, found: u8 },
+    /// The check octets do not fit their block of an RF frame.
+    WrongBlockChecksum { expected: u16, found: u16 },
     /// The interface found a frame error.
     FrameError,
     /// The interface found an invalid bit.
@@ -91,6 +93,7 @@ impl FindingKind {
             | Self::UndefinedValue => Severity::Warning,
             Self::CutOff
             | Self::WrongChecksum { .. }
+            | Self::WrongBlockChecksum { .. }
             | Self::FrameError
             | Self::BitError
             | Self::ParityError
@@ -109,6 +112,9 @@ impl fmt::Display for FindingKind {
             }
             Self::WrongChecksum { expected, found } => {
                 write!(f, "The check octet is {found:02X} and should be {expected:02X}")
+            }
+            Self::WrongBlockChecksum { expected, found } => {
+                write!(f, "The check octets of the block are {found:04X} and should be {expected:04X}")
             }
             Self::FrameError => f.write_str("The interface reports a frame error"),
             Self::BitError => f.write_str("The interface reports an invalid bit"),
