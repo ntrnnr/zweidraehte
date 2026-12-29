@@ -3151,3 +3151,43 @@ async fn what_cannot_be_secured_is_not_sent() {
 
     assert_silent(&mut mock).await;
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_request_does_not_fail_with_the_telegram_before_it() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let network = bus.network_management();
+
+    let answering = async {
+        let write = mock.recv().await;
+        let request = mock.recv().await;
+        mock.reject(&write);
+
+        // The interface may count a hop of its own.
+        let mut confirmation = request.clone();
+        confirmation[offsets::MSG_ADDR_TYPE] ^= 0x10;
+        mock.confirm(&confirmation);
+        mock.indicate(&frames::build_individual_frame(
+            device_ia(),
+            client_ia(),
+            Tpci::DataIndividual,
+            ApciCode::DeviceDescriptorResponse,
+            APCI_ONLY_MSG_LEN + 2,
+            |buf| buf[offsets::MSG_APDU..].copy_from_slice(&[0x07, 0xB0]),
+        ));
+
+        // Its own ends it, before the time for an answer is over.
+        let request = mock.recv().await;
+        let mut confirmation = request.clone();
+        confirmation[offsets::MSG_ADDR_TYPE] ^= 0x10;
+        mock.reject(&confirmation);
+    };
+    let asking = async {
+        bus.group_read(secured_ga()).await.expect("the interface takes it");
+        let answer = network.device_descriptor_read(device_ia(), 0).await;
+        assert_eq!(answer.expect("the device answers"), [0x07, 0xB0]);
+
+        let refused = network.device_descriptor_read(device_ia(), 0).await;
+        assert!(matches!(refused, Err(Error::NegativeConfirmation)), "{refused:?}");
+    };
+    tokio::join!(answering, asking);
+}

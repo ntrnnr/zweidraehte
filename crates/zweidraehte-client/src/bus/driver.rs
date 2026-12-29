@@ -373,6 +373,8 @@ struct Transmission {
 }
 
 struct UnconnectedExchange {
+    /// The request as it was sent, to know its confirmation by.
+    request: Vec<u8>,
     matcher: ResponseMatcher,
     deadline: Instant,
     /// Whether the request used Data Secure. A secured request requires a response
@@ -1008,6 +1010,7 @@ impl<C: KnxConnector> BusTask<C> {
         match self.send_internal(&frame).await {
             Ok(()) => {
                 self.pending = Some(Pending::Unconnected(UnconnectedExchange {
+                    request: frame,
                     matcher,
                     deadline: Instant::now() + RESPONSE_TIMEOUT,
                     secured,
@@ -1241,8 +1244,10 @@ impl<C: KnxConnector> BusTask<C> {
             return Ok(());
         }
 
+        // A telegram that was sent just before may be confirmed only now, such
+        // as a group write that nobody acknowledged.
         if negative
-            && matches!(self.pending, Some(Pending::Unconnected(_)))
+            && matches!(&self.pending, Some(Pending::Unconnected(exchange)) if confirms(internal, &exchange.request))
             && let Some(Pending::Unconnected(exchange)) = self.pending.take()
         {
             self.fail_unconnected(exchange, Error::NegativeConfirmation);
@@ -2405,6 +2410,19 @@ impl<C: KnxConnector> BusTask<C> {
 
         self.connector.send_cemi(&cemi).await
     }
+}
+
+/// Whether `confirmation` is that of the telegram `sent`, both in the internal
+/// format. The control flags, the source and the hop count are the interface's
+/// to change; the recipient and the content are not.
+fn confirms(confirmation: &[u8], sent: &[u8]) -> bool {
+    const HOP_COUNT: u8 = 0x70;
+
+    let recipient = |telegram: &[u8]| {
+        (KnxMessageBuffer::from_buffer(telegram).get_dest_addr(), telegram[offsets::MSG_ADDR_TYPE] & !HOP_COUNT)
+    };
+
+    recipient(confirmation) == recipient(sent) && confirmation[offsets::MSG_TPCI..] == sent[offsets::MSG_TPCI..]
 }
 
 /// Verify and decrypt a management frame from the peer of `channel`, which on
