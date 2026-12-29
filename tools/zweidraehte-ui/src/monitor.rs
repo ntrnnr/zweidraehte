@@ -3,6 +3,7 @@
 //! ```text
 //! +--------------------------------------------------+
 //! | interface | Telegrams  Bus monitor | Start Clear |
+//! | names | keys | filter                            |
 //! +--------------------------------------------------+
 //! | list of telegrams                                |
 //! +------------------------------+-------------------+
@@ -13,11 +14,12 @@
 //! It has a tab of its own, which needs no project, and is one of the views
 //! that a pane of a project can show.
 //!
-//! TODO: A filter; and copying a telegram.
-//! A tab that can be dragged out into a window.
+//! TODO: A tab that can be dragged out into a window.
 
 mod fields;
+mod filter;
 mod keys;
+mod last_values;
 mod list;
 mod names;
 
@@ -28,17 +30,20 @@ use std::time::{Duration, SystemTime};
 
 use eframe::egui::{Button, CentralPanel, Context, Frame, Label, Panel, RadioButton, RichText, Ui, ViewportId};
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
-use zweidraehte_client::{BusError, CaptureMode, SecureCredentials};
+use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials};
 use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, Recording, capture_target};
 use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
 use crate::icons;
 use crate::language::texts;
+use crate::navigation::Item;
 use crate::theme::Palette;
 use fields::Fields;
+use filter::Filter;
 use keys::MonitorKeys;
-use list::List;
+use last_values::LastValues;
+use list::{Line, List, ListAction, entry_of};
 use names::Names;
 
 /// How long an interface in bus monitor mode may deliver nothing before the
@@ -67,8 +72,10 @@ pub struct Monitor {
     keys: MonitorKeys,
     capture: Capture,
     openings: Openings,
-    /// Whether every telegram was tried with the keys there are now.
-    is_opened: bool,
+    last_values: LastValues,
+    /// Whether every telegram was tried with the keys there are now, and its
+    /// value noted.
+    is_done: bool,
     /// How often the recording was cleared, for the views to notice.
     clears: u64,
 
@@ -84,6 +91,9 @@ pub struct Monitor {
 #[derive(Default)]
 pub struct MonitorView {
     list: List,
+    filter: Filter,
+    /// Whether the filter has looked at every telegram.
+    is_filtered: bool,
     shown: Option<Shown>,
     /// How the fields look, over all telegrams.
     layout: fields::FieldLayout,
@@ -121,13 +131,34 @@ impl Monitor {
         }
         if self.keys.update(project) {
             self.openings.restart();
+            self.last_values.restart();
         }
-        self.is_opened = self.openings.follow(self.capture.recording(), self.keys.ring(), OPENING_LIMIT);
+
+        let recording = self.capture.recording();
+        let is_opened = self.openings.follow(recording, self.keys.ring(), OPENING_LIMIT);
+        let has_values = self.last_values.follow(recording, &self.openings, OPENING_LIMIT);
+        self.is_done = is_opened && has_values;
+    }
+
+    /// The project that the names are from.
+    pub fn project(&self) -> Option<&Path> {
+        self.names.source()
     }
 
     #[cfg(test)]
     pub fn add_keyring(&mut self, file: &Path) {
         self.keys.ask_for_password(file.to_owned());
+    }
+
+    /// What was last sent to `group`, in the terms of the project that is in
+    /// front.
+    pub fn last_value(&self, group: GroupAddress) -> Option<String> {
+        self.last_values.get(group).map(|value| self.names.value(group, value))
+    }
+
+    /// Differs whenever a [`last_value`](Self::last_value) may.
+    pub fn values_revision(&self) -> (u64, u64) {
+        (self.last_values.revision(), self.names.revision())
     }
 
     pub fn is_running(&self) -> bool {
@@ -147,10 +178,7 @@ impl Monitor {
 
     /// The fields of entry `number`. `None` if it is no telegram, or gone.
     fn fields_of(&self, number: u64) -> Option<Shown> {
-        let recording = self.capture.recording();
-        let index = usize::try_from(number.checked_sub(recording.dropped())?).ok()?;
-
-        match &recording.get(index)?.event {
+        match &entry_of(self.capture.recording(), number)?.event {
             Event::Frame(telegram) => Some(Shown {
                 number,
                 fields: Fields::new(self.names.dissect(telegram, self.openings.get(number))),
@@ -200,22 +228,24 @@ impl Monitor {
     // Drawing
     // ================================================================================
 
-    /// Draw the monitor with what `view` shows of it.
-    pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) {
+    /// Draw the monitor with what `view` shows of it. Returns what to go to in
+    /// the project that the names are from.
+    pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) -> Option<Item> {
         self.was_drawn = true;
         self.is_in_sight.store(true, Ordering::Relaxed);
         let size = ui.available_size();
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.panel).inner_margin(8);
-        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces));
+        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, view, interfaces));
         // They are looked at again only when there is something to open.
         if !self.capture.recording().is_empty() {
             self.keys.show_problem(ui);
         }
         self.show_notice(ui);
         view.follow(self);
-        if !self.is_opened && !self.capture.recording().is_empty() {
+        let is_done = self.is_done && view.is_filtered;
+        if !is_done && !self.capture.recording().is_empty() {
             ui.ctx().request_repaint();
         }
 
@@ -231,12 +261,51 @@ impl Monitor {
             }
         });
 
-        CentralPanel::default().frame(details).show(ui, |ui| {
-            let list = view.list.show(ui, self.capture.recording(), &self.openings, &self.names);
-            let Some(number) = list else { return };
+        let action = CentralPanel::default()
+            .frame(details)
+            .show(ui, |ui| {
+                let rows = view.filter.rows(self.capture.recording());
 
-            view.shown = self.fields_of(number);
-        });
+                view.list.show(ui, &rows, &self.openings, &self.names)
+            })
+            .inner?;
+
+        match action {
+            // Also a click for the menu selects. That must not end what was
+            // selected or revealed in the same telegram.
+            ListAction::Select(number) if view.shown.as_ref().is_some_and(|shown| shown.number == number) => {}
+            ListAction::Select(number) => view.shown = self.fields_of(number),
+            ListAction::Filter(condition) => {
+                view.filter.add(condition);
+                view.list.restart();
+                ui.ctx().request_repaint();
+            }
+            ListAction::GoTo(item) => return Some(item),
+            ListAction::CopyText(number) => self.copy(ui, view, number, |shown| {
+                let entry = entry_of(self.capture.recording(), number);
+                let line = entry.map(|entry| {
+                    Line::new(entry, self.openings.get(number), &self.names).as_text(entry, &self.names) + "\n\n"
+                });
+
+                line.unwrap_or_default() + &shown.as_text(&self.names)
+            }),
+            ListAction::CopyOctets(number) => self.copy(ui, view, number, Fields::as_octets),
+        }
+
+        None
+    }
+
+    /// Copy what `text` makes of entry `number`. If that is the one whose
+    /// fields are shown, its keys are as hidden as they are there.
+    fn copy(&self, ui: &Ui, view: &MonitorView, number: u64, text: impl FnOnce(&Fields) -> String) {
+        let other = match &view.shown {
+            Some(shown) if shown.number == number => None,
+            _ => self.fields_of(number),
+        };
+
+        if let Some(shown) = other.as_ref().or(view.shown.as_ref()).filter(|shown| shown.number == number) {
+            ui.ctx().copy_text(text(&shown.fields));
+        }
     }
 
     /// Whether [`show_dialog`](Self::show_dialog) has something to ask.
@@ -264,7 +333,7 @@ impl Monitor {
         }
     }
 
-    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
+    fn show_bar(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) {
         let palette = Palette::from_ui(ui);
         let state = self.capture.state();
 
@@ -306,11 +375,15 @@ impl Monitor {
             if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
                 self.capture.clear();
                 self.openings.restart();
+                self.last_values.clear();
                 self.clears += 1;
             }
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
+            if view.filter.show(ui, self.capture.recording().len(), &self.names) {
+                view.list.restart();
+            }
 
             let state = match state {
                 CaptureState::Connecting => texts().monitor_connecting,
@@ -321,7 +394,7 @@ impl Monitor {
             };
             let recording = self.capture.recording();
             let count = (texts().monitor_count)(recording.len(), recording.dropped());
-            ui.label(RichText::new(format!("{state} · {count}")).color(palette.text_weak));
+            ui.add(Label::new(RichText::new(format!("{state} · {count}")).color(palette.text_weak)).extend());
         });
     }
 
@@ -388,6 +461,7 @@ impl MonitorView {
             self.list = List::default();
             self.shown = None;
         }
+        self.is_filtered = self.filter.follow(monitor);
 
         // The fields as they are called now, and with the keys there are now
         // once it is their turn. Those of a telegram that the recording has

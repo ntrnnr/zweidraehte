@@ -333,6 +333,13 @@ fn the_monitor_draws_in_both_themes() {
         harness.key_press(Key::Escape);
         harness.run();
 
+        type_filter(&mut harness, "write");
+        open_menu(&mut harness, "6");
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-menu-{name}.png"))).expect("the directory can be written to");
+        harness.key_press(Key::Escape);
+        harness.run();
+
         harness.get_by_role_and_label(Role::Tab, "house").click();
         harness.run();
         press(&mut harness, &(texts().view_named)(texts().buildings));
@@ -636,4 +643,253 @@ fn the_keys_of_the_project_stay_known_when_they_are_replaced() {
     harness.run_steps(3);
     harness.run();
     assert!((0..3).all(|index| !is_opened(&harness, index)), "{:?}", rows(&harness));
+}
+
+// ================================================================================
+// Filter, menu and last values
+// ================================================================================
+
+/// `A_GroupValue_Write` from 1.1.50, whose address begins like that of 1.1.5.
+fn from_another(value: u8) -> Event {
+    let octets = [0x29, 0x00, 0xBC, 0xE0, 0x11, 0x32, 0x0A, 0x03, 0x01, 0x00, 0x80 | value];
+
+    Event::Frame(Frame::new(octets, Some(BusMedium::Tp1)))
+}
+
+fn open_menu(harness: &mut Harness<'_, App>, number: &str) {
+    let start = start_of_entry(harness, number).expect("the entry is in sight") + egui::vec2(20.0, 0.0);
+    harness.run_steps(40);
+    harness.hover_at(start);
+    for pressed in [true, false] {
+        harness.event(egui::Event::PointerButton {
+            pos: start,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+    harness.run();
+}
+
+fn choose_in_menu(harness: &mut Harness<'_, App>, number: &str, choice: &str) {
+    open_menu(harness, number);
+    harness.get_by_label_contains(choice).click();
+    harness.run();
+}
+
+/// What the last frame put on the clipboard.
+fn copied(harness: &Harness<'_, App>) -> Option<String> {
+    let commands = &harness.output().platform_output.commands;
+
+    commands.iter().find_map(|command| match command {
+        egui::OutputCommand::CopyText(text) => Some(text.clone()),
+        _ => None,
+    })
+}
+
+fn copy(harness: &mut Harness<'_, App>, number: &str, choice: &str) -> String {
+    open_menu(harness, number);
+    harness.get_by_label_contains(choice).click();
+
+    let text = (0..5).find_map(|_| {
+        harness.step();
+        copied(harness)
+    });
+    harness.run();
+
+    text.expect("something was copied")
+}
+
+fn type_filter(harness: &mut Harness<'_, App>, words: &str) {
+    harness.get_by_role_and_label(Role::TextInput, texts().filter).click();
+    harness.run();
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text(words.into()));
+    harness.run_steps(3);
+    harness.run();
+}
+
+#[test]
+fn a_filter_wants_every_word_and_goes_on_with_what_comes_in() {
+    let mut harness =
+        monitor(Theme::Light, [switch(1), raw(&[0xCC]), from_another(1), Event::FramesLost(Some(3)), switch(0)]);
+
+    // A number that only the time or the number of the entry may have.
+    type_filter(&mut harness, "groupvalue 1.1.5");
+    assert_eq!(rows(&harness).len(), 3);
+    harness.get_by_label("3 of 5");
+    type_filter(&mut harness, "GROUPVALUE 1.1.50");
+    assert_eq!(rows(&harness), ["3 1.1.50 1/2/3 A_GroupValue_Write 01"]);
+
+    record(&mut harness, [switch(1), from_another(0)]);
+    assert_eq!(rows(&harness).len(), 2);
+    assert_eq!(rows(&harness)[1], "7 1.1.50 1/2/3 A_GroupValue_Write 00");
+
+    type_filter(&mut harness, "nothing");
+    harness.get_by_label("No row matches the filter.");
+
+    // What happened to the connection can be found as well.
+    type_filter(&mut harness, "lost");
+    assert_eq!(rows(&harness), ["4 Telegrams lost 3 telegrams"]);
+}
+
+#[test]
+fn the_menu_shows_only_what_is_like_a_telegram() {
+    let mut harness = monitor(Theme::Light, [switch(1), raw(&[0xCC]), from_another(1), switch(0)]);
+
+    choose_in_menu(&mut harness, "1", "Only 1.1.5");
+    let of_device = ["1 1.1.5 1/2/3 A_GroupValue_Write 01", "4 1.1.5 1/2/3 A_GroupValue_Write 00"];
+    assert_eq!(rows(&harness), of_device, "and not those of 1.1.50");
+
+    // The arrow keys go from one row to the next, whatever is between them.
+    click_entry(&mut harness, "1");
+    harness.key_press(Key::ArrowDown);
+    harness.run();
+    field(&harness, "cEMI");
+    let selected =
+        harness.query_all_by_role(Role::Row).find(|row| row.accesskit_node().toggled() == Some(Toggled::True));
+    let selected = selected.and_then(|row| row.accesskit_node().label()).expect("a row is selected");
+    assert!(selected.starts_with("4 "), "{selected}");
+
+    // The button in the bar removes the condition.
+    harness.get_by_label_contains(&format!("1.1.5  {}", icons::CLOSE)).click();
+    harness.run();
+    assert_eq!(rows(&harness).len(), 4);
+
+    choose_in_menu(&mut harness, "4", "Only A_GroupValue_Write");
+    assert_eq!(rows(&harness).len(), 3);
+    choose_in_menu(&mut harness, "3", "Only 1.1.50");
+    assert_eq!(rows(&harness), ["3 1.1.50 1/2/3 A_GroupValue_Write 01"]);
+}
+
+/// Rows are dropped in front of those that pass, which keep their place.
+#[test]
+fn filtered_rows_follow_the_end_while_others_are_dropped() {
+    let mut harness = window(Theme::Light, None);
+    harness.state_mut().monitor_mut().limit(200);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    type_filter(&mut harness, "1.1.50");
+    record(&mut harness, (0..200).map(|index| if index % 2 == 0 { switch(0) } else { from_another(0) }));
+    harness.get_by_label("100 of 200");
+    assert!(rows(&harness).last().expect("there are rows").starts_with("200 "));
+
+    record(&mut harness, (0..100).map(|_| from_another(1)));
+    harness.get_by_label("150 of 200");
+    assert!(rows(&harness).last().expect("there are rows").starts_with("300 "));
+
+    harness.get_by_label_contains("Clear").click();
+    harness.run();
+    harness.get_by_label("Nothing recorded yet");
+    record(&mut harness, [from_another(1)]);
+    assert_eq!(rows(&harness).len(), 1);
+}
+
+#[test]
+fn a_telegram_leads_to_its_device_and_group_address() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [kitchen_light(&[0x81]), switch(1)]);
+
+    // Nobody knows where these are.
+    open_menu(&mut harness, "2");
+    assert!(harness.query_by_label_contains("Go to").is_none());
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    choose_in_menu(&mut harness, "1", "Go to 1.1.10 Kitchen button");
+    // The buildings have it as well, so there is no need for another view.
+    harness.get_by_label("View: Buildings");
+    let is_selected = |item: &egui_kittest::Node<'_>| {
+        let node = item.accesskit_node();
+        node.toggled() == Some(Toggled::True) && node.label().is_some_and(|label| label == "1.1.10 Kitchen button")
+    };
+    assert!(harness.query_all_by_role(Role::TreeItem).any(|item| is_selected(&item)));
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    choose_in_menu(&mut harness, "1", "Go to 1/0/1 Kitchen light");
+    harness.get_by_label("View: Group addresses");
+}
+
+#[test]
+fn a_pane_with_the_monitor_shows_what_it_leads_to_in_another() {
+    let project = house(0);
+    let mut harness = window(Theme::Light, Some(&project));
+    show_in_pane(&mut harness);
+    record(&mut harness, [kitchen_light(&[0x81])]);
+
+    choose_in_menu(&mut harness, "1", "Go to 1.1.10 Kitchen button");
+    harness.get_by_label("View: Monitor");
+    harness.get_by_label("View: Topology");
+}
+
+#[test]
+fn a_telegram_is_copied_with_its_names_and_without_its_keys() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    // `A_Key_Write` in the clear.
+    let plain = [0x29, 0x00, 0xB0, 0x60, 0x11, 0x05, 0x11, 0x64, 0x06, 0x03, 0xD3, 0x02, 0xDE, 0xAD, 0xBE, 0xEF];
+    record(&mut harness, [kitchen_light(&[0x81]), Event::Frame(Frame::new(plain, Some(BusMedium::Tp1)))]);
+
+    let text = copy(&mut harness, "1", "Copy as text");
+    let first = text.lines().next().expect("there is a line");
+    assert!(first.ends_with("1.1.10 Kitchen button  1/0/1 Kitchen light  A_GroupValue_Write  On"), "{first}");
+    assert!(text.contains("  Source: 1.1.10 Kitchen button\n"), "{text}");
+    assert_eq!(copy(&mut harness, "1", "Copy as hexadecimal"), "29 00 BC E0 11 0A 08 01 01 00 81");
+
+    let hidden = "29 00 B0 60 11 05 11 64 06 03 D3 02 •• •• •• ••";
+    assert_eq!(copy(&mut harness, "2", "Copy as hexadecimal"), hidden);
+    let text = copy(&mut harness, "2", "Copy as text");
+    assert!(!text.contains("DE") && !text.contains("DEADBEEF"), "{text}");
+    harness.get_by_label_contains("Show keys").click();
+    harness.run();
+    assert!(copy(&mut harness, "2", "Copy as hexadecimal").ends_with(ACCESS_KEY));
+
+    // The keys that copy a text anywhere else.
+    click_entry(&mut harness, "1");
+    harness.event(egui::Event::Copy);
+    harness.step();
+    assert!(copied(&harness).is_some_and(|text| text.contains("Kitchen light")));
+}
+
+#[test]
+fn the_group_addresses_have_their_last_value() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [
+        kitchen_light(&[0x81]),
+        kitchen_light(&[0x80]),
+        kitchen_light(&[0x81]),
+        // Damaged, so its value counts for nothing.
+        raw(&[0xBC, 0x11, 0x0A, 0x08, 0x01, 0xE1, 0x00, 0x80, 0x00]),
+    ]);
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    let row = |harness: &Harness<'_, App>| {
+        let mut rows = harness.query_all_by_role(Role::Row).filter_map(|row| row.accesskit_node().label());
+
+        rows.find(|row| row.starts_with("1/0/1 ")).expect("the net is in sight")
+    };
+    if harness.query_by_label("View: Group addresses").is_none() {
+        press(&mut harness, "View: Buildings");
+        harness.get_all_by_label_contains("Group addresses").last().expect("the menu is open").click();
+        harness.run();
+    }
+    assert!(row(&harness).ends_with(" On"), "{}", row(&harness));
+
+    record(&mut harness, [kitchen_light(&[0x80])]);
+    assert!(row(&harness).ends_with(" Off"), "{}", row(&harness));
+
+    // An edit makes the table anew, and the values are still there.
+    let net = "kitchen_light".parse().expect("literal is an identifier");
+    harness.state_mut().editor_mut().rename_net(&net, "Ceiling").expect("the net can be renamed");
+    harness.run();
+    harness.run_steps(3);
+    assert!(row(&harness).contains("Ceiling") && row(&harness).ends_with(" Off"), "{}", row(&harness));
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run();
+    harness.get_by_label_contains("Clear").click();
+    harness.run();
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    assert!(!row(&harness).ends_with(" Off"), "{}", row(&harness));
 }

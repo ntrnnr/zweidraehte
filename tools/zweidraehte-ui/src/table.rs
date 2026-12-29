@@ -108,6 +108,8 @@ pub struct Table<K> {
     has_switch: bool,
     /// What stands there while the table has no rows.
     empty_note: Option<String>,
+    /// What the cells were last [filled](Self::fill) with.
+    filled: Option<(u64, u64)>,
 
     /// The revision of the choices that are drawn, and the one the grid was
     /// last laid out anew for. They part when the user drags a column here,
@@ -148,6 +150,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
             reveal: false,
             has_switch: false,
             empty_note: None,
+            filled: None,
             followed: 0,
             laid_out: 0,
             menu_column: 0,
@@ -164,6 +167,26 @@ impl<K: Clone + Eq + Hash> Table<K> {
     pub fn with_switch(mut self) -> Self {
         self.has_switch = true;
         self
+    }
+
+    /// Fill `column` with what `cell` returns for each row. That is for what
+    /// changes all the time and is not in the project, for which the table
+    /// would be made anew. It does nothing as long as `revision` is the same.
+    pub fn fill(&mut self, column: &str, revision: (u64, u64), cell: impl Fn(&K) -> Cell) {
+        if self.filled.replace(revision) == Some(revision) {
+            return;
+        }
+        let Some(column) = self.columns.iter().position(|known| known.id == column) else { return };
+
+        let mut is_changed = false;
+        for row in &mut self.rows {
+            let cell = cell(&row.key);
+            is_changed |= cell.text != row.cells[column].text;
+            row.cells[column] = cell;
+        }
+        if is_changed && (self.sort_column == column || !self.filter.is_empty()) {
+            self.shown = None;
+        }
     }
 
     /// Say `note` while there is no row, where that takes explaining.

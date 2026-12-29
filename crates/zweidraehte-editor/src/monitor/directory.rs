@@ -6,7 +6,7 @@ use std::fmt::Write;
 use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{DecodedValue, Undecoded, Value, ValuePart, Values};
 use zweidraehte_ets_files::vocabulary::{Content, DatapointTypes, DecodedPart, Format};
-use zweidraehte_project::{AuthoredProject, Labels};
+use zweidraehte_project::{AuthoredProject, Labels, NetId, ProjectDeviceId};
 
 /// The names of a project by their addresses, and how to read the values of
 /// its group addresses.
@@ -15,12 +15,20 @@ use zweidraehte_project::{AuthoredProject, Labels};
 /// address it shows with every frame.
 #[derive(Debug, Clone, Default)]
 pub struct Directory {
-    devices: BTreeMap<IndividualAddress, String>,
+    devices: BTreeMap<IndividualAddress, KnownDevice>,
     nets: BTreeMap<GroupAddress, KnownNet>,
 }
 
 #[derive(Debug, Clone)]
+struct KnownDevice {
+    name: String,
+    /// `None` for a sender from outside of the project.
+    id: Option<ProjectDeviceId>,
+}
+
+#[derive(Debug, Clone)]
 struct KnownNet {
+    id: NetId,
     name: String,
     /// The datapoint type, and how to read it. `None` where the project names
     /// no type, or nobody knows it. It is not guessed from the length of a
@@ -37,7 +45,7 @@ impl Directory {
         let mut devices = BTreeMap::new();
 
         for sender in project.external_senders.values() {
-            devices.insert(sender.address, sender.id.clone());
+            devices.insert(sender.address, KnownDevice { name: sender.id.clone(), id: None });
         }
 
         // A device that is left out may have the address of the one that
@@ -45,6 +53,7 @@ impl Directory {
         let (active, inactive): (Vec<_>, Vec<_>) = project.devices.values().partition(|device| device.active);
         for device in inactive.into_iter().chain(active) {
             let name = name_of(&device.labels, device.id.as_str());
+            let known = |name| KnownDevice { name, id: Some(device.id.clone()) };
 
             // Computers send with the address of the tunnel they use. The first
             // additional address is that of tunnel 1.
@@ -58,17 +67,18 @@ impl Directory {
                     Some(tunnel) => format!("{name}: {tunnel}"),
                     None => name.to_owned(),
                 };
-                devices.insert(*address, tunnel);
+                devices.insert(*address, known(tunnel));
             }
 
             if let Some(address) = device.address {
-                devices.insert(address, name.to_owned());
+                devices.insert(address, known(name.to_owned()));
             }
         }
 
         let nets = project.nets.values().map(|net| {
             let format = |id: &String| Some((id.clone(), types?.find(id)?.format.clone()?));
             let known = KnownNet {
+                id: net.id.clone(),
                 name: name_of(&net.labels, net.id.as_str()).to_owned(),
                 data_type: net.dpt.as_ref().and_then(format),
             };
@@ -81,11 +91,20 @@ impl Directory {
 
     /// The device with `address`, or the one that has a tunnel with it.
     pub fn device_name(&self, address: IndividualAddress) -> Option<&str> {
-        self.devices.get(&address).map(String::as_str)
+        self.devices.get(&address).map(|device| device.name.as_str())
+    }
+
+    /// The same device in the project, unless it is no part of that.
+    pub fn device_id(&self, address: IndividualAddress) -> Option<&ProjectDeviceId> {
+        self.devices.get(&address)?.id.as_ref()
     }
 
     pub fn group_name(&self, address: GroupAddress) -> Option<&str> {
         self.nets.get(&address).map(|net| net.name.as_str())
+    }
+
+    pub fn net_id(&self, address: GroupAddress) -> Option<&NetId> {
+        self.nets.get(&address).map(|net| &net.id)
     }
 }
 
@@ -205,6 +224,13 @@ area 1 bench {{
         ] {
             assert_eq!(directory.device_name(IndividualAddress::new(1, 1, device)), name, "1.1.{device}");
         }
+
+        let id = |device| directory.device_id(IndividualAddress::new(1, 1, device)).map(|id| id.as_str());
+        assert_eq!(id(10), Some("button"));
+        assert_eq!(id(4), Some("router"), "a tunnel belongs to its device");
+        assert_eq!(id(250), None, "it is not in the project");
+        let light = directory.net_id(GroupAddress::from_three_level(1, 0, 1));
+        assert_eq!(light.map(|id| id.as_str()), Some("light"));
 
         let group = |sub| directory.group_name(GroupAddress::from_three_level(1, 0, sub)).map(str::to_owned);
         assert_eq!(group(1).as_deref(), Some("Hall light"));

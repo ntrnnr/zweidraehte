@@ -6,18 +6,25 @@
 //! This is no [`Table`](crate::table::Table): that one sorts and filters copies
 //! of its rows, all of them each time one is added.
 
+use std::borrow::Cow;
+
 use chrono::{DateTime, Local};
+use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
-    Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, RichText, Sense, Ui, WidgetInfo, accesskit,
+    self, Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Popup, PopupAnchor, PopupKind, RichText,
+    Sense, SetOpenCommand, Ui, WidgetInfo, accesskit,
 };
 use egui_extras::{Column, TableBuilder};
-use zweidraehte_dissect::{Destination, Opening, Severity, Value};
+use zweidraehte_client::IndividualAddress;
+use zweidraehte_dissect::{Destination, Dissection, Opening, Severity};
 use zweidraehte_editor::error_message;
 use zweidraehte_editor::monitor::{Entry, Event, Openings, Recording};
 
-use super::names::Names;
+use super::filter::{Condition, Rows};
+use super::names::{Names, octets_of};
 use crate::icons;
 use crate::language::texts;
+use crate::navigation::Item;
 use crate::theme::{Palette, strong};
 
 const ROW_HEIGHT: f32 = 22.0;
@@ -34,6 +41,9 @@ pub struct List {
     /// also where there is a long recording already.
     has_started: bool,
     scroll: Scroll,
+    /// The entry that the menu was opened on. The row may be gone from there
+    /// while telegrams come in.
+    menu: u64,
 }
 
 /// Where the list was scrolled to in the last frame.
@@ -50,27 +60,49 @@ impl Default for Scroll {
     }
 }
 
-/// What a row says.
-struct Row {
-    cells: [String; 6],
+/// What an entry says in one line.
+pub struct Line {
+    pub source: Option<IndividualAddress>,
+    pub destination: Option<Destination>,
+    pub service: Cow<'static, str>,
+    value: String,
+    is_secured: bool,
     /// How bad what it tells is; `None` for an ordinary telegram.
     severity: Option<Severity>,
 }
 
+/// What the user wants with an entry, which goes by its number.
+pub enum ListAction {
+    Select(u64),
+    /// Show only what is like this.
+    Filter(Condition),
+    /// Go to a device or a group address in the project.
+    GoTo(Item),
+    CopyText(u64),
+    CopyOctets(u64),
+}
+
 impl List {
-    /// Draw the entries of `recording`, and return the number of the one that
-    /// was just selected.
+    /// Go to the end, or to what is selected, as there are other rows.
+    pub fn restart(&mut self) {
+        self.has_started = false;
+        self.reveal = true;
+    }
+
+    /// Draw `rows`, and return what the user did with them.
     ///
     /// The list follows its end until it is scrolled up, and again once it is
     /// scrolled down to the end.
-    pub fn show(&mut self, ui: &mut Ui, recording: &Recording, openings: &Openings, names: &Names) -> Option<u64> {
-        if recording.is_empty() {
-            ui.centered_and_justified(|ui| ui.weak(texts().monitor_empty));
+    pub fn show(&mut self, ui: &mut Ui, rows: &Rows<'_>, openings: &Openings, names: &Names) -> Option<ListAction> {
+        if rows.len() == 0 {
+            let is_filtered = !rows.recording.is_empty();
+            let note = if is_filtered { texts().no_row_matches } else { texts().monitor_empty };
+            ui.centered_and_justified(|ui| ui.weak(note));
             return None;
         }
 
         let focus = ui.scope_id().with("telegrams");
-        let from_keys = self.handle_keys(ui, focus, recording);
+        let from_keys = self.handle_keys(ui, focus, rows);
 
         let mut table = TableBuilder::new(ui)
             .id_salt("telegrams")
@@ -89,16 +121,18 @@ impl List {
         table = table.column(Column::remainder().at_least(80.0).clip(true));
 
         if std::mem::take(&mut self.reveal)
-            && let Some(index) = self.selected.and_then(|number| index_of(recording, number))
+            && let Some(index) = self.selected.and_then(|number| rows.find(number).ok())
         {
+            self.has_started = true;
             table = table.scroll_to_row(index, None);
         } else if !std::mem::replace(&mut self.has_started, true) {
-            table = table.scroll_to_row(recording.len() - 1, Some(Align::BOTTOM));
-        } else if let Some(offset) = self.scroll.offset_after(recording.dropped()) {
+            table = table.scroll_to_row(rows.len() - 1, Some(Align::BOTTOM));
+        } else if let Some(offset) = self.scroll.offset_after(rows.dropped()) {
             table = table.vertical_scroll_offset(offset);
         }
 
         let mut clicked = None;
+        let mut opens_menu = false;
         let table = table.header(ROW_HEIGHT, |mut header| {
             for title in [
                 texts().monitor_number,
@@ -117,20 +151,33 @@ impl List {
         let shown = table.body(|mut body| {
             let palette = Palette::from_ui(body.ui_mut());
 
-            body.rows(ROW_HEIGHT, recording.len(), |mut drawn| {
+            body.rows(ROW_HEIGHT, rows.len(), |mut drawn| {
                 let index = drawn.index();
-                let number = recording.dropped() + index as u64;
-                let entry = recording.get(index).expect("the table has a row for each entry");
-                let row = describe(number, entry, openings.get(number), names);
+                let number = rows.number(index);
+                let entry = entry_of(rows.recording, number).expect("a dropped entry has no row");
+                let line = Line::new(entry, openings.get(number), names);
                 let is_selected = self.selected == Some(number);
                 drawn.set_selected(is_selected);
 
-                let colour = match row.severity {
+                let colour = match line.severity {
                     Some(Severity::Error) => palette.error,
                     Some(Severity::Warning) => palette.warning,
                     _ => palette.text,
                 };
-                for cell in &row.cells {
+                // Otherwise one that was decrypted would look like any other.
+                let service = match line.is_secured {
+                    true => format!("{} {}", icons::SECURITY, line.service),
+                    false => line.service.to_string(),
+                };
+                let cells = [
+                    (number + 1).to_string(),
+                    time_of(entry),
+                    line.source_text(names),
+                    line.destination_text(names),
+                    service,
+                    line.value,
+                ];
+                for cell in &cells {
                     drawn.col(|ui| {
                         ui.add(Label::new(RichText::new(cell).color(colour)).truncate());
                     });
@@ -138,13 +185,13 @@ impl List {
 
                 let response = drawn.response();
                 response.widget_info(|| {
-                    let texts: Vec<&str> =
-                        row.cells.iter().map(String::as_str).filter(|text| !text.is_empty()).collect();
+                    let texts: Vec<&str> = cells.iter().map(String::as_str).filter(|text| !text.is_empty()).collect();
 
                     WidgetInfo::selected(accesskit::Role::Row, true, is_selected, texts.join(" "))
                 });
-                if response.clicked() {
+                if response.clicked() || response.secondary_clicked() {
                     clicked = Some(number);
+                    opens_menu = response.secondary_clicked();
                 }
             });
         });
@@ -152,20 +199,90 @@ impl List {
         self.scroll = Scroll {
             offset: shown.state.clamped_offset().y,
             is_at_end: shown.state.clamped_offset().y + shown.inner_rect.height() >= shown.content_size.y - NEAR_END,
-            dropped: recording.dropped(),
+            dropped: rows.dropped(),
         };
 
-        if clicked.is_some() {
+        if let Some(number) = clicked {
             self.selected = clicked;
+            if opens_menu {
+                self.menu = number;
+            }
             ui.memory_mut(|memory| memory.request_focus(focus));
         }
+        let from_menu = self.show_menu(ui, opens_menu, rows.recording, openings, names);
 
-        clicked.or(from_keys)
+        clicked.map(ListAction::Select).or(from_menu).or(from_keys)
+    }
+
+    /// The menu of a telegram on the other mouse button.
+    fn show_menu(
+        &self,
+        ui: &Ui,
+        opens: bool,
+        recording: &Recording,
+        openings: &Openings,
+        names: &Names,
+    ) -> Option<ListAction> {
+        let number = self.menu;
+        let entry = entry_of(recording, number).filter(|entry| matches!(entry.event, Event::Frame(_)))?;
+        let mut chosen = None;
+
+        // It is not that of the row, which moves on or is dropped.
+        Popup::new(ui.scope_id().with("menu"), ui.ctx().clone(), PopupAnchor::PointerFixed, ui.layer_id())
+            .kind(PopupKind::Menu)
+            .layout(Layout::top_down_justified(Align::Min))
+            .style(menu_style)
+            .open_memory(opens.then_some(SetOpenCommand::Bool(true)))
+            .show(|ui| {
+                let line = Line::new(entry, openings.get(number), names);
+                let source = line.source.map(Condition::Device);
+                let destination = match line.destination {
+                    Some(Destination::Individual(address)) => Some(Condition::Device(address)),
+                    Some(Destination::Group(address)) => Some(Condition::Group(address)),
+                    _ => None,
+                };
+                let ends: Vec<Condition> = source.into_iter().chain(destination).collect();
+
+                let mut has_places = false;
+                for end in &ends {
+                    let item = match end {
+                        Condition::Device(address) => names.device(*address),
+                        Condition::Group(address) => names.net(*address),
+                        Condition::Service(_) => None,
+                    };
+                    let Some(item) = item else { continue };
+
+                    has_places = true;
+                    if ui.button((texts().monitor_go_to)(&end.label(names))).clicked() {
+                        chosen = Some(ListAction::GoTo(item));
+                    }
+                }
+                if has_places {
+                    ui.separator();
+                }
+
+                for condition in ends.into_iter().chain([Condition::Service(line.service.into_owned())]) {
+                    if ui.button((texts().monitor_only)(&condition.label(names))).clicked() {
+                        chosen = Some(ListAction::Filter(condition));
+                    }
+                }
+                ui.separator();
+
+                if ui.button(format!("{} {}", icons::COPY, texts().monitor_copy_text)).clicked() {
+                    chosen = Some(ListAction::CopyText(number));
+                }
+                if ui.button(format!("{} {}", icons::COPY, texts().monitor_copy_octets)).clicked() {
+                    chosen = Some(ListAction::CopyOctets(number));
+                }
+            });
+
+        chosen
     }
 
     /// The arrow keys go on from the row that is selected; Home and End go to
-    /// the first and the last one.
-    fn handle_keys(&mut self, ui: &mut Ui, focus: Id, recording: &Recording) -> Option<u64> {
+    /// the first and the last one. What copies a text elsewhere copies the
+    /// telegram.
+    fn handle_keys(&mut self, ui: &mut Ui, focus: Id, rows: &Rows<'_>) -> Option<ListAction> {
         ui.interact(ui.max_rect(), focus, Sense::focusable_noninteractive());
 
         if !ui.memory(|memory| memory.has_focus(focus)) {
@@ -177,26 +294,33 @@ impl List {
         ui.memory_mut(|memory| memory.set_focus_lock_filter(focus, arrows));
 
         let pressed = |key| ui.input(|input| input.modifiers.matches_exact(Modifiers::NONE) && input.key_pressed(key));
-        let first = recording.dropped();
-        let last = first + recording.len() as u64 - 1;
-        // One that is gone by now was before the first.
-        let current = self.selected?.max(first);
+        let last = rows.len() - 1;
+        let selected = self.selected?;
+        if ui.input(|input| input.events.contains(&egui::Event::Copy)) {
+            return Some(ListAction::CopyText(selected));
+        }
 
-        let number = if pressed(Key::ArrowDown) {
-            (current + 1).min(last)
+        // One that is not shown any more was between two others.
+        let (above, below) = match rows.find(selected) {
+            Ok(row) => (row.saturating_sub(1), row + 1),
+            Err(row) => (row.saturating_sub(1), row),
+        };
+        let row = if pressed(Key::ArrowDown) {
+            below.min(last)
         } else if pressed(Key::ArrowUp) {
-            current.saturating_sub(1).max(first)
+            above
         } else if pressed(Key::Home) {
-            first
+            0
         } else if pressed(Key::End) {
             last
         } else {
             return None;
         };
 
+        let number = rows.number(row);
         self.selected = Some(number);
         self.reveal = true;
-        Some(number)
+        Some(ListAction::Select(number))
     }
 }
 
@@ -211,56 +335,94 @@ impl Scroll {
     }
 }
 
-fn index_of(recording: &Recording, number: u64) -> Option<usize> {
-    usize::try_from(number.checked_sub(recording.dropped())?).ok()
+/// Entry `number`, unless the recording has dropped it.
+pub fn entry_of(recording: &Recording, number: u64) -> Option<&Entry> {
+    recording.get(usize::try_from(number.checked_sub(recording.dropped())?).ok()?)
 }
 
-/// The cells of entry `number`: number, time, source, destination, service and
-/// value.
-fn describe(number: u64, entry: &Entry, opening: Option<&Opening>, names: &Names) -> Row {
-    let number = (number + 1).to_string();
-    let time = DateTime::<Local>::from(entry.time).format("%H:%M:%S%.3f").to_string();
-    let nobody = || (String::new(), String::new());
+impl Line {
+    pub fn new(entry: &Entry, opening: Option<&Opening>, names: &Names) -> Self {
+        let line = |service: &str, value, severity| Self {
+            source: None,
+            destination: None,
+            service: service.to_owned().into(),
+            value,
+            is_secured: false,
+            severity,
+        };
 
-    let ((source, destination), service, value, severity) = match &entry.event {
-        Event::Frame(telegram) => {
-            let dissection = names.dissect(telegram, opening);
-            let summary = dissection.summary;
-            let source = summary.source.map(|address| names.individual(address)).unwrap_or_default();
-            let destination =
-                summary.destination.map(|destination| describe_destination(destination, names)).unwrap_or_default();
+        match &entry.event {
+            Event::Frame(telegram) => {
+                let Dissection { summary, findings, .. } = names.dissect(telegram, opening);
 
-            // What is wrong with a telegram matters more than its value, which
-            // then may be wrong as well.
-            let worst = dissection.findings.iter().max_by_key(|finding| finding.kind.severity());
-            let worst = worst.filter(|finding| finding.kind.severity() > Severity::Note);
-            let value = match worst {
-                Some(finding) => (texts().finding)(&finding.kind),
-                None => summary.value_text.or(summary.value.as_ref().map(describe_value)).unwrap_or_default(),
-            };
+                // What is wrong with a telegram matters more than its value,
+                // which then may be wrong as well.
+                let worst = findings.iter().max_by_key(|finding| finding.kind.severity());
+                let worst = worst.filter(|finding| finding.kind.severity() > Severity::Note);
+                let value = match worst {
+                    Some(finding) => (texts().finding)(&finding.kind),
+                    None => summary.value_text.or(summary.value.as_ref().map(octets_of)).unwrap_or_default(),
+                };
 
-            // Otherwise one that was decrypted would look like any other.
-            let service = match summary.is_secured {
-                true => format!("{} {}", icons::SECURITY, summary.service),
-                false => summary.service.into_owned(),
-            };
+                Self {
+                    source: summary.source,
+                    destination: summary.destination,
+                    service: summary.service,
+                    value,
+                    is_secured: summary.is_secured,
+                    severity: worst.map(|finding| finding.kind.severity()),
+                }
+            }
+            Event::Connected(source) => line(texts().monitor_connected, source.interface.clone(), None),
+            Event::FramesLost(count) => {
+                let count = count.map(texts().monitor_lost_count).unwrap_or_default();
 
-            ((source, destination), service, value, worst.map(|finding| finding.kind.severity()))
+                line(texts().monitor_lost, count, Some(Severity::Error))
+            }
+            Event::Disconnected(error) => {
+                line(texts().monitor_disconnected, error_message(&**error), Some(Severity::Error))
+            }
+            // One that was added since is at least not hidden.
+            other => line(&format!("{other:?}"), String::new(), None),
         }
-        Event::Connected(source) => (nobody(), texts().monitor_connected.to_owned(), source.interface.clone(), None),
-        Event::FramesLost(count) => {
-            let count = count.map(texts().monitor_lost_count).unwrap_or_default();
+    }
 
-            (nobody(), texts().monitor_lost.to_owned(), count, Some(Severity::Error))
-        }
-        Event::Disconnected(error) => {
-            (nobody(), texts().monitor_disconnected.to_owned(), error_message(&**error), Some(Severity::Error))
-        }
-        // One that was added since is at least not hidden.
-        other => (nobody(), format!("{other:?}"), String::new(), None),
-    };
+    fn source_text(&self, names: &Names) -> String {
+        self.source.map(|address| names.individual(address)).unwrap_or_default()
+    }
 
-    Row { cells: [number, time, source, destination, service, value], severity }
+    fn destination_text(&self, names: &Names) -> String {
+        self.destination.map(|destination| describe_destination(destination, names)).unwrap_or_default()
+    }
+
+    /// Whether each of `words`, in small letters, is in one of the columns.
+    /// The number and the time do not count: they have about any number in them.
+    pub fn has_all(&self, words: &[&str], names: &Names) -> bool {
+        if words.is_empty() {
+            return true;
+        }
+        let cells = [&self.source_text(names), &self.destination_text(names), &*self.service, &self.value]
+            .map(|cell| cell.to_lowercase());
+
+        words.iter().all(|word| cells.iter().any(|cell| cell.contains(word)))
+    }
+
+    /// Everything in one line, as it is copied.
+    pub fn as_text(&self, entry: &Entry, names: &Names) -> String {
+        let cells = [
+            time_of(entry),
+            self.source_text(names),
+            self.destination_text(names),
+            self.service.to_string(),
+            self.value.clone(),
+        ];
+
+        cells.into_iter().filter(|cell| !cell.is_empty()).collect::<Vec<_>>().join("  ")
+    }
+}
+
+fn time_of(entry: &Entry) -> String {
+    DateTime::<Local>::from(entry.time).format("%H:%M:%S%.3f").to_string()
 }
 
 fn describe_destination(destination: Destination, names: &Names) -> String {
@@ -271,15 +433,6 @@ fn describe_destination(destination: Destination, names: &Names) -> String {
         Destination::SystemBroadcast => texts().monitor_system_broadcast.to_owned(),
         Destination::PollGroup(group) => (texts().monitor_poll_group)(group),
         Destination::Zone(zone) => (texts().monitor_zone)(zone),
-        _ => String::new(),
-    }
-}
-
-/// The octets of a value. What they mean takes a datapoint type.
-fn describe_value(value: &Value) -> String {
-    match value {
-        Value::Short(value) => format!("{value:02X}"),
-        Value::Octets(octets) => octets.iter().map(|octet| format!("{octet:02X}")).collect::<Vec<_>>().join(" "),
         _ => String::new(),
     }
 }

@@ -99,6 +99,37 @@ impl Fields {
         });
     }
 
+    /// All fields with what is wrong, as they are shown.
+    pub fn as_text(&self, names: &Names) -> String {
+        let mut rows = Vec::new();
+        collect(&self.dissection.layers, &mut Vec::new(), &|_| true, &mut rows);
+
+        let findings = self.dissection.findings.iter().map(|finding| (texts().finding)(&finding.kind));
+        let fields = rows.into_iter().map(|row| {
+            let indent = "  ".repeat(row.path.len() - 1);
+            let bits = self.dissection.shown_bits(row.field).map(|bits| format!("{bits}  ")).unwrap_or_default();
+
+            match self.value_of(row.field, names) {
+                Some(value) => format!("{indent}{bits}{}: {value}", row.field.label),
+                None => format!("{indent}{bits}{}", row.field.label),
+            }
+        });
+
+        findings.chain(fields).collect::<Vec<_>>().join("\n")
+    }
+
+    /// The octets of the frame. A key is as hidden in them as it is on the
+    /// screen: what is copied is often sent to somebody else.
+    pub fn as_octets(&self) -> String {
+        let Some(frame) = self.dissection.sources.first() else { return String::new() };
+        let is_hidden =
+            |at: usize| !self.reveals_keys && self.hidden[0].iter().any(|hidden| hidden.contains(&(at as u32)));
+        let octets = frame.octets.iter().enumerate();
+        let octets = octets.map(|(at, octet)| if is_hidden(at) { "••".to_owned() } else { format!("{octet:02X}") });
+
+        octets.collect::<Vec<_>>().join(" ")
+    }
+
     fn show_octets(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
         let sources = &self.dissection.sources;
         if sources.len() > 1 {
@@ -242,20 +273,25 @@ impl Fields {
             text.append(&format!("{bits}  "), 0.0, TextFormat::simple(font, palette.text_weak));
         }
 
-        if field.value == FieldValue::None {
-            text.append(&field.label, 0.0, TextFormat::simple(body, palette.text));
-        } else {
+        if let Some(value) = self.value_of(field, names) {
             text.append(&format!("{}: ", field.label), 0.0, TextFormat::simple(body.clone(), palette.text_weak));
-            let value = match field.value {
-                FieldValue::Individual(address) => names.individual(address),
-                FieldValue::Group(address) => names.group(address),
-                _ if self.reveals_keys => field.revealed_value().to_string(),
-                _ => field.shown_value().to_string(),
-            };
             text.append(&value, 0.0, TextFormat::simple(body, palette.text));
+        } else {
+            text.append(&field.label, 0.0, TextFormat::simple(body, palette.text));
         }
 
         text
+    }
+
+    /// `None` for a field that only holds others.
+    fn value_of(&self, field: &Field, names: &Names) -> Option<String> {
+        Some(match field.value {
+            FieldValue::None => return None,
+            FieldValue::Individual(address) => names.individual(address),
+            FieldValue::Group(address) => names.group(address),
+            _ if self.reveals_keys => field.revealed_value().to_string(),
+            _ => field.shown_value().to_string(),
+        })
     }
 }
 

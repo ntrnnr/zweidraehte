@@ -1510,6 +1510,11 @@ impl Workspace {
             .map(|item| Place { view: place.view, item })
     }
 
+    /// Go to `item`, found outside of the project.
+    pub fn show_item(&mut self, item: Item) {
+        self.open(self.focused, item);
+    }
+
     /// Go to `item` in the pane itself if its view has it, else in the first
     /// pane that has it, else in the pane itself after switching to a view
     /// that has it.
@@ -1545,6 +1550,12 @@ impl Workspace {
                 if is_listed { listed } else { Item::Device(id) }
             }
             item => item,
+        };
+
+        // The monitor stays where it is, if there is another pane.
+        let pane = match self.panes[&pane].place.view {
+            View::Monitor => self.layout.panes().into_iter().find(|other| *other != pane).unwrap_or(pane),
+            _ => pane,
         };
 
         let has_item = |pane: &PaneId| path_to(&self.panes[pane].nodes, &item).is_some();
@@ -2154,6 +2165,12 @@ impl Workspace {
             let done = if self.panes[&pane].place.view == View::Monitor {
                 self.show_monitor(ui, pane, area, panes.len() > 1, interfaces, monitor)
             } else {
+                if let Some(shown) = self.panes.get_mut(&pane)
+                    && let Some(tab) = shown.tabs.get_mut(shown.active_tab)
+                {
+                    tab.show_values(&self.session, monitor);
+                }
+
                 self.show_pane(ui, pane, area, panes.len() > 1)
             };
             if let Some(done) = done {
@@ -2289,15 +2306,15 @@ impl Workspace {
         let from_head = within(ui, ("table", id), head.with_min_x(divide_x), |ui| {
             show_tabs(ui, &self.session, pane, area.size(), has_others)
         });
-        within(ui, ("monitor", id), area.with_min_y(head.bottom()), |ui| {
+        let found = within(ui, ("monitor", id), area.with_min_y(head.bottom()), |ui| {
             // The panes have no gaps between their rows, but this has a bar
             // that may take several lines.
             ui.spacing_mut().item_spacing.y = 4.0;
-            monitor.show(ui, &mut pane.monitor, interfaces);
+            monitor.show(ui, &mut pane.monitor, interfaces)
         });
         self.mark_focused(ui, id, area, has_others);
 
-        switched.map(PaneAction::Switch).or(from_head)
+        switched.map(PaneAction::Switch).or(from_head).or(found.map(PaneAction::Open))
     }
 
     /// The focused pane carries a line in the chosen colour.

@@ -26,6 +26,7 @@ use crate::home::project_name;
 use crate::icons::{self, Icon};
 use crate::interfaces;
 use crate::language::texts;
+use crate::monitor::Monitor;
 use crate::navigation::{Item, View};
 use crate::parameters::ParameterView;
 use crate::settings::expert_mode;
@@ -471,6 +472,18 @@ impl Tab {
         }
     }
 
+    /// Show in a table of group addresses what `monitor` has last seen of each.
+    pub fn show_values(&mut self, session: &Session, monitor: &Monitor) {
+        let Content::Table(table) = &mut self.content else { return };
+        let nets = &session.editor().project().nets;
+
+        table.fill(LAST_VALUE, monitor.values_revision(), |entry| {
+            let net = if let Item::Net(id) = &entry.item { nets.get(id) } else { None };
+
+            Cell::text(net.and_then(|net| monitor.last_value(net.address)).unwrap_or_default())
+        });
+    }
+
     /// Show what `old` does, which was made before the project changed.
     pub fn look_like(&mut self, old: Self, session: &Session) {
         match (&mut self.content, old.content) {
@@ -876,6 +889,9 @@ fn segment_tab(project: &AuthoredProject, line: SegmentRef) -> Tab {
     }
 }
 
+/// The column of the group addresses that [`Tab::show_values`] fills.
+const LAST_VALUE: &str = "last_value";
+
 fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
     let project = session.editor().project();
     let columns = vec![
@@ -886,6 +902,7 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
         Column::new("data_type", texts().data_type, 150.0),
         Column::new("length", texts().length, 70.0),
         Column::new("objects", texts().objects, 70.0),
+        Column::new(LAST_VALUE, texts().last_value, 110.0),
         Column::new("description", texts().description, 160.0),
         Column::new("comment", texts().comment, 160.0).on_demand(),
         Column::new("security_policy", texts().security, 160.0).on_demand(),
@@ -918,6 +935,8 @@ fn net_tab(session: &Session, is_shown: impl Fn(&Net) -> bool) -> Tab {
                     data_types::cell(session.datapoint_types(), net.dpt.as_deref().unwrap_or_default()),
                     length_cell(net),
                     Cell::numbered(linked, linked.to_string()),
+                    // The monitor knows it, which is not part of the project.
+                    Cell::text(""),
                     Cell::text(net.labels.description.as_deref().unwrap_or_default()),
                     Cell::text(net.labels.comment.as_deref().unwrap_or_default()),
                     Cell::text(security_label(net.security)),

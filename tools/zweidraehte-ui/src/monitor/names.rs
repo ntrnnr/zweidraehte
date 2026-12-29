@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 
 use eframe::egui::Ui;
 use zweidraehte_client::{GroupAddress, IndividualAddress};
-use zweidraehte_dissect::{Dissection, Dissector, Opening};
+use zweidraehte_dissect::{Dissection, Dissector, Opening, Value, Values};
 use zweidraehte_editor::Session;
 use zweidraehte_editor::monitor::{Directory, Frame as Telegram};
 
 use crate::home::project_name;
 use crate::icons;
 use crate::language::texts;
+use crate::navigation::Item;
 
 /// What the user wants the names from.
 #[derive(Default, Clone, PartialEq, Eq)]
@@ -139,6 +140,20 @@ impl Names {
         telegram.dissect(Dissector::default().with_values(&self.directory).with_opening(opening))
     }
 
+    /// What `value` means to `group`, or else its octets.
+    pub fn value(&self, group: GroupAddress, value: &Value) -> String {
+        self.directory.decode(group, value).map_or_else(|_| octets_of(value), |decoded| decoded.text)
+    }
+
+    /// The device of the project that has `address`.
+    pub fn device(&self, address: IndividualAddress) -> Option<Item> {
+        self.directory.device_id(address).cloned().map(Item::Device)
+    }
+
+    pub fn net(&self, address: GroupAddress) -> Option<Item> {
+        self.directory.net_id(address).cloned().map(Item::Net)
+    }
+
     /// `address`, followed by the name of the device.
     pub fn individual(&self, address: IndividualAddress) -> String {
         with_name(address, self.directory.device_name(address))
@@ -147,6 +162,15 @@ impl Names {
     /// `address`, followed by the name of the group address.
     pub fn group(&self, address: GroupAddress) -> String {
         with_name(address, self.directory.group_name(address))
+    }
+}
+
+/// The octets of a value. What they mean takes a datapoint type.
+pub fn octets_of(value: &Value) -> String {
+    match value {
+        Value::Short(value) => format!("{value:02X}"),
+        Value::Octets(octets) => octets.iter().map(|octet| format!("{octet:02X}")).collect::<Vec<_>>().join(" "),
+        _ => String::new(),
     }
 }
 

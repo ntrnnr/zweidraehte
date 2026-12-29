@@ -507,9 +507,18 @@ impl App {
             Page::Settings => self.settings.show(ui),
 
             Page::Monitor => {
-                CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
-                    self.monitor.show(ui, &mut self.monitor_view, &mut self.interfaces);
-                });
+                let found = CentralPanel::default()
+                    .frame(Frame::new())
+                    .show(ui, |ui| self.monitor.show(ui, &mut self.monitor_view, &mut self.interfaces))
+                    .inner;
+                let project = self.monitor.project();
+                let project = self.projects.iter().position(|open| Some(open.session().editor().path()) == project);
+
+                if let Some((item, index)) = found.zip(project) {
+                    self.projects[index].show_item(item);
+                    self.page = Page::Project(index);
+                    ui.ctx().request_repaint();
+                }
             }
 
             // Each project has scroll positions and pane sizes of its own.
