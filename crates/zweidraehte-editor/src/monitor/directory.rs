@@ -6,7 +6,7 @@ use std::fmt::Write;
 use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{DecodedValue, Undecoded, Value, ValuePart, Values};
 use zweidraehte_ets_files::vocabulary::{Content, DatapointTypes, DecodedPart, Format};
-use zweidraehte_project::{AuthoredProject, Labels, NetId, ProjectDeviceId};
+use zweidraehte_project::{AuthoredProject, Labels, NetId, NetSecurityPolicy, ProjectDeviceId};
 
 /// The names of a project by their addresses, and how to read the values of
 /// its group addresses.
@@ -36,6 +36,9 @@ struct KnownNet {
     ///
     /// TODO: The type of a linked object, where the group address has none.
     data_type: Option<(String, Format)>,
+    /// As far as the project itself says. What an automatic one comes to
+    /// depends on the products linked with it.
+    is_secured: bool,
 }
 
 impl Directory {
@@ -81,6 +84,10 @@ impl Directory {
                 id: net.id.clone(),
                 name: name_of(&net.labels, net.id.as_str()).to_owned(),
                 data_type: net.dpt.as_ref().and_then(format),
+                is_secured: matches!(
+                    project.effective_net_security(&net.id).unwrap_or(net.security),
+                    NetSecurityPolicy::Authentication | NetSecurityPolicy::AuthenticationConfidentiality
+                ),
             };
 
             (net.address, known)
@@ -105,6 +112,18 @@ impl Directory {
 
     pub fn net_id(&self, address: GroupAddress) -> Option<&NetId> {
         self.nets.get(&address).map(|net| &net.id)
+    }
+
+    /// The datapoint type of a group address, and how to read and write it.
+    pub fn data_type(&self, address: GroupAddress) -> Option<(&str, &Format)> {
+        let (id, format) = self.nets.get(&address)?.data_type.as_ref()?;
+
+        Some((id, format))
+    }
+
+    /// Whether the devices take only secured telegrams to the group address.
+    pub fn is_secured(&self, address: GroupAddress) -> bool {
+        self.nets.get(&address).is_some_and(|net| net.is_secured)
     }
 }
 
@@ -236,6 +255,17 @@ area 1 bench {{
         assert_eq!(group(1).as_deref(), Some("Hall light"));
         assert_eq!(group(2).as_deref(), Some("state"));
         assert_eq!(group(9), None);
+    }
+
+    #[test]
+    fn it_is_known_which_group_addresses_are_secured() {
+        let project = AuthoredProject::parse(
+            "ga light = 1/0/1\nga door = 1/0/2\nnet light { security plain }\nnet door { security authentication_confidentiality }",
+        );
+        let directory = Directory::new(&project.expect("the project parses"), None);
+        let is_secured = |sub| directory.is_secured(GroupAddress::from_three_level(1, 0, sub));
+
+        assert_eq!([1, 2, 9].map(is_secured), [false, true, false]);
     }
 
     #[test]

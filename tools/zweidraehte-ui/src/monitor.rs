@@ -9,6 +9,8 @@
 //! +------------------------------+-------------------+
 //! | fields of the selected one   | its octets        |
 //! +------------------------------+-------------------+
+//! | to | service | value | Send                      |
+//! +--------------------------------------------------+
 //! ```
 //!
 //! It has a tab of its own, which needs no project, and is one of the views
@@ -24,6 +26,7 @@ mod keys;
 mod last_values;
 mod list;
 mod names;
+mod sending;
 mod suggestions;
 
 use std::path::Path;
@@ -31,10 +34,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
-use eframe::egui::{Button, CentralPanel, Context, Frame, Label, Panel, RadioButton, RichText, Ui, ViewportId};
+use eframe::egui::{
+    Align, Button, CentralPanel, Context, Frame, Label, Layout, Panel, RadioButton, RichText, Ui, ViewportId, vec2,
+};
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials};
-use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, OwnTraffic, Recording, capture_target};
+use zweidraehte_editor::monitor::{
+    Capture, CaptureState, Event, GroupCommand, GroupRequest, Openings, OwnTraffic, Recording, SendRefusal, Sending,
+    can_send, capture_target,
+};
 use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, name_of, takes_secure_tunnels};
@@ -50,7 +58,11 @@ use keys::MonitorKeys;
 use last_values::LastValues;
 use list::{Line, List, ListAction, entry_of};
 use names::Names;
+use sending::{SendForm, ValueEntry};
 use suggestions::Known;
+
+/// Enough for the state and six digits in each count.
+const STATE_WIDTH: f32 = 440.0;
 
 /// How long an interface in bus monitor mode may deliver nothing before the
 /// monitor says so, as it looks as if nothing worked.
@@ -85,6 +97,16 @@ pub struct Monitor {
     asks_to_wait: bool,
     openings: Openings,
     last_values: LastValues,
+
+    /// The bar for sending, and whether it is shown.
+    send_form: SendForm,
+    shows_send_form: bool,
+    /// The dialog for a group address of a project.
+    access: Option<GroupAccess>,
+    /// What is sent once the interface is connected, which was started for it.
+    pending: Option<GroupRequest>,
+    outcome: Outcome,
+
     /// Whether every telegram was tried with the keys there are now, and its
     /// value noted.
     is_done: bool,
@@ -96,6 +118,32 @@ pub struct Monitor {
     /// The same for the thread, which draws the window anew at once only if
     /// that shows something.
     is_in_sight: Arc<AtomicBool>,
+}
+
+/// Reading and writing one group address.
+struct GroupAccess {
+    group: GroupAddress,
+    value: ValueEntry,
+}
+
+/// What is said of the last telegram that was sent.
+#[derive(Default)]
+enum Outcome {
+    /// Nothing, as nothing was sent from the form that is shown.
+    #[default]
+    Unsaid,
+    /// The connection knows it.
+    AsSent,
+    /// It never got that far.
+    Refused(String),
+}
+
+/// What the user wants in the dialog for a group address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AccessAnswer {
+    Write,
+    Read,
+    Close,
 }
 
 /// What happens once no operation runs any more.
@@ -148,6 +196,7 @@ impl Monitor {
         if self.files.take(&mut self.capture) {
             self.start_anew();
         }
+        self.follow_pending();
 
         let was_drawn = std::mem::take(&mut self.was_drawn);
         self.is_in_sight.store(was_drawn, Ordering::Relaxed);
@@ -241,6 +290,12 @@ impl Monitor {
         self.capture.stand_in();
         self.interface = Some(interface);
         self.mode = Some(mode);
+    }
+
+    /// Open no interface, whichever is chosen.
+    #[cfg(test)]
+    pub fn open_nothing(&mut self) {
+        self.capture.stand_in();
     }
 
     #[cfg(test)]
@@ -355,6 +410,219 @@ impl Monitor {
     }
 
     // ================================================================================
+    // Sending
+    // ================================================================================
+
+    /// Ask what to do with `group`. `preferred` is the interface to start with,
+    /// if none was chosen for the monitor.
+    pub fn access(
+        &mut self,
+        group: GroupAddress,
+        preferred: impl FnOnce() -> Option<(FoundInterface, Option<SecureCredentials>)>,
+    ) {
+        if self.interface.is_none()
+            && let Some((interface, credentials)) = preferred()
+        {
+            self.interface = Some(interface);
+            self.credentials = credentials;
+        }
+
+        let mut value = ValueEntry::default();
+        value.fill(group, self.last_values.get(group), &self.names);
+        self.access = Some(GroupAccess { group, value });
+        self.outcome = Outcome::Unsaid;
+    }
+
+    /// Send `request`. The monitor is started for it if it does not listen yet,
+    /// so the answer is seen as well.
+    fn send(&mut self, request: GroupRequest, context: &Context) {
+        self.outcome = Outcome::AsSent;
+
+        if self.names.is_secured(request.group) {
+            self.outcome = Outcome::Refused(texts().send_secured.to_owned());
+            return;
+        }
+
+        match self.capture.state() {
+            CaptureState::Connecting if self.mode() == CaptureMode::Telegrams => self.pending = Some(request),
+            state if state.is_running() => {
+                if let Err(refusal) = self.capture.send(request) {
+                    self.refuse(refusal);
+                }
+            }
+            _ if self.waits.is_some() => self.outcome = Outcome::Refused(texts().send_operation_runs.to_owned()),
+            _ if self.interface.is_none() => {
+                self.outcome = Outcome::Refused(texts().choose_monitor_interface.to_owned());
+            }
+            _ => {
+                self.mode = Some(CaptureMode::Telegrams);
+                self.pending = Some(request);
+                self.start(context);
+            }
+        }
+    }
+
+    /// Send what the interface was started for once it is there. What does not
+    /// come to that is forgotten: a light that goes on later by itself is no
+    /// good.
+    fn follow_pending(&mut self) {
+        let Some(request) = self.pending.take() else { return };
+
+        // A listener that can never send is not worth the wait.
+        let target = self.interface.as_ref().and_then(|found| capture_target(found, self.credentials.as_ref()));
+        if target.is_some_and(|target| !can_send(&target, self.mode())) {
+            self.refuse(SendRefusal::ListensOnly);
+            return;
+        }
+
+        match self.capture.state() {
+            CaptureState::Receiving => {
+                if let Err(refusal) = self.capture.send(request) {
+                    self.refuse(refusal);
+                }
+            }
+            CaptureState::Connecting => self.pending = Some(request),
+            // The user is still asked about the start.
+            _ if self.asks_to_wait || self.credential_form.is_some() => self.pending = Some(request),
+            _ if self.waits.is_some() => self.outcome = Outcome::Refused(texts().send_operation_runs.to_owned()),
+            CaptureState::Failed(error) => {
+                self.outcome = Outcome::Refused((texts().monitor_failed)(&error_message(&*error)));
+            }
+            _ => self.refuse(SendRefusal::NotConnected),
+        }
+    }
+
+    fn refuse(&mut self, refusal: SendRefusal) {
+        let reason = match refusal {
+            SendRefusal::ListensOnly if self.mode() == CaptureMode::BusMonitor => texts().send_in_bus_monitor,
+            SendRefusal::ListensOnly => texts().send_over_routing,
+            _ => texts().send_not_connected,
+        };
+
+        self.outcome = Outcome::Refused(reason.to_owned());
+    }
+
+    /// Say what became of the last telegram, in the words of `ui`.
+    fn show_outcome(&self, ui: &mut Ui) {
+        let palette = Palette::from_ui(ui);
+
+        let (text, colour) = match &self.outcome {
+            Outcome::Unsaid => return,
+            Outcome::Refused(reason) => (reason.clone(), palette.error),
+            Outcome::AsSent if self.pending.is_some() => (texts().monitor_connecting.to_owned(), palette.text_weak),
+            Outcome::AsSent => match self.capture.sending() {
+                Sending::UnderWay => (texts().send_under_way.to_owned(), palette.text_weak),
+                // Whether it was acknowledged is in the list.
+                Sending::Done => (texts().send_done.to_owned(), palette.text_weak),
+                Sending::Failed(error) => ((texts().send_failed)(&error_message(&*error)), palette.error),
+                _ => return,
+            },
+        };
+        ui.add(Label::new(RichText::new(text).color(colour)).wrap());
+    }
+
+    /// Whether the interface is in use for something that rules out sending.
+    fn is_bus_monitor(&self) -> bool {
+        self.mode() == CaptureMode::BusMonitor && self.is_running()
+    }
+
+    fn show_send_bar(&mut self, ui: &mut Ui) {
+        let mut request = None;
+
+        ui.horizontal_wrapped(|ui| {
+            let can_send = !self.is_bus_monitor();
+            request = self.send_form.show(ui, &self.names, can_send);
+
+            if can_send {
+                self.show_outcome(ui);
+            } else {
+                self.show_bus_monitor_note(ui);
+            }
+        });
+
+        if let Some(request) = request {
+            self.send(request, ui.ctx());
+        }
+    }
+
+    fn show_bus_monitor_note(&mut self, ui: &mut Ui) {
+        ui.add(Label::new(RichText::new(texts().send_in_bus_monitor).color(Palette::from_ui(ui).warning)).wrap());
+
+        if ui.button(texts().monitor_telegrams_instead).clicked() {
+            self.mode = Some(CaptureMode::Telegrams);
+            self.start(ui.ctx());
+        }
+    }
+
+    fn show_access(&mut self, ui: &Ui, interfaces: &mut Interfaces) {
+        let Some(mut access) = self.access.take() else { return };
+        let group = access.group;
+
+        // An answer is to be seen here at once, as in the list.
+        self.was_drawn = true;
+        self.is_in_sight.store(true, Ordering::Relaxed);
+
+        let title = self.names.group(group);
+        let heading = Heading { id: "group access", icon: icons::SEND, title: &title, width: dialog::WIDTH };
+        let checked = access.value.check(Some(group), &self.names);
+        let can_send = !self.is_bus_monitor() && !self.names.is_secured(group);
+        let choices = [
+            Choice { is_enabled: can_send && checked.is_ok(), ..Choice::new(texts().send_write, AccessAnswer::Write) },
+            Choice { is_enabled: can_send, ..Choice::new(texts().send_read, AccessAnswer::Read) },
+        ];
+
+        let mut is_entered = false;
+        let answer = dialog::show_with(ui, &heading, &choices, (texts().close, AccessAnswer::Close), |ui| {
+            let last = self.last_value(group).unwrap_or_else(|| texts().send_no_last_value.to_owned());
+            ui.label(format!("{}: {last}", texts().last_value));
+            ui.add_space(4.0);
+
+            is_entered = ui.horizontal_wrapped(|ui| access.value.show(ui, Some(group), &self.names)).inner;
+            if let Err(problem) = &checked
+                && !problem.is_empty()
+            {
+                ui.colored_label(Palette::from_ui(ui).warning, problem);
+            }
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                ui.label(texts().send_through);
+                let can_choose = !self.is_running() && self.waits.is_none();
+                ui.add_enabled_ui(can_choose, |ui| {
+                    if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
+                        self.interface = Some(chosen);
+                        self.credentials = None;
+                    }
+                });
+            });
+
+            if self.names.is_secured(group) {
+                ui.colored_label(Palette::from_ui(ui).warning, texts().send_secured);
+            } else if self.is_bus_monitor() {
+                self.show_bus_monitor_note(ui);
+            } else if !self.is_running() && self.waits.is_none() {
+                ui.weak(texts().send_starts_monitor);
+            }
+            self.show_outcome(ui);
+        });
+
+        let service = match (answer, checked) {
+            (Some(AccessAnswer::Close), _) => return,
+            (Some(AccessAnswer::Read), _) => Some(GroupCommand::Read),
+            (Some(AccessAnswer::Write), Ok(value)) => Some(GroupCommand::Write(value)),
+            (None, Ok(value)) if is_entered && can_send => Some(GroupCommand::Write(value)),
+            _ => None,
+        };
+
+        // It stays open, to see the answer or to send the next one.
+        self.access = Some(access);
+        if let Some(service) = service {
+            self.send(GroupRequest { group, service }, ui.ctx());
+            ui.ctx().request_repaint();
+        }
+    }
+
+    // ================================================================================
     // Drawing
     // ================================================================================
 
@@ -378,6 +646,11 @@ impl Monitor {
         let is_done = self.is_done && view.is_filtered;
         if !is_done && !self.capture.recording().is_empty() {
             ui.ctx().request_repaint();
+        }
+
+        if self.shows_send_form {
+            let bar = Frame::new().fill(palette.panel).inner_margin(8);
+            Panel::bottom("send").frame(bar).show(ui, |ui| self.show_send_bar(ui));
         }
 
         // A pane of a project may be low.
@@ -425,6 +698,16 @@ impl Monitor {
 
                 line.unwrap_or_default() + &shown.as_text(&self.names)
             }),
+            ListAction::SendAgain(number) => {
+                let dissection = match &entry_of(self.capture.recording(), number)?.event {
+                    Event::Frame(telegram) => self.names.dissect(telegram, self.openings.get(number)),
+                    _ => return None,
+                };
+                self.send_form.fill(&dissection.summary, &self.names);
+                self.outcome = Outcome::Unsaid;
+                self.shows_send_form = true;
+                ui.ctx().request_repaint();
+            }
             ListAction::CopyOctets(number) => self.copy(ui, view, number, Fields::as_octets),
         }
 
@@ -446,12 +729,12 @@ impl Monitor {
 
     /// Whether [`show_dialog`](Self::show_dialog) has something to ask.
     pub fn has_dialog(&self) -> bool {
-        self.asks_to_wait || self.credential_form.is_some() || self.keys.has_dialog()
+        self.asks_to_wait || self.credential_form.is_some() || self.keys.has_dialog() || self.access.is_some()
     }
 
-    /// Ask for what it takes to get into the interface, or into a keyring file.
-    /// There is one dialog, however many views there are.
-    pub fn show_dialog(&mut self, ui: &Ui) {
+    /// Ask for what it takes to get into the interface, or into a keyring file,
+    /// or what to send to a group address. There is one dialog, however many views there are.
+    pub fn show_dialog(&mut self, ui: &Ui, interfaces: &mut Interfaces) {
         self.keys.show_dialog(ui);
         if self.keys.has_dialog() {
             return;
@@ -462,7 +745,10 @@ impl Monitor {
             return;
         }
 
-        let Some(mut form) = self.credential_form.take() else { return };
+        let Some(mut form) = self.credential_form.take() else {
+            self.show_access(ui, interfaces);
+            return;
+        };
 
         match form.show(ui) {
             Some(true) => {
@@ -556,6 +842,12 @@ impl Monitor {
             }
 
             let rows = view.filter.rows(self.capture.recording());
+            let send = Button::new(format!("{} {}", icons::SEND, texts().send)).selected(self.shows_send_form);
+            if ui.add(send).on_hover_text(texts().send_help).clicked() {
+                self.shows_send_form = !self.shows_send_form;
+                self.outcome = Outcome::Unsaid;
+            }
+
             self.files.show_menu(ui, can_choose, &rows, self.is_done && view.is_filtered);
 
             self.names.show_menu(ui);
@@ -576,7 +868,16 @@ impl Monitor {
             };
             let recording = self.capture.recording();
             let count = (texts().monitor_count)(recording.len(), recording.dropped());
-            ui.add(Label::new(RichText::new(format!("{state} · {count}")).color(palette.text_weak)).extend());
+            let text = RichText::new(format!("{state} · {count}")).color(palette.text_weak);
+
+            // It gets longer with the recording. In a place of its own size it
+            // is on the same line from the start, and does not move the list
+            // when it no longer fits behind the filter.
+            let size = vec2(STATE_WIDTH.min(ui.max_rect().width()), ui.spacing().interact_size.y);
+            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+                ui.set_min_width(size.x);
+                ui.add(Label::new(text).truncate());
+            });
         });
     }
 

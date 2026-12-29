@@ -31,6 +31,9 @@ use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout, Ref, Unaligned, big
 pub struct KnxFloat16(u16);
 
 impl KnxFloat16 {
+    /// What stands for invalid data in place of a value (03/07/02 §3.10).
+    pub const INVALID: u16 = 0x7FFF;
+
     /// Create from raw 16-bit value (big-endian encoded)
     pub const fn from_raw(raw: u16) -> Self {
         Self(raw)
@@ -62,6 +65,28 @@ impl KnxFloat16 {
 
         // Not a shift, as the mantissa can be negative.
         mantissa * (1 << exponent)
+    }
+
+    /// The value that is nearest to so many hundredths. `None` if there is none
+    /// that large, or if it would be the one that stands for invalid data.
+    pub const fn from_hundredths(hundredths: i32) -> Option<Self> {
+        let mut exponent = 0;
+
+        // The lowest exponent has the smallest steps.
+        while exponent <= 15 {
+            let step = 1i64 << exponent;
+            let mantissa = (hundredths as i64 + step / 2).div_euclid(step);
+
+            if -0x800 <= mantissa && mantissa <= 0x7FF {
+                let sign = if mantissa < 0 { 0x8000 } else { 0 };
+                let raw = sign | (exponent as u16) << 11 | mantissa as u16 & 0x07FF;
+
+                return if raw == Self::INVALID { None } else { Some(Self(raw)) };
+            }
+            exponent += 1;
+        }
+
+        None
     }
 
     /// Convert to f32
@@ -2475,6 +2500,28 @@ mod test {
         // Too small for a hundredth, on either side.
         assert_eq!(KnxFloat16::from_f32(-0.001).as_raw(), 0);
         assert_eq!(KnxFloat16::from_f32(0.001).as_raw(), 0);
+    }
+
+    #[test]
+    fn a_16_bit_float_is_the_nearest_one() {
+        for (hundredths, raw) in [
+            (0, Some(0x0000)),
+            (-1, Some(0x87FF)),
+            (2_150, Some(0x0C33)),
+            (-3_000, Some(0x8A24)),
+            // In steps of two from here on.
+            (2_047, Some(0x07FF)),
+            (2_048, Some(0x0C00)),
+            (2_050, Some(0x0C01)),
+            (-67_108_864, Some(0xF800)),
+            (67_043_328, Some(0x7FFE)),
+            // The highest one is no value (03/07/02 §3.10).
+            (67_076_096, None),
+            (i32::MAX, None),
+            (i32::MIN, None),
+        ] {
+            assert_eq!(KnxFloat16::from_hundredths(hundredths).map(|float| float.as_raw()), raw, "{hundredths}");
+        }
     }
 
     /// The typed property data carries its number and width as const

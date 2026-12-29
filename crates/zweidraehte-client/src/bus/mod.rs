@@ -66,7 +66,8 @@ impl KnxBusBuilder {
 
     /// Give `tap` a copy of each cEMI message that goes over the connection, as
     /// for a bus monitor. It is called by the task that drives the connection,
-    /// which waits for it.
+    /// which waits for it, and dropped when that ends: also if the connection
+    /// is lost. [`KnxBus::disconnect`] then says why.
     ///
     /// Messages are as they go to the bus: what is secured is encrypted.
     /// A connection to a device itself shows them as if a bus was between, and
@@ -260,6 +261,24 @@ impl KnxBus {
     /// (DPT 1.x, 2.x, 3.x); `Full` carries `data` after the APCI. Which one
     /// a group object expects follows from its DPT.
     pub async fn group_write(&self, group: GroupAddress, data: &[u8], encoding: GroupValueEncoding) -> Result<()> {
+        self.send_group_value(group, ApciCode::GroupValueWrite, data, encoding).await
+    }
+
+    /// Send an `A_GroupValue_Response` without having been asked, to stand in
+    /// for a device that would answer a read. The value is as for
+    /// [`group_write`](Self::group_write).
+    pub async fn group_respond(&self, group: GroupAddress, data: &[u8], encoding: GroupValueEncoding) -> Result<()> {
+        self.send_group_value(group, ApciCode::GroupValueResponse, data, encoding).await
+    }
+
+    /// Both services have the same form (03/03/07 §3.1).
+    async fn send_group_value(
+        &self,
+        group: GroupAddress,
+        service: ApciCode,
+        data: &[u8],
+        encoding: GroupValueEncoding,
+    ) -> Result<()> {
         let frame = match encoding {
             GroupValueEncoding::Short => {
                 let [value] = data else {
@@ -274,7 +293,7 @@ impl KnxBus {
                 frames::build_group_frame(
                     self.assigned_address(),
                     group,
-                    ApciCode::GroupValueWrite,
+                    service,
                     GroupValueWriteRequest::SHORT_MSG_LEN,
                     move |buf| GroupValueWriteRequest::write_short(buf, value),
                 )
@@ -282,7 +301,7 @@ impl KnxBus {
             GroupValueEncoding::Full => frames::build_group_frame(
                 self.assigned_address(),
                 group,
-                ApciCode::GroupValueWrite,
+                service,
                 GroupValueWriteRequest::full_msg_len(data.len()),
                 |buf| GroupValueWriteRequest::write_full(buf, data),
             ),

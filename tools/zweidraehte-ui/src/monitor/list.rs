@@ -35,6 +35,8 @@ use crate::widgets::scroll_while_dragging_column;
 const ROW_HEIGHT: f32 = 22.0;
 /// What the choices about the columns are kept by.
 const TABLE: &str = "telegrams";
+/// The services that the form for sending knows.
+const GROUP_SERVICES: [&str; 3] = ["A_GroupValue_Read", "A_GroupValue_Response", "A_GroupValue_Write"];
 /// How far from the end the list still counts as being there.
 const NEAR_END: f32 = 1.0;
 
@@ -104,6 +106,8 @@ pub enum ListAction {
     GoTo(Item),
     CopyText(u64),
     CopyOctets(u64),
+    /// Fill in the form for sending with what is in this.
+    SendAgain(u64),
 }
 
 impl List {
@@ -351,7 +355,8 @@ impl List {
                     ui.separator();
                 }
 
-                for condition in ends.into_iter().chain([Condition::Service(line.service.into_owned())]) {
+                let service = line.service.into_owned();
+                for condition in ends.into_iter().chain([Condition::Service(service.clone())]) {
                     if ui.button((texts().monitor_only)(&condition.label(names))).clicked() {
                         chosen = Some(ListAction::Filter(condition));
                     }
@@ -371,6 +376,19 @@ impl List {
                 }
                 if ui.button(format!("{} {}", icons::COPY, texts().monitor_copy_octets)).clicked() {
                     chosen = Some(ListAction::CopyOctets(number));
+                }
+
+                // Other services take more than an address and a value.
+                // A secured one would go out without its protection.
+                let is_group_value = GROUP_SERVICES.contains(&&*service);
+                if let Some(Destination::Group(_)) = line.destination
+                    && is_group_value
+                    && !line.is_secured
+                {
+                    ui.separator();
+                    if ui.button(format!("{} {} …", icons::SEND, texts().send_again)).clicked() {
+                        chosen = Some(ListAction::SendAgain(number));
+                    }
                 }
             });
 

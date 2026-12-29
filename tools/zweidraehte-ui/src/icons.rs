@@ -61,6 +61,7 @@ pub const ENTER: &str = regular::PENCIL_SIMPLE;
 pub const FILL: &str = regular::MAGIC_WAND;
 pub const IMPORT: &str = regular::DOWNLOAD_SIMPLE;
 pub const EXPORT: &str = regular::UPLOAD_SIMPLE;
+pub const SEND: &str = regular::PAPER_PLANE_TILT;
 pub const CONNECTION: &str = regular::PLUGS_CONNECTED;
 
 pub const OPERATIONS: &str = regular::LIST_CHECKS;

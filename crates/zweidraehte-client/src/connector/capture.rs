@@ -3,14 +3,15 @@
 //! [`KnxBus`](crate::KnxBus) is no source for a monitor: it drops what is
 //! wrongly secured or repeated, and keeps sequence numbers of what it sees. A
 //! [`CaptureConnection`] passes on every cEMI message of the interface as it
-//! came.
+//! came. A monitor that has to send as well takes a bus with a
+//! [tap](KnxBusBuilder::with_tap), opened by [`KnxBusBuilder::connect_timed`].
 
 use std::net::SocketAddrV4;
 use std::time::Duration;
 
 use zweidraehte_proto::encoding::cemi::{AdditionalInfoIter, AdditionalInfoType, BusmonitorStatus, CemiMessageCode};
 
-use crate::bus::{BusError, BusResult};
+use crate::bus::{BusError, BusResult, KnxBus, KnxBusBuilder};
 use crate::connector::ip_device_management::ask_time_base;
 use crate::connector::{
     BusMedium, BusTarget, DeviceManagementTarget, FoundInterface, InterfaceAccess, IpRoutingConnector,
@@ -229,6 +230,41 @@ impl CaptureConnection {
             Access::Routing(connector) => connector.close().await,
             #[cfg(feature = "usb")]
             Access::Usb(connector) => connector.close().await,
+        }
+    }
+}
+
+impl KnxBusBuilder {
+    /// Open a built-in endpoint like [`connect`](Self::connect), and ask first
+    /// how many nanoseconds a tick of its extended timestamps takes. `None` for
+    /// the latter is as with [`CaptureConnection::time_base`].
+    ///
+    /// This is for a [tap](Self::with_tap) that wants exact times. Nothing has
+    /// reached it yet when this returns to a runtime of one thread.
+    pub async fn connect_timed(self, target: &BusTarget) -> BusResult<(KnxBus, Option<u32>)> {
+        match target {
+            BusTarget::Ip(server) => {
+                let (_, time_base) = ask_about(*server, None).await;
+
+                Ok((self.connect(target).await?, time_base))
+            }
+            BusTarget::IpSecureTunnel(tunnel) => {
+                let (_, time_base) = ask_about(tunnel.server, Some(tunnel)).await;
+                let bus = tokio::time::timeout(SECURE_OPEN_TIMEOUT, self.connect(target)).await;
+
+                Ok((bus.map_err(|_| BusError::Timeout)??, time_base))
+            }
+            #[cfg(feature = "usb")]
+            BusTarget::Usb(selector) => {
+                let (mut connector, info) = super::UsbConnector::connect(selector).await?;
+                connector.read_time_base().await;
+                let time_base = connector.time_base();
+
+                Ok((self.attach(connector, info), time_base))
+            }
+            // There is none over routing, and nothing to time on a connection
+            // to a device itself.
+            BusTarget::IpRouting(_) | BusTarget::IpDeviceManagement(_) => Ok((self.connect(target).await?, None)),
         }
     }
 }

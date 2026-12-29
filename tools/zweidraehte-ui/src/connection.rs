@@ -18,6 +18,7 @@ use eframe::egui::{
     Ui, vec2,
 };
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
+use zweidraehte_client::{BusTarget, SecureCredentials};
 use zweidraehte_commissioning::interface::{InterfaceKey, Refusal, UsableInterface, project_device, rank_interfaces};
 use zweidraehte_editor::interface::{
     CredentialProblem, EnteredCredentials, InterfaceError, InterfaceSearch, InterfaceSelection, InterfaceWatch,
@@ -165,6 +166,46 @@ impl Interfaces {
         });
 
         menu?.inner
+    }
+
+    /// The interface that operations with `devices` would use, for the monitor
+    /// to start with, and what it takes to get into it. `None` where the user
+    /// has to say.
+    ///
+    /// TODO: The connection that the program was started with, which has no
+    /// interface to show.
+    pub fn preferred(
+        &self,
+        session: &Session,
+        devices: &[ProjectDeviceId],
+    ) -> Option<(FoundInterface, Option<SecureCredentials>)> {
+        let present = self.watch.interfaces().iter().filter(|listed| !listed.is_missing());
+        let found: Vec<_> = present.map(|listed| listed.interface.clone()).collect();
+
+        let interface = match &session.settings().interface {
+            InterfaceSelection::Pinned(pinned) => found.into_iter().find(|found| pinned.is(found))?,
+            InterfaceSelection::Automatic => {
+                let project = session.editor().project();
+                // One without a place says nothing about the way to it.
+                let is_placed =
+                    |id: &&ProjectDeviceId| project.devices.get(*id).is_some_and(|device| device.place.is_some());
+                let devices: Vec<_> = devices.iter().filter(is_placed).cloned().collect();
+                if devices.is_empty() {
+                    return None;
+                }
+
+                let ranking = rank_interfaces(project, &devices, &found, session.interface_knowledge()).ok()?;
+                ranking.usable.into_iter().next()?.found
+            }
+            _ => return None,
+        };
+
+        let credentials = match target_for(&interface, session.credentials()) {
+            Ok(BusTarget::IpSecureTunnel(tunnel)) => Some(tunnel.credentials),
+            _ => None,
+        };
+
+        Some((interface, credentials))
     }
 
     /// Whether the last search did not find the interface chosen by hand.

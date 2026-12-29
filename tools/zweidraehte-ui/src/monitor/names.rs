@@ -7,6 +7,7 @@ use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{Dissection, Dissector, Opening, Value, Values};
 use zweidraehte_editor::Session;
 use zweidraehte_editor::monitor::{Directory, Frame as Telegram};
+use zweidraehte_ets_files::vocabulary::Format;
 
 use crate::home::project_name;
 use crate::icons;
@@ -143,6 +144,20 @@ impl Names {
     /// What `value` means to `group`, or else its octets.
     pub fn value(&self, group: GroupAddress, value: &Value) -> String {
         self.directory.decode(group, value).map_or_else(|_| octets_of(value), |decoded| decoded.text)
+    }
+
+    pub fn group_name(&self, address: GroupAddress) -> Option<&str> {
+        self.directory.group_name(address)
+    }
+
+    /// The datapoint type of a group address, and how to read and write it.
+    pub fn data_type(&self, address: GroupAddress) -> Option<(&str, &Format)> {
+        self.directory.data_type(address)
+    }
+
+    /// Whether the devices take only secured telegrams to the group address.
+    pub fn is_secured(&self, address: GroupAddress) -> bool {
+        self.directory.is_secured(address)
     }
 
     /// The device of the project that has `address`.

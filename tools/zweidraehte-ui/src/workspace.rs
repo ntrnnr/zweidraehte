@@ -19,7 +19,7 @@ use zweidraehte_client::FoundInterface;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::OperationRequest;
 use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, StatusPoll, error_message};
-use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
+use zweidraehte_project::{AuthoredProject, NetId, ProjectDevice, ProjectDeviceId, SegmentRef};
 
 use crate::adding::AddForm;
 use crate::catalog::{import_report, unreadable_report};
@@ -301,6 +301,8 @@ enum PaneAction {
     Import,
     /// Do something with devices over the bus.
     Operate(Command),
+    /// Read or write a group address.
+    Access(NetId),
     Split(Direction),
     Close,
 }
@@ -2321,6 +2323,18 @@ impl Workspace {
             }
             Some((pane, PaneAction::Change(action))) => self.change(pane, action),
             Some((_, PaneAction::Operate(command))) => self.operate(command),
+            Some((_, PaneAction::Access(net))) => {
+                let project = self.session.editor().project();
+                if let Some(address) = project.nets.get(&net).map(|net| net.address) {
+                    // The way to the devices that it is for.
+                    let is_linked = |device: &&ProjectDevice| device.all_memberships().any(|link| link.net == net);
+                    let devices: Vec<_> =
+                        project.devices.values().filter(is_linked).map(|device| device.id.clone()).collect();
+
+                    monitor.access(address, || interfaces.preferred(&self.session, &devices));
+                    ui.ctx().request_repaint();
+                }
+            }
             Some((_, PaneAction::Import)) => self.pick_products(ui),
             Some((_, PaneAction::Edit(edits))) => {
                 if self.finish_typing() {
@@ -2541,6 +2555,13 @@ fn row_menu(
             let label = format!("{}  {}", icons::PROGRAM_DEVICE, texts().program);
             let command = ui.menu_button(label, |ui| operations::show_menu(ui, project, &devices)).inner.flatten();
             asked = command.map(PaneAction::Operate);
+            ui.separator();
+        }
+
+        if let [Item::Net(net)] = &items[..] {
+            if ui.button(format!("{}  {} …", icons::SEND, texts().send_access)).clicked() {
+                asked = Some(PaneAction::Access(net.clone()));
+            }
             ui.separator();
         }
 

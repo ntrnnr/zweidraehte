@@ -569,7 +569,7 @@ impl App {
                 }
             }
         }
-        self.monitor.show_dialog(ui);
+        self.monitor.show_dialog(ui, &mut self.interfaces);
     }
 
     fn show_problem(&mut self, ui: &mut Ui) {

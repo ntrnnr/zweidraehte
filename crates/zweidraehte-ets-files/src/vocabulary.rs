@@ -21,7 +21,9 @@ use crate::schema::schema_version_from_namespace;
 
 mod format;
 
-pub use format::{Content, DecodedPart, Format, WrongLength};
+pub use format::{
+    Content, DecodedPart, EncodeError, EncodedValue, EntryProblem, Format, Input, InputPart, WrongLength,
+};
 use format::{FormatElement, Parts};
 
 /// The names of one Master Data document.

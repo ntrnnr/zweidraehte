@@ -13,7 +13,10 @@
 //! whose telegrams are not acknowledged within a second. A front end that does
 //! not poll, such as a hidden window, costs no more memory than the limit.
 //!
-//! Nothing is sent to the bus: a [`CaptureConnection`] cannot.
+//! In bus monitor mode nothing can be sent, and a [`CaptureConnection`] has no
+//! way to. For telegrams the connection is a [`KnxBus`] with a tap, so that
+//! [`Capture::send`] can use it: many interfaces have no second one to give.
+//! By itself it sends nothing to the bus either.
 //!
 //! What an operation of this program says to a device is not among that, unless
 //! in bus monitor mode: an interface passes on only what is for its client or
@@ -27,11 +30,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use zweidraehte_client::{
-    BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, FoundInterface, IndividualAddress,
-    InterfaceAccess, RoutingTarget, SecureCredentials, SecureTunnelTarget,
+    BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, Direction, FoundInterface,
+    IndividualAddress, InterfaceAccess, KnxBus, RoutingTarget, SecureCredentials, SecureTunnelTarget,
 };
+use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 
 use crate::interface::target_label;
 use clock::InterfaceClock;
@@ -43,6 +47,7 @@ mod key_ring;
 mod openings;
 mod own;
 mod recording;
+mod sending;
 
 pub use directory::Directory;
 pub use files::{CaptureFileError, CaptureFormat};
@@ -50,6 +55,7 @@ pub use key_ring::KeyRing;
 pub use openings::Openings;
 pub use own::OwnTraffic;
 pub use recording::{Entry, Event, Frame, Recording, Source};
+pub use sending::{GroupCommand, GroupRequest, SendRefusal, Sending};
 
 /// How many entries a capture keeps. The oldest go first.
 ///
@@ -114,6 +120,9 @@ struct Run {
     state: Arc<Mutex<CaptureState>>,
     /// Set with every change of `state`, until the front end polls.
     has_changed: Arc<AtomicBool>,
+    /// The telegrams to send. `None` where the connection can only listen.
+    requests: Option<mpsc::UnboundedSender<GroupRequest>>,
+    sending: Arc<Mutex<Sending>>,
     /// Closed once the thread is through; nothing is ever sent.
     finished: Receiver<()>,
     thread: JoinHandle<()>,
@@ -164,7 +173,10 @@ impl Capture {
         let (finishing, finished) = channel();
         let state = Arc::new(Mutex::new(CaptureState::Connecting));
         let has_changed = Arc::new(AtomicBool::new(true));
+        let sending = Arc::default();
+        let (requests, requested) = mpsc::unbounded_channel();
 
+        let is_sender = can_send(&target, mode);
         let listener = Listener {
             source: Source::new(target_label(&target), mode),
             target,
@@ -172,6 +184,8 @@ impl Capture {
             state: state.clone(),
             has_changed: has_changed.clone(),
             inbox: self.inbox.clone(),
+            requested,
+            sending: Arc::clone(&sending),
             retry_pause: self.retry_pause,
             is_known,
             notify,
@@ -190,7 +204,8 @@ impl Capture {
             }
         });
 
-        self.run = Some(Run { stop, state, has_changed, finished, thread });
+        let requests = is_sender.then_some(requests);
+        self.run = Some(Run { stop, state, has_changed, requests, sending, finished, thread });
     }
 
     /// Give the interface back. It takes a moment, and [`state`](Self::state)
@@ -199,6 +214,29 @@ impl Capture {
         if let Some(run) = &self.run {
             run.request_stop();
         }
+    }
+
+    /// Send `request` over the connection that is listened to. It is recorded
+    /// like everything else, and [`sending`](Self::sending) tells how it goes.
+    ///
+    /// # Errors
+    ///
+    /// Nothing was sent, and nothing will be.
+    pub fn send(&mut self, request: GroupRequest) -> Result<(), SendRefusal> {
+        let run = self.run.as_ref().ok_or(SendRefusal::NotConnected)?;
+        if !matches!(self.state(), CaptureState::Receiving) {
+            return Err(SendRefusal::NotConnected);
+        }
+        let requests = run.requests.as_ref().ok_or(SendRefusal::ListensOnly)?;
+
+        *lock(&run.sending) = Sending::UnderWay;
+
+        requests.send(request).map_err(|_| SendRefusal::NotConnected)
+    }
+
+    /// What became of the telegram that was sent last.
+    pub fn sending(&self) -> Sending {
+        self.run.as_ref().map(|run| lock(&run.sending).clone()).unwrap_or_default()
     }
 
     /// Take over what was recorded in the meantime. Returns whether there was
@@ -327,6 +365,11 @@ pub fn capture_target(found: &FoundInterface, credentials: Option<&SecureCredent
     }
 }
 
+/// Whether a connection to `target` in `mode` can send to a group address.
+pub fn can_send(target: &BusTarget, mode: CaptureMode) -> bool {
+    mode == CaptureMode::Telegrams && !matches!(target, BusTarget::IpRouting(_) | BusTarget::IpDeviceManagement(_))
+}
+
 // ================================================================================
 // The thread
 // ================================================================================
@@ -340,6 +383,8 @@ struct Listener<N> {
     state: Arc<Mutex<CaptureState>>,
     has_changed: Arc<AtomicBool>,
     inbox: Arc<Mutex<Recording>>,
+    requested: mpsc::UnboundedReceiver<GroupRequest>,
+    sending: Arc<Mutex<Sending>>,
     retry_pause: Duration,
     /// It had a connection to this interface before.
     is_known: bool,
@@ -366,7 +411,12 @@ impl<N: Fn()> Listener<N> {
         self.set_state(CaptureState::Receiving);
 
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no driver is needed");
-        let _ = runtime.block_on(self.stopped.wait_for(|stopped| *stopped));
+        runtime.block_on(async {
+            while let Some(request) = self.next_request().await {
+                self.record(Event::Frame(Frame::own(request.confirmation(), None)));
+                self.set_sending(Sending::Done);
+            }
+        });
         self.set_state(CaptureState::Stopped);
     }
 
@@ -377,11 +427,15 @@ impl<N: Fn()> Listener<N> {
             // Opening is not interrupted by a stop. Half of it would leave a
             // USB interface in bus monitor mode, or a server with a tunnel
             // that nobody uses for two minutes. It has time limits of its own.
-            let error = match CaptureConnection::open(&self.target, self.source.mode).await {
+            let error = match self.open().await {
                 Ok(connection) => {
                     had_connection = true;
 
-                    match self.receive(connection).await {
+                    let ended = match connection {
+                        Connection::Bus(bus) => self.converse(*bus).await,
+                        Connection::Capture(connection) => self.receive(connection).await,
+                    };
+                    match ended {
                         Ok(()) => return Ok(()),
                         Err(Ended::NotClosed(error)) => return Err(error),
                         Err(Ended::Lost(error)) => {
@@ -406,6 +460,87 @@ impl<N: Fn()> Listener<N> {
         }
 
         Ok(())
+    }
+
+    /// The next telegram to send, or `None` once this was told to stop.
+    ///
+    /// Cancel-safe: dropping the future loses nothing.
+    async fn next_request(&mut self) -> Option<GroupRequest> {
+        tokio::select! {
+            // An error as well: the sender is gone with the `Capture`.
+            _ = self.stopped.wait_for(|stopped| *stopped) => None,
+            Some(request) = self.requested.recv() => Some(request),
+        }
+    }
+
+    async fn open(&self) -> BusResult<Connection> {
+        if !can_send(&self.target, self.source.mode) {
+            return CaptureConnection::open(&self.target, self.source.mode).await.map(Connection::Capture);
+        }
+
+        // The tap is called in the middle of the driver's work, so it only
+        // notes when that was.
+        let (passed_on, passing) = mpsc::unbounded_channel();
+        let tap = move |direction, cemi: &[u8], _medium| {
+            // Nobody listens any more while the connection is being closed.
+            let _ = passed_on.send(Passed { arrival: SystemTime::now(), direction, octets: cemi.into() });
+        };
+        let (bus, time_base) = KnxBus::builder().with_tap(tap).connect_timed(&self.target).await?;
+
+        Ok(Connection::Bus(Box::new(OpenBus { bus, passing, time_base })))
+    }
+
+    /// Record what goes over a connection that can send, and send what is
+    /// requested, until told to stop.
+    async fn converse(&mut self, OpenBus { bus, mut passing, time_base }: OpenBus) -> Result<(), Ended> {
+        self.source.medium = bus.medium();
+        let mut clock = InterfaceClock::new(time_base, self.source.medium);
+        self.record(Event::Connected(self.source.clone()));
+        self.set_state(CaptureState::Receiving);
+
+        loop {
+            let request = tokio::select! {
+                request = self.next_request() => request,
+                passed = passing.recv() => {
+                    let Some(passed) = passed else { break };
+                    self.record_passed(passed, clock.as_mut());
+                    continue;
+                }
+            };
+            let Some(request) = request else {
+                return bus.disconnect().await.map_err(Ended::NotClosed);
+            };
+
+            let outcome = request.send_over(&bus).await;
+            self.set_sending(outcome.map_or_else(|error| Sending::Failed(Arc::new(error)), |()| Sending::Done));
+        }
+
+        // The tap is gone with the connection.
+        let error = bus.disconnect().await.err().unwrap_or(BusError::Disconnected);
+        // What was requested meanwhile must not go out once it is back.
+        while self.requested.try_recv().is_ok() {
+            self.set_sending(Sending::Failed(Arc::new(BusError::Disconnected)));
+        }
+
+        Err(Ended::Lost(error))
+    }
+
+    fn record_passed(&self, Passed { arrival, direction, octets }: Passed, clock: Option<&mut InterfaceClock>) {
+        let code = octets.first().copied().map(CemiMessageCode::from);
+        // Its confirmation follows, with the same telegram.
+        if direction == Direction::Sent && code == Some(CemiMessageCode::LDataReq) {
+            return;
+        }
+
+        let time = match direction {
+            Direction::Received => clock.map_or(arrival, |clock| clock.time_of(&octets, arrival)),
+            _ => arrival,
+        };
+        let is_own = direction == Direction::Sent || code == Some(CemiMessageCode::LDataCon);
+        let medium = self.source.medium;
+        let frame = if is_own { Frame::own(octets, medium) } else { Frame::new(octets, medium) };
+
+        self.record_at(time, Event::Frame(frame));
     }
 
     /// Record what comes over `connection`, until told to stop.
@@ -459,6 +594,12 @@ impl<N: Fn()> Listener<N> {
         (self.notify)();
     }
 
+    fn set_sending(&self, new: Sending) {
+        *lock(&self.sending) = new;
+        self.has_changed.store(true, Ordering::Relaxed);
+        (self.notify)();
+    }
+
     fn set_state(&self, new: CaptureState) {
         {
             let mut state = lock(&self.state);
@@ -472,6 +613,28 @@ impl<N: Fn()> Listener<N> {
         }
         (self.notify)();
     }
+}
+
+/// An open connection, by what it can do.
+enum Connection {
+    Bus(Box<OpenBus>),
+    Capture(CaptureConnection),
+}
+
+/// A connection that can send.
+struct OpenBus {
+    bus: KnxBus,
+    /// Ends with the connection.
+    passing: mpsc::UnboundedReceiver<Passed>,
+    /// See [`CaptureConnection::time_base`].
+    time_base: Option<u32>,
+}
+
+/// A cEMI message that went over an [`OpenBus`].
+struct Passed {
+    arrival: SystemTime,
+    direction: Direction,
+    octets: Box<[u8]>,
 }
 
 /// How a connection came to its end, other than by a stop that went well.

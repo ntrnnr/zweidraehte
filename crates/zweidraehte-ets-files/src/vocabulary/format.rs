@@ -1,11 +1,11 @@
-//! How the octets of a value are to be read, as a Master Data document
-//! describes it for each datapoint subtype.
+//! How the octets of a value are to be read and written, as a Master Data
+//! document describes it for each datapoint subtype.
 //!
 //! One decoder for the description replaces code for every type, and also
-//! knows the types that a newer document adds.
+//! knows the types that a newer document adds. The same goes for the encoder.
 //!
 //! Whether a number is within the limits of its type is not checked, as the
-//! documents do not state them for every type.
+//! documents do not state them for every type. It only has to fit its bits.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -37,8 +37,17 @@ enum Kind {
     Integer { is_signed: bool, unit: String, coefficient: Option<f64> },
     Float { unit: String },
     Enumeration(BTreeMap<u64, String>),
-    Text { is_utf8: bool, has_fixed_length: bool },
+    Text { encoding: Encoding, has_fixed_length: bool },
     Reserved,
+}
+
+/// The characters of a text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Encoding {
+    Ascii,
+    /// ISO 8859-1, where each octet is the character of that number.
+    Latin1,
+    Utf8,
 }
 
 /// A part of a value that was read.
@@ -82,7 +91,129 @@ pub enum Content<'a> {
 #[error("the value does not have the length of its data type")]
 pub struct WrongLength;
 
+/// What a part of a value takes to be written.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub struct InputPart<'a> {
+    /// What the document calls it, or nothing.
+    pub name: &'a str,
+    pub input: Input<'a>,
+}
+
+/// What can be entered for a part of a value.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Input<'a> {
+    /// One of these codes, each with what it means.
+    Choice(Vec<(u64, &'a str)>),
+    Number {
+        unit: &'a str,
+    },
+    /// A text of no more than so many octets.
+    Text {
+        octets: usize,
+    },
+}
+
+/// A value as a telegram carries it. Exhaustive by design: these are the two
+/// ways a group service has for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EncodedValue {
+    /// Up to 6 bits, which share an octet with the service.
+    Short(u8),
+    Octets(Vec<u8>),
+}
+
+/// What was entered is no value of the type.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("part {} of the value: {problem}", part + 1)]
+#[non_exhaustive]
+pub struct EncodeError {
+    /// Which of the [`inputs`](Format::inputs) it is about.
+    pub part: usize,
+    pub problem: EntryProblem,
+}
+
+/// What is wrong with the text entered for a part.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum EntryProblem {
+    #[error("it is not a number")]
+    NoNumber,
+    #[error("it is not between {lowest} and {highest}")]
+    OutOfRange { lowest: String, highest: String },
+    #[error("it is longer than {octets} octets")]
+    TooLong { octets: usize },
+    #[error("the data type has no {0:?}")]
+    Character(char),
+}
+
 impl Format {
+    /// What there is to enter for a value, in the order of its parts.
+    pub fn inputs(&self) -> Vec<InputPart<'_>> {
+        let entered = self.parts.iter().filter(|part| part.kind != Kind::Reserved);
+
+        entered.map(|part| InputPart { name: &part.name, input: part.input() }).collect()
+    }
+
+    /// Write the value that was `entered`, with a text for each of the
+    /// [`inputs`](Self::inputs): a code, a number without its unit, or a text.
+    /// One that is missing counts as empty. What is reserved becomes 0.
+    ///
+    /// # Errors
+    ///
+    /// The first text that says nothing the type can have.
+    pub fn encode(&self, entered: &[impl AsRef<str>]) -> Result<EncodedValue, EncodeError> {
+        let mut index = 0;
+        let mut octets = Vec::new();
+        // The bits of the last octet that are not full yet.
+        let (mut open, mut open_bits) = (0u8, 0);
+
+        for part in &self.parts {
+            let mut text = "0";
+            let at = index;
+            if part.kind != Kind::Reserved {
+                text = entered.get(at).map_or("", AsRef::as_ref);
+                index += 1;
+            }
+            let problem = |problem| EncodeError { part: at, problem };
+
+            if let Kind::Text { encoding, has_fixed_length } = part.kind {
+                octets.extend(write_text(text, encoding, has_fixed_length, part.width / 8).map_err(problem)?);
+                continue;
+            }
+
+            let raw = part.write(text).map_err(problem)?;
+            for bit in (0..part.width).rev() {
+                open = open << 1 | (raw >> bit & 1) as u8;
+                open_bits += 1;
+
+                if open_bits == 8 {
+                    octets.push(std::mem::take(&mut open));
+                    open_bits = 0;
+                }
+            }
+        }
+
+        // The other way around in `decode_short`.
+        Ok(if self.width() <= 6 { EncodedValue::Short(open) } else { EncodedValue::Octets(octets) })
+    }
+
+    /// What to enter for the value that was read into `parts`. Something that
+    /// cannot be entered is empty, such as an invalid number.
+    pub fn as_entered(&self, parts: &[DecodedPart<'_>]) -> Vec<String> {
+        let entered = parts.iter().filter_map(|part| match &part.content {
+            Content::Bit { is_set, .. } => Some(u8::from(*is_set).to_string()),
+            Content::Number { value, .. } => Some(value.clone()),
+            Content::Enumeration { code, .. } => Some(code.to_string()),
+            Content::Text(text) => Some(text.clone()),
+            Content::Invalid => Some(String::new()),
+            Content::Reserved(_) => None,
+        });
+
+        entered.collect()
+    }
+
     /// Read a value that has octets of its own.
     ///
     /// # Errors
@@ -141,8 +272,8 @@ impl Format {
 
 impl Part {
     fn read(&self, octets: &[u8], bits: Range<usize>) -> Content<'_> {
-        if let Kind::Text { is_utf8, .. } = self.kind {
-            return Content::Text(read_text(&octets[bits.start / 8..bits.end / 8], is_utf8));
+        if let Kind::Text { encoding, .. } = self.kind {
+            return Content::Text(read_text(&octets[bits.start / 8..bits.end / 8], encoding));
         }
         let raw = read_bits(octets, bits);
 
@@ -160,8 +291,7 @@ impl Part {
 
                 Content::Number { value, unit }
             }
-            // 03/07/02 §3.10
-            Kind::Float { .. } if self.width == 16 && raw == 0x7FFF => Content::Invalid,
+            Kind::Float { .. } if self.width == 16 && raw == u64::from(KnxFloat16::INVALID) => Content::Invalid,
             Kind::Float { unit } if self.width == 16 => {
                 let float = KnxFloat16::from_raw(raw as u16);
 
@@ -173,6 +303,109 @@ impl Part {
             Kind::Reserved => Content::Reserved(raw),
         }
     }
+
+    fn input(&self) -> Input<'_> {
+        match &self.kind {
+            Kind::Bit { cleared, set } => Input::Choice(vec![(0, cleared), (1, set)]),
+            Kind::Enumeration(texts) => {
+                Input::Choice(texts.iter().map(|(code, text)| (*code, text.as_str())).collect())
+            }
+            Kind::Integer { unit, .. } | Kind::Float { unit } => Input::Number { unit },
+            Kind::Text { .. } => Input::Text { octets: self.width / 8 },
+            Kind::Reserved => unreachable!("nothing is entered for it"),
+        }
+    }
+
+    /// The bits for what was entered. A text has no such.
+    fn write(&self, text: &str) -> Result<u64, EntryProblem> {
+        // The comma is what a German keyboard has beside its digits.
+        let text = text.trim().replace(',', ".");
+        let mask = u64::MAX >> (64 - self.width);
+
+        match &self.kind {
+            Kind::Bit { .. } | Kind::Enumeration(_) | Kind::Reserved => {
+                let code = text.parse::<u64>().map_err(|_| EntryProblem::NoNumber)?;
+
+                if code <= mask { Ok(code) } else { Err(out_of_range(0, mask)) }
+            }
+            Kind::Integer { is_signed, coefficient, .. } => {
+                let (lowest, highest) = if *is_signed {
+                    (-(1i128 << (self.width - 1)), (1i128 << (self.width - 1)) - 1)
+                } else {
+                    (0, i128::from(mask))
+                };
+                let integer = match coefficient {
+                    // Not over a floating-point number, which has fewer digits.
+                    None => text.parse::<i128>().map_err(|_| EntryProblem::NoNumber)?,
+                    // One that is too large ends up at the limit of the integer.
+                    Some(coefficient) => (parse_finite(&text)? / coefficient).round() as i128,
+                };
+
+                if (lowest..=highest).contains(&integer) {
+                    // A negative one has all the bits above its sign set.
+                    return Ok(integer as u64 & mask);
+                }
+                Err(match coefficient {
+                    None => out_of_range(lowest, highest),
+                    Some(coefficient) => out_of_range(scaled(lowest, *coefficient), scaled(highest, *coefficient)),
+                })
+            }
+            Kind::Float { .. } if self.width == 16 => {
+                // A number that is too large ends up at the limit of the
+                // integer, which is too large as well.
+                let hundredths = (parse_finite(&text)? * 100.0).round() as i32;
+                let float = KnxFloat16::from_hundredths(hundredths);
+
+                // The highest one of all stands for invalid data.
+                float.map(|float| float.as_raw().into()).ok_or_else(|| out_of_range("-671088.64", "670433.28"))
+            }
+            Kind::Float { .. } => {
+                let float = parse_finite(&text)? as f32;
+
+                if float.is_finite() { Ok(float.to_bits().into()) } else { Err(out_of_range(f32::MIN, f32::MAX)) }
+            }
+            Kind::Text { .. } => unreachable!("a text is written in octets"),
+        }
+    }
+}
+
+fn parse_finite(text: &str) -> Result<f64, EntryProblem> {
+    text.parse::<f64>().ok().filter(|number| number.is_finite()).ok_or(EntryProblem::NoNumber)
+}
+
+fn out_of_range(lowest: impl fmt::Display, highest: impl fmt::Display) -> EntryProblem {
+    EntryProblem::OutOfRange { lowest: lowest.to_string(), highest: highest.to_string() }
+}
+
+/// The octets of `text`, of which there may be `limit`.
+fn write_text(text: &str, encoding: Encoding, has_fixed_length: bool, limit: usize) -> Result<Vec<u8>, EntryProblem> {
+    // A zero ends a text, so there can be none in it.
+    let is_known = |character: &char| match encoding {
+        Encoding::Ascii => ('\u{1}'..='\u{7F}').contains(character),
+        Encoding::Latin1 => ('\u{1}'..='\u{FF}').contains(character),
+        Encoding::Utf8 => *character != '\0',
+    };
+    if let Some(unknown) = text.chars().find(|character| !is_known(character)) {
+        return Err(EntryProblem::Character(unknown));
+    }
+
+    let mut octets = match encoding {
+        Encoding::Utf8 => text.as_bytes().to_vec(),
+        // The number of each character was found to fit an octet.
+        Encoding::Ascii | Encoding::Latin1 => text.chars().map(|character| character as u8).collect(),
+    };
+    // One without a fixed length ends with a zero (03/07/02 §3.24, §3.27).
+    if !has_fixed_length {
+        octets.push(0);
+    }
+    if octets.len() > limit {
+        return Err(EntryProblem::TooLong { octets: limit - usize::from(!has_fixed_length) });
+    }
+    if has_fixed_length {
+        octets.resize(limit, 0);
+    }
+
+    Ok(octets)
 }
 
 /// `integer` times `coefficient`, with the decimals that tell it from its
@@ -185,15 +418,13 @@ fn scaled(integer: i128, coefficient: f64) -> String {
 
 /// The characters up to the first zero, which fills up a text that is shorter
 /// than its type.
-fn read_text(octets: &[u8], is_utf8: bool) -> String {
+fn read_text(octets: &[u8], encoding: Encoding) -> String {
     let octets = octets.split(|octet| *octet == 0).next().unwrap_or_default();
 
-    if is_utf8 {
-        String::from_utf8_lossy(octets).into_owned()
-    } else {
-        // ISO 8859-1, of which ASCII is a part: each octet is the character of
-        // that number.
-        octets.iter().map(|octet| char::from(*octet)).collect()
+    match encoding {
+        Encoding::Utf8 => String::from_utf8_lossy(octets).into_owned(),
+        // A device may send more than ASCII although its type has no more.
+        Encoding::Ascii | Encoding::Latin1 => octets.iter().map(|octet| char::from(*octet)).collect(),
     }
 }
 
@@ -347,7 +578,12 @@ impl PartElement {
                 (name, width, Kind::Enumeration(texts.collect()))
             }
             Self::String(StringElement { name, width, encoding, has_variable_length }) => {
-                let kind = Kind::Text { is_utf8: encoding == "utf-8", has_fixed_length: !has_variable_length };
+                let encoding = match encoding.as_str() {
+                    "utf-8" => Encoding::Utf8,
+                    "us-ascii" => Encoding::Ascii,
+                    _ => Encoding::Latin1,
+                };
+                let kind = Kind::Text { encoding, has_fixed_length: !has_variable_length };
 
                 return width.is_multiple_of(8).then_some(Part { name, width, kind });
             }
@@ -509,7 +745,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn values_are_written_as_the_document_describes_them() {
+        let vocabulary = vocabulary();
+        let format = |id| vocabulary.datapoint_types().find(id).and_then(|subtype| subtype.format.as_ref());
+        let encode = |id, entered: &[&str]| format(id).expect("it can be written").encode(entered);
+
+        for (id, entered, expected) in [
+            ("5.001", &["50.2"][..], &[0x80][..]),
+            ("5.001", &[" 100 "], &[0xFF]),
+            ("7.001", &["1500"], &[0x00, 0x0F]),
+            ("8.001", &["-0,01"], &[0xFF, 0xFF]),
+            ("9.001", &["21.5"], &[0x0C, 0x33]),
+            ("9.001", &["-30"], &[0x8A, 0x24]),
+            ("10.001", &["1", "10", "15", "30"], &[0x2A, 0x0F, 0x1E]),
+            ("14.001", &["9.81"], &[0x41, 0x1C, 0xF5, 0xC3]),
+            ("16.001", &["Küc"], &[b'K', 0xFC, b'c', 0]),
+            ("28.001", &["ü"], &[0xC3, 0xBC, 0]),
+            ("29.001", &["-1"], &[0xFF; 8]),
+        ] {
+            assert_eq!(encode(id, entered), Ok(EncodedValue::Octets(expected.to_vec())), "{id} {entered:?}");
+        }
+
+        for (id, entered, expected) in
+            [("1.001", &["1"][..], 1), ("2.001", &["1", "0"], 0b10), ("3.001", &["1", "3"], 0b1011)]
+        {
+            assert_eq!(encode(id, entered), Ok(EncodedValue::Short(expected)), "{id} {entered:?}");
+        }
+
+        for (id, entered, expected) in [
+            ("5.001", &["101"][..], "part 1 of the value: it is not between 0.0 and 100.0"),
+            ("5.001", &["1e99"], "part 1 of the value: it is not between 0.0 and 100.0"),
+            ("5.001", &["NaN"], "part 1 of the value: it is not a number"),
+            ("9.001", &["warm"], "part 1 of the value: it is not a number"),
+            ("9.001", &["700000"], "part 1 of the value: it is not between -671088.64 and 670433.28"),
+            // It would be the value that says that there is none.
+            ("9.001", &["670760.96"], "part 1 of the value: it is not between -671088.64 and 670433.28"),
+            ("9.001", &["-1e99"], "part 1 of the value: it is not between -671088.64 and 670433.28"),
+            ("10.001", &["1", "32"], "part 2 of the value: it is not between 0 and 31"),
+            ("10.001", &["1", "10"], "part 3 of the value: it is not a number"),
+            ("14.001", &["1e39"], "part 1 of the value: it is not between"),
+            ("16.001", &["Küche"], "part 1 of the value: it is longer than 4 octets"),
+            ("16.001", &["5 €"], "part 1 of the value: the data type has no '€'"),
+            ("28.001", &["123456"], "part 1 of the value: it is longer than 5 octets"),
+            ("29.001", &["9223372036854775808"], "part 1 of the value: it is not between -9223372036854775808 and"),
+        ] {
+            let error = encode(id, entered).expect_err("it is no value").to_string();
+            assert!(error.starts_with(expected), "{id} {entered:?}: {error}");
+        }
+    }
+
+    /// Reads `octets` and writes what was read. Both have to say the same.
+    fn survives(format: &Format, value: &EncodedValue) -> bool {
+        let read = |value: &EncodedValue| match value {
+            EncodedValue::Short(value) => format.decode_short(*value).ok(),
+            EncodedValue::Octets(octets) => format.decode(octets).ok(),
+        };
+        let says = |value: &EncodedValue| {
+            let parts = read(value)?;
+            let parts = parts.into_iter().filter(|part| !matches!(part.content, Content::Reserved(_)));
+
+            Some(parts.map(|part| part.content.to_string()).collect::<Vec<_>>())
+        };
+        // Of another length, or a value that nobody can enter.
+        let Some(parts) = read(value) else { return true };
+        let Ok(written) = format.encode(&format.as_entered(&parts)) else {
+            return parts.iter().any(|part| match &part.content {
+                Content::Invalid => true,
+                Content::Number { value, .. } => value.parse::<f64>().is_ok_and(|number| !number.is_finite()),
+                // What was no UTF-8 takes more octets than before, and one
+                // that filled all of them has no room for the zero.
+                Content::Text(_) => true,
+                _ => false,
+            });
+        };
+
+        says(&written) == says(value)
+    }
+
     quickcheck! {
+        fn what_was_read_can_be_written(octets: Vec<u8>, short: u8) -> bool {
+            let vocabulary = vocabulary();
+            let mut subtypes = vocabulary.datapoint_types().main_types().iter().flat_map(|main| &main.subtypes);
+
+            subtypes.all(|subtype| {
+                let Some(format) = &subtype.format else { return true };
+                // Most octets at random would have the wrong length.
+                let fitting = octets.iter().copied().chain(std::iter::repeat(short)).take(format.width() / 8);
+
+                survives(format, &EncodedValue::Short(short & 0x3F))
+                    && survives(format, &EncodedValue::Octets(fitting.collect()))
+            })
+        }
+
         fn no_value_makes_the_decoder_panic(octets: Vec<u8>, short: u8) -> bool {
             let vocabulary = vocabulary();
             let subtypes = vocabulary.datapoint_types().main_types().iter().flat_map(|main| &main.subtypes);

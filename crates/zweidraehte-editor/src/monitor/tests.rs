@@ -3,12 +3,13 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Instant;
 
-use zweidraehte_client::{BusMedium, Direction, IndividualAddress, KnxBus, SecuredServices};
+use zweidraehte_client::{BusMedium, Direction, GroupAddress, IndividualAddress, KnxBus, SecuredServices};
+use zweidraehte_dissect::Value;
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder, DisconnectResponseBuilder,
-    KNXnetIPServiceType, TunnelingFeatureResponseBuilder, TunnelingRequestBuilder, peek_service_type,
-    tunneling_feature_id,
+    KNXnetIPServiceType, TunnelingAckBuilder, TunnelingFeatureResponseBuilder, TunnelingRequest,
+    TunnelingRequestBuilder, peek_service_type, tunneling_feature_id,
 };
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
 
@@ -37,6 +38,11 @@ enum Answer {
     Vanish(Vec<Vec<u8>>),
     /// Deliver the frames, and keep the connection until the client ends it.
     Stay(Vec<Vec<u8>>),
+    /// Take the connection, and answer nothing after that.
+    Ignore,
+    /// Confirm as many telegrams of the client as there are items, each
+    /// followed by the answer of a device if there is one. Then stay.
+    Confirm(Vec<Option<Vec<u8>>>),
 }
 
 fn octets(packet: &impl SerializablePacket) -> Vec<u8> {
@@ -68,13 +74,16 @@ fn serve(answers: Vec<Answer>) -> (BusTarget, JoinHandle<Vec<TunnelingLayer>>) {
             let send = |packet: Vec<u8>| {
                 socket.send_to(&packet, client).expect("the client is on this machine");
             };
-            let (frames, stays) = match answer {
+            let ignores = matches!(answer, Answer::Ignore);
+            let (frames, confirmed, stays) = match answer {
                 Answer::Refuse(status) => {
                     send(octets(&ConnectResponseBuilder::new(0, status, here, None)));
                     continue;
                 }
-                Answer::Vanish(frames) => (frames, false),
-                Answer::Stay(frames) => (frames, true),
+                Answer::Ignore => (Vec::new(), Vec::new(), true),
+                Answer::Vanish(frames) => (frames, Vec::new(), false),
+                Answer::Stay(frames) => (frames, Vec::new(), true),
+                Answer::Confirm(answers) => (Vec::new(), answers, true),
             };
 
             let crd = CRD::Tunnel(TunnelingCRD::new(IndividualAddress::new(1, 1, 250)));
@@ -95,9 +104,29 @@ fn serve(answers: Vec<Answer>) -> (BusTarget, JoinHandle<Vec<TunnelingLayer>>) {
                 }
             }
 
+            if ignores {
+                continue;
+            }
+
             for (sequence, frame) in (answered..).zip(&frames) {
                 send(octets(&TunnelingRequestBuilder::with_payload(CHANNEL, sequence, frame)));
                 wait_for(&socket, KNXnetIPServiceType::TunnelingAck);
+            }
+
+            for answer in confirmed {
+                let (request, _) = wait_for(&socket, KNXnetIPServiceType::TunnelingRequest);
+                let mut telegram = &request[..];
+                let header = telegram.parse::<TunnelingRequest>().expect("a TUNNELING_REQUEST");
+                let no_error = ConnectionStatus::NoError;
+                send(octets(&TunnelingAckBuilder::new(CHANNEL, header.sequence_counter, no_error)));
+
+                let mut confirmation = telegram.to_vec();
+                confirmation[0] = CemiMessageCode::LDataCon.into();
+                for frame in [confirmation].into_iter().chain(answer) {
+                    send(octets(&TunnelingRequestBuilder::with_payload(CHANNEL, answered, &frame)));
+                    wait_for(&socket, KNXnetIPServiceType::TunnelingAck);
+                    answered += 1;
+                }
             }
 
             if stays {
@@ -201,7 +230,7 @@ fn a_server_that_goes_and_comes_back_is_captured_again() {
         "connected, Telegrams",
         "frame 29",
         "frame 29",
-        "disconnected: tunnel disconnected by server",
+        "disconnected: the bus stopped on a failure: tunnel disconnected by server",
         "connected, Telegrams",
         "frame 29",
     ]);
@@ -408,6 +437,106 @@ fn a_capture_that_goes_on_waits_for_its_interface() {
 
     poll_until(&mut capture, &notified, |capture| capture.recording().len() == 2);
     assert_eq!(described(&capture), ["connected, Telegrams", "frame 29"]);
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+// ================================================================================
+// Sending
+// ================================================================================
+
+fn request(service: GroupCommand) -> GroupRequest {
+    GroupRequest { group: GroupAddress::from_three_level(1, 2, 3), service }
+}
+
+/// The octets of every telegram, and whether it is our own.
+fn telegrams(capture: &Capture) -> Vec<(bool, Vec<u8>)> {
+    let frames = capture.recording().iter().filter_map(|entry| match &entry.event {
+        Event::Frame(frame) => Some((frame.is_own, frame.octets.to_vec())),
+        _ => None,
+    });
+
+    frames.collect()
+}
+
+#[test]
+fn a_telegram_goes_over_the_connection_that_is_listened_to() {
+    let response = [&TELEGRAM[..10], &[0x41]].concat();
+    let (target, serving) = serve(vec![Answer::Confirm(vec![Some(response.clone()), None, None])]);
+    let mut capture = capture(10);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+    assert!(matches!(capture.sending(), Sending::Idle));
+
+    for (service, recorded) in [
+        (GroupCommand::Read, 2),
+        (GroupCommand::Write(Value::Short(1)), 3),
+        (GroupCommand::Respond(Value::Octets(vec![0x0C, 0x33])), 4),
+    ] {
+        capture.send(request(service)).expect("the interface is connected");
+        poll_until(&mut capture, &notified, |capture| {
+            telegrams(capture).len() == recorded && matches!(capture.sending(), Sending::Done)
+        });
+    }
+
+    // The tunnel has the address 1.1.250.
+    let confirmed = |length, apdu: &[u8]| {
+        let head = [0x2E, 0x00, 0xBC, 0xE0, 0x11, 0xFA, 0x0A, 0x03, length, 0x00];
+
+        (true, [&head[..], apdu].concat())
+    };
+    assert_eq!(telegrams(&capture), [
+        confirmed(1, &[0x00]),
+        (false, response),
+        confirmed(1, &[0x81]),
+        confirmed(3, &[0x40, 0x0C, 0x33]),
+    ]);
+
+    drop(capture);
+    assert_eq!(serving.join().expect("the server ran"), [TunnelingLayer::LinkLayer]);
+}
+
+#[test]
+fn nothing_is_sent_without_a_connection_that_can() {
+    let write = || request(GroupCommand::Write(Value::Short(1)));
+    let (target, serving) = serve(vec![Answer::Stay(vec![ACKNOWLEDGE_AFTER_A_GAP.to_vec()])]);
+    let mut capture = capture(10);
+    assert_eq!(capture.send(write()), Err(SendRefusal::NotConnected));
+
+    let notified = start(&mut capture, target, CaptureMode::BusMonitor);
+    poll_until(&mut capture, &notified, |capture| capture.recording().len() == 3);
+    assert_eq!(capture.send(write()), Err(SendRefusal::ListensOnly));
+
+    capture.stop();
+    assert_eq!(capture.send(write()), Err(SendRefusal::NotConnected));
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+/// A telegram that the server never acknowledged is not sent again once the
+/// connection is back: that may be hours later.
+#[test]
+fn a_telegram_does_not_outlive_its_connection() {
+    let (target, serving) = serve(vec![Answer::Ignore, Answer::Confirm(vec![None])]);
+    let mut capture = capture(20);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+
+    // The second one waits behind it.
+    capture.send(request(GroupCommand::Write(Value::Short(1)))).expect("the interface is connected");
+    capture.send(request(GroupCommand::Write(Value::Short(0)))).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| matches!(capture.sending(), Sending::Failed(_)));
+    let connections = |capture: &Capture| {
+        capture.recording().iter().filter(|entry| matches!(entry.event, Event::Connected(_))).count()
+    };
+    poll_until(&mut capture, &notified, |capture| {
+        connections(capture) == 2 && matches!(capture.state(), CaptureState::Receiving)
+    });
+    assert!(telegrams(&capture).is_empty());
+
+    capture.send(request(GroupCommand::Read)).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| !telegrams(capture).is_empty());
+    assert_eq!(telegrams(&capture)[0].1[8..], [0x01, 0x00, 0x00], "it is the read");
     drop(capture);
     serving.join().expect("the server ran");
 }

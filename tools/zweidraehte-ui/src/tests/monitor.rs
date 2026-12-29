@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use chrono::Local;
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, Direction};
+use zweidraehte_editor::interface::{InterfaceSelection, PinnedInterface};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::monitor::{CaptureFormat, Event, Frame, Source};
 use zweidraehte_editor::worker::{ProgrammingOperation, WorkerMessage};
@@ -1505,4 +1506,191 @@ fn the_user_can_start_at_once_and_is_not_asked_without_need() {
     // A server has more tunnels than that of the operation.
     let (_project, mut harness, _bus) = start_beside_an_operation(CaptureMode::Telegrams, server("Line", false));
     assert!(harness.state_mut().monitor_mut().is_running());
+}
+
+// ================================================================================
+// Sending
+// ================================================================================
+
+/// The group addresses of the open house, without an interface that is opened.
+/// The hall light is not secured, unlike that of the kitchen.
+fn group_addresses<'a>() -> (Project, Harness<'a, App>) {
+    let (project, mut harness) = monitor_with_house(Theme::Light);
+    harness.state_mut().monitor_mut().open_nothing();
+    show_group_addresses(&mut harness);
+
+    (project, harness)
+}
+
+fn show_group_addresses(harness: &mut Harness<'_, App>) {
+    harness.get_by_role_and_label(Role::Tab, "house").click();
+    harness.run();
+    if harness.query_by_label("View: Group addresses").is_none() {
+        press(harness, "View: Buildings");
+        harness.get_all_by_label_contains("Group addresses").last().expect("the menu is open").click();
+        harness.run();
+    }
+}
+
+fn net_row<'h>(harness: &'h Harness<'_, App>, address: &str) -> egui_kittest::Node<'h> {
+    let start = format!("{address} ");
+    let mut rows = harness.query_all_by_role(Role::Row);
+
+    rows.find(|row| row.accesskit_node().label().is_some_and(|label| label.starts_with(&start)))
+        .expect("the group address is in sight")
+}
+
+fn ask_for(harness: &mut Harness<'_, App>, address: &str) {
+    net_row(harness, address).click_secondary();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Read or write value").click();
+    harness.run_steps(3);
+}
+
+fn press_button(harness: &mut Harness<'_, App>, name: &str) {
+    harness.get_by_role_and_label(Role::Button, name).click();
+    harness.run_steps(3);
+}
+
+#[test]
+fn a_group_address_is_written_where_it_stands_which_starts_the_monitor() {
+    let (_project, mut harness) = group_addresses();
+    let line = server("Line", false);
+    harness.state_mut().interfaces_mut().take(vec![line.clone()]);
+    let pinned = PinnedInterface::of(&line).expect("it can be kept");
+    let selection = InterfaceSelection::Pinned(pinned);
+    harness.state_mut().session_mut().use_interface(selection).expect("the interface is there");
+
+    ask_for(&mut harness, "1/0/2");
+    harness.get_by_label("Last value: not seen yet");
+    harness.get_by_label_contains("This starts the monitor");
+    assert!(!harness.state_mut().monitor_mut().is_running());
+
+    // The first choice is there already.
+    harness.get_by_role_and_label(Role::ComboBox, "Value").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("On").last().expect("the list is open").click();
+    harness.run_steps(3);
+    press_button(&mut harness, "Write");
+    wait_until(&mut harness, |harness| harness.query_by_label("Last value: On").is_some());
+    assert!(harness.state_mut().monitor_mut().is_running());
+    wait_until(&mut harness, |harness| harness.query_by_label("Sent").is_some());
+
+    press_button(&mut harness, "Read");
+    press_button(&mut harness, "Close");
+    assert!(net_row(&harness, "1/0/2").accesskit_node().label().is_some_and(|label| label.ends_with(" On")));
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    let sent = rows(&harness);
+    for (row, service) in sent.iter().zip(["A_GroupValue_Write On", "A_GroupValue_Read"]) {
+        assert!(row.contains(" 1.1.250 1/0/2 Hall light ") && row.ends_with(service), "{sent:?}");
+    }
+    assert_eq!(sent.len(), 2);
+}
+
+#[test]
+fn a_group_address_is_not_written_without_a_way_to_do_it_right() {
+    let (_project, mut harness) = group_addresses();
+    let is_disabled = |harness: &Harness<'_, App>, name: &str| {
+        harness.get_by_role_and_label(Role::Button, name).accesskit_node().is_disabled()
+    };
+
+    // No interface is chosen, and none can be told from the project.
+    ask_for(&mut harness, "1/0/2");
+    press_button(&mut harness, "Write");
+    harness.get_by_label("Choose an interface to see the traffic on its bus.");
+    assert!(!harness.state_mut().monitor_mut().is_running());
+    press_button(&mut harness, "Close");
+
+    ask_for(&mut harness, "1/0/1");
+    harness.get_by_label_contains("only secured telegrams");
+    assert!(is_disabled(&harness, "Write") && is_disabled(&harness, "Read"));
+    press_button(&mut harness, "Close");
+
+    harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::BusMonitor);
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+    ask_for(&mut harness, "1/0/2");
+    harness.get_by_label("Nothing can be sent in bus monitor mode");
+    assert!(is_disabled(&harness, "Write") && is_disabled(&harness, "Read"));
+}
+
+/// A telegram that has to wait for an operation would go out when nobody
+/// expects it any more.
+#[test]
+fn what_was_to_be_sent_is_forgotten_when_the_start_has_to_wait() {
+    let (_project, mut harness, bus) = start_beside_an_operation(CaptureMode::Telegrams, stick());
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+
+    press_button(&mut harness, &format!("{} Send", icons::SEND));
+    for (field, text) in [("To", "1/2/3"), ("Value (hexadecimal)", "01")] {
+        harness.get_by_role_and_label(Role::TextInput, field).click();
+        harness.run_steps(3);
+        harness.event(egui::Event::Text(text.into()));
+        harness.run_steps(3);
+    }
+    press_button(&mut harness, "Send");
+    harness.get_by_label("Start afterwards").click();
+    harness.run_steps(5);
+    harness.get_by_label_contains("an operation uses the interface");
+
+    bus.say(WorkerMessage::Done(Err("there is no bus".into())));
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+    harness.run_steps(5);
+    assert!(rows(&harness).iter().all(|row| !row.contains("A_GroupValue")), "{:?}", rows(&harness));
+}
+
+#[test]
+fn a_recorded_telegram_can_be_changed_and_sent_again() {
+    let mut harness = monitor(Theme::Light, [switch(1)]);
+    harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::Telegrams);
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Receiving").is_some());
+
+    choose_in_menu(&mut harness, "1", "Send again");
+    harness.run_steps(3);
+    let value = |harness: &Harness<'_, App>| {
+        harness.get_by_role_and_label(Role::TextInput, "Value (hexadecimal)").accesskit_node().value()
+    };
+    assert_eq!(value(&harness).as_deref(), Some("01"));
+
+    press_button(&mut harness, "Send");
+    wait_until(&mut harness, |harness| {
+        rows(harness).iter().any(|row| row.contains(" 1.1.250 1/2/3 ") && row.ends_with("A_GroupValue_Write 01"))
+    });
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_forms_for_sending_draw_in_both_languages() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+    let save = |harness: &mut Harness<'_, App>, name: &str| {
+        for (language, suffix) in [(Language::English, "english"), (Language::German, "german")] {
+            set_language(language);
+            harness.run_steps(5);
+            let picture = harness.render().expect("the adapter draws");
+            let file = directory.join(format!("{name}-{suffix}.png"));
+            picture.save(file).expect("the directory can be written to");
+        }
+        set_language(Language::English);
+        harness.run_steps(3);
+    };
+
+    let (_project, mut harness) = group_addresses();
+    harness.state_mut().monitor_mut().choose(server("Line", false), CaptureMode::Telegrams);
+    net_row(&harness, "1/0/2").click_secondary();
+    harness.run_steps(3);
+    save(&mut harness, "send-menu");
+    harness.get_by_label_contains("Read or write value").click();
+    harness.run_steps(3);
+    press_button(&mut harness, "Write");
+    wait_until(&mut harness, |harness| harness.query_by_label("Sent").is_some());
+    save(&mut harness, "send-dialog");
+    press_button(&mut harness, "Close");
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    choose_in_menu(&mut harness, "1", "Send again");
+    harness.run_steps(5);
+    save(&mut harness, "send-bar");
 }
