@@ -342,6 +342,11 @@ impl FieldKey {
         Self(key)
     }
 
+    /// The same for a constant, which cannot be checked. A test has to.
+    pub(crate) const fn unchecked(key: &'static str) -> Self {
+        Self(key)
+    }
+
     /// Every key there is, in the order of the alphabet.
     pub fn all() -> impl Iterator<Item = Self> {
         FIELD_KEYS.iter().map(|key| Self(key))

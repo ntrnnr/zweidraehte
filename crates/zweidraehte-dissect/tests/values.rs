@@ -2,6 +2,7 @@
 
 mod common;
 
+use zweidraehte_dissect::compose::Draft;
 use zweidraehte_dissect::{
     DecodedValue, Dissection, Dissector, Field, FindingKind, Medium, Undecoded, Value, ValuePart, Values,
 };
@@ -88,4 +89,17 @@ fn a_value_that_does_not_fit_its_type_stays_octets() {
 
     let dissection = dissect("00 80 0C 33", &Always(Err(Undecoded::UnknownType)));
     assert!(dissection.findings.is_empty());
+}
+
+/// A draft has the octets, also where the tree shows what they mean.
+#[test]
+fn a_decoded_value_is_in_the_draft() {
+    let short = decoded("Increase, StepCode 3", vec![part("", "Increase", 1), part("StepCode", "3", 3)]);
+    let long = decoded("21.5 °C", vec![part("", "21.5 °C", 16)]);
+
+    for (tpdu, values) in [("00 8B", short), ("00 80 0C 33", long)] {
+        let draft = Draft::of(&dissect(tpdu, &values)).expect("a group telegram has a form");
+        let message = draft.message().expect("the telegram was complete");
+        assert_eq!(message[9..], common::hex(tpdu));
+    }
 }

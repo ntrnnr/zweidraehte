@@ -25,7 +25,8 @@
 //! opens them, given somebody who has [`Keys`], and the [`Dissector`] shows what
 //! was in them as a [`Source`] of its own.
 //!
-//! An [`Expression`] finds telegrams by their fields.
+//! An [`Expression`] finds telegrams by their fields. The way back from fields
+//! to a telegram is in [`compose`].
 //!
 //! # What can be relied on
 //!
@@ -45,6 +46,7 @@
 mod apdu;
 mod cemi;
 mod completion;
+pub mod compose;
 mod contents;
 mod decrypter;
 mod dissect;

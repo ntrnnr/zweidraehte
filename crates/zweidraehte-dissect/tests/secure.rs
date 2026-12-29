@@ -2,6 +2,7 @@
 
 mod common;
 
+use zweidraehte_dissect::compose::{Draft, Recipient};
 use zweidraehte_dissect::{
     Decrypter, Dissection, Dissector, FindingKind, KeyKind, KeyName, KeyOwner, Keys, KnownKey, Medium, SourceKind,
     Value, dissect_cemi,
@@ -417,4 +418,24 @@ fn an_old_sequence_number_is_a_finding() {
     assert_eq!(findings(&secured_value(&GROUP_KEY, 6)), []);
     // A sender has one counter for all of its group keys.
     assert_eq!(findings(&secured_value(&OLD_GROUP_KEY, 5)), old(6));
+}
+
+// ================================================================================
+// Sent again
+// ================================================================================
+
+/// The draft is the service in the envelope, without the security. Whoever
+/// sends it has to secure it again, or to say that it is plain.
+#[test]
+fn an_opened_telegram_becomes_a_plain_draft() {
+    let dissection = dissect(&secured_value(&GROUP_KEY, 1), &group_keys());
+    let draft = Draft::of(&dissection).expect("the service was opened");
+
+    assert_eq!(draft.form.service, "A_GroupValue_Write");
+    assert_eq!(draft.envelope.recipient, Recipient::Group(GroupAddress(common::DESTINATION)));
+    let message = draft.message().expect("the telegram was complete");
+    assert_eq!(message[9..], [0x00, 0x81]);
+
+    let closed = dissect(&secured_value(&GROUP_KEY, 1), &KeyList::default());
+    assert_eq!(Draft::of(&closed), None);
 }
