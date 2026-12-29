@@ -10,7 +10,7 @@
 use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
-use zweidraehte_dissect::FindingKind;
+use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
 
 mod english;
 mod german;
@@ -214,6 +214,8 @@ pub struct Texts {
     pub monitor_frame: &'static str,
     pub monitor_decrypted: &'static str,
     pub monitor_clear_filter: &'static str,
+    pub monitor_filter_help: &'static str,
+    pub filter_error: fn(&ExpressionErrorKind) -> String,
     pub monitor_only: fn(&str) -> String,
     pub monitor_no_longer_only: &'static str,
     pub monitor_go_to: fn(&str) -> String,

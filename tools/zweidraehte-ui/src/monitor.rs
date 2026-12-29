@@ -23,6 +23,7 @@ mod keys;
 mod last_values;
 mod list;
 mod names;
+mod suggestions;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -47,6 +48,7 @@ use keys::MonitorKeys;
 use last_values::LastValues;
 use list::{Line, List, ListAction, entry_of};
 use names::Names;
+use suggestions::Known;
 
 /// How long an interface in bus monitor mode may deliver nothing before the
 /// monitor says so, as it looks as if nothing worked.
@@ -331,14 +333,19 @@ impl Monitor {
         // A pane of a project may be low.
         let details = Frame::new().fill(palette.surface);
         let height = (size.y * 0.4).clamp(80.0, 300.0);
-        Panel::bottom("telegram").resizable(true).default_size(height).min_size(60.0).frame(details).show(ui, |ui| {
-            match &mut view.shown {
-                Some(shown) => shown.fields.show(ui, &mut view.layout, &self.names),
-                None => {
-                    ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
-                }
+        let below = Panel::bottom("telegram").resizable(true).default_size(height).min_size(60.0).frame(details);
+        let wanted = below.show(ui, |ui| match &mut view.shown {
+            Some(shown) => shown.fields.show(ui, &mut view.layout, &self.names),
+            None => {
+                ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
+                None
             }
         });
+        if let Some(expression) = wanted.inner {
+            view.filter.narrow(&expression);
+            view.list.restart();
+            ui.ctx().request_repaint();
+        }
 
         let action = CentralPanel::default()
             .frame(details)
@@ -468,7 +475,8 @@ impl Monitor {
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
-            if view.filter.show(ui, self.capture.recording().len(), &self.names) {
+            let known = Known { recording: self.capture.recording(), openings: &self.openings, names: &self.names };
+            if view.filter.show(ui, &known) {
                 view.list.restart();
             }
 

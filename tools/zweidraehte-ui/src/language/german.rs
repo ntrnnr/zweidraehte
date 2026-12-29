@@ -1,6 +1,6 @@
 //! The texts in German.
 
-use zweidraehte_dissect::FindingKind;
+use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
 
 use super::Texts;
 
@@ -142,6 +142,16 @@ pub const TEXTS: Texts = Texts {
     monitor_frame: "Telegramm",
     monitor_decrypted: "Entschlüsselt",
     monitor_clear_filter: "Alle Filter entfernen",
+    monitor_filter_help: "Wörter, die alle vorkommen müssen, oder Bedingungen für Felder:\n\nsource == 1.1.5 and not service ~ Read\nvalue > 21.5 or ldata.priority == System\n\"Licht Küche\" secure.apdu\n\nOperatoren: == != < <= > >= und ~ für einen Teil. Ein Rechtsklick auf ein Feld macht daraus eine Bedingung.",
+    filter_error: |error| match error {
+        ExpressionErrorKind::UnknownField(name) => format!("Es gibt kein Feld {name}"),
+        ExpressionErrorKind::Incomplete => "Am Ende des Filters fehlt etwas".to_owned(),
+        ExpressionErrorKind::Misplaced(token) => format!("{token} ist hier nicht möglich"),
+        ExpressionErrorKind::Unpaired(mark) => format!("Zu {mark} fehlt das Gegenstück"),
+        ExpressionErrorKind::TooDeep => "Es sind zu viele Klammern ineinander".to_owned(),
+        // One that was added since is at least not hidden.
+        other => other.to_string(),
+    },
     monitor_only: |what| format!("Nur {what}"),
     monitor_no_longer_only: "Diesen Filter entfernen",
     monitor_go_to: |what| format!("Gehe zu {what}"),

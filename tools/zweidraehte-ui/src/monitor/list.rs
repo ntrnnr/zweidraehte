@@ -341,8 +341,21 @@ pub fn entry_of(recording: &Recording, number: u64) -> Option<&Entry> {
     recording.get(usize::try_from(number.checked_sub(recording.dropped())?).ok()?)
 }
 
+/// The fields of an entry, if it is a telegram.
+pub fn dissect(entry: &Entry, opening: Option<&Opening>, names: &Names) -> Option<Dissection> {
+    match &entry.event {
+        Event::Frame(telegram) => Some(names.dissect(telegram, opening)),
+        _ => None,
+    }
+}
+
 impl Line {
     pub fn new(entry: &Entry, opening: Option<&Opening>, names: &Names) -> Self {
+        Self::of(entry, dissect(entry, opening, names).as_ref())
+    }
+
+    /// The same for an entry that [`dissect`] took apart already.
+    pub fn of(entry: &Entry, dissection: Option<&Dissection>) -> Self {
         let line = |service: &str, value, severity| Self {
             source: None,
             destination: None,
@@ -355,7 +368,7 @@ impl Line {
 
         match &entry.event {
             Event::Frame(telegram) => {
-                let Dissection { summary, findings, .. } = names.dissect(telegram, opening);
+                let Dissection { summary, findings, .. } = dissection.expect("a telegram was taken apart");
 
                 // What is wrong with a telegram matters more than its value,
                 // which then may be wrong as well.
@@ -363,13 +376,13 @@ impl Line {
                 let worst = worst.filter(|finding| finding.kind.severity() > Severity::Note);
                 let value = match worst {
                     Some(finding) => (texts().finding)(&finding.kind),
-                    None => summary.value_text.or(summary.value.as_ref().map(octets_of)).unwrap_or_default(),
+                    None => summary.value_text.clone().or(summary.value.as_ref().map(octets_of)).unwrap_or_default(),
                 };
 
                 Self {
                     source: summary.source,
                     destination: summary.destination,
-                    service: summary.service,
+                    service: summary.service.clone(),
                     value,
                     is_secured: summary.is_secured,
                     is_own: telegram.is_own,
@@ -398,16 +411,11 @@ impl Line {
         self.destination.map(|destination| describe_destination(destination, names)).unwrap_or_default()
     }
 
-    /// Whether each of `words`, in small letters, is in one of the columns.
+    /// The columns in small letters, for a filter to look for words in.
     /// The number and the time do not count: they have about any number in them.
-    pub fn has_all(&self, words: &[&str], names: &Names) -> bool {
-        if words.is_empty() {
-            return true;
-        }
-        let cells = [&self.source_text(names), &self.destination_text(names), &*self.service, &self.value]
-            .map(|cell| cell.to_lowercase());
-
-        words.iter().all(|word| cells.iter().any(|cell| cell.contains(word)))
+    pub fn columns(&self, names: &Names) -> [String; 4] {
+        [&self.source_text(names), &self.destination_text(names), &*self.service, &self.value]
+            .map(|cell| cell.to_lowercase())
     }
 
     /// Everything in one line, as it is copied.

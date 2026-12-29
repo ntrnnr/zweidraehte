@@ -743,6 +743,109 @@ fn a_filter_wants_every_word_and_goes_on_with_what_comes_in() {
 }
 
 #[test]
+fn a_filter_compares_fields_and_says_what_it_does_not_understand() {
+    let mut harness = monitor(Theme::Light, [switch(1), raw(&[0xCC]), from_another(1), switch(0)]);
+
+    type_filter(&mut harness, "source == 1.1.5 and value == 1 or ack");
+    assert_eq!(rows(&harness), ["1 1.1.5 1/2/3 A_GroupValue_Write 01", "2 ACK"]);
+
+    // What was shown stays while something is typed or wrong.
+    type_filter(&mut harness, "source ==");
+    assert_eq!(rows(&harness).len(), 2);
+    assert!(harness.query_by_label_contains("Something is missing").is_none());
+    type_filter(&mut harness, "ldata.sorce == 1.1.5");
+    harness.get_by_label("There is no field ldata.sorce");
+    assert_eq!(rows(&harness).len(), 2);
+
+    harness.get_by_role_and_label(Role::Button, icons::CLOSE).click();
+    harness.run();
+    assert_eq!(rows(&harness).len(), 4);
+
+    // An error without anything before it hides nothing.
+    type_filter(&mut harness, "(ack");
+    assert_eq!(rows(&harness).len(), 4);
+    assert!(harness.query_by_label_contains(" of 4").is_none());
+}
+
+fn typed(harness: &Harness<'_, App>) -> String {
+    harness.get_by_role_and_label(Role::TextInput, texts().filter).accesskit_node().value().unwrap_or_default()
+}
+
+fn press_key(harness: &mut Harness<'_, App>, key: Key) {
+    harness.key_press(key);
+    harness.run_steps(3);
+    harness.run();
+}
+
+#[test]
+fn an_expression_is_put_together_from_suggestions() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [kitchen_light(&[0x81]), kitchen_light(&[0x80]), switch(1)]);
+
+    type_filter(&mut harness, "write and dest");
+    harness.get_by_role_and_label(Role::Button, "ldata.destination");
+    press_key(&mut harness, Key::ArrowDown);
+    press_key(&mut harness, Key::Enter);
+    assert_eq!(typed(&harness), "write and destination ");
+
+    harness.get_by_role_and_label(Role::Button, "!=");
+    press_key(&mut harness, Key::Tab);
+    assert_eq!(typed(&harness), "write and destination == ");
+
+    // It can be found by its name, and by the mouse.
+    harness.event(egui::Event::Text("kit".into()));
+    harness.run_steps(3);
+    assert!(harness.query_by_role_and_label(Role::Button, "1/2/3").is_none());
+    harness.get_by_role_and_label(Role::Button, "1/0/1 Kitchen light").click();
+    harness.run_steps(3);
+    harness.run();
+    assert_eq!(typed(&harness), "write and destination == 1/0/1 ");
+    assert_eq!(telegrams(&harness).len(), 2);
+
+    // The next words go behind it.
+    harness.event(egui::Event::Text("value".into()));
+    harness.run_steps(3);
+    assert_eq!(typed(&harness), "write and destination == 1/0/1 value");
+}
+
+#[test]
+fn suggestions_do_not_stand_in_the_way_of_words() {
+    let mut harness = monitor(Theme::Light, [switch(1), raw(&[0xCC])]);
+
+    type_filter(&mut harness, "write");
+    harness.get_by_role_and_label(Role::Button, "load.write_level");
+    press_key(&mut harness, Key::Escape);
+    assert!(harness.query_by_label("load.write_level").is_none());
+    harness.event(egui::Event::Text(" 1.1.5".into()));
+    harness.run_steps(3);
+    assert_eq!(typed(&harness), "write 1.1.5", "it still has the focus");
+
+    type_filter(&mut harness, "write");
+    press_key(&mut harness, Key::Enter);
+    assert_eq!(typed(&harness), "write");
+    assert_eq!(rows(&harness).len(), 1);
+    assert!(harness.query_by_label("load.write_level").is_none(), "it is done");
+}
+
+#[test]
+fn a_field_becomes_a_condition_that_can_be_changed() {
+    let mut harness = monitor(Theme::Light, [switch(1), raw(&[0xCC]), from_another(1), switch(0)]);
+    type_filter(&mut harness, "ack or write");
+
+    click_entry(&mut harness, "3");
+    fold(&mut harness, "cEMI");
+    field(&harness, "Source").click_secondary();
+    harness.run();
+    harness.get_by_label("Only ldata.source == 1.1.50").click();
+    harness.run_steps(3);
+    harness.run();
+
+    assert_eq!(rows(&harness), ["3 1.1.50 1/2/3 A_GroupValue_Write 01"]);
+    let typed = harness.get_by_role_and_label(Role::TextInput, texts().filter).accesskit_node().value();
+    assert_eq!(typed.as_deref(), Some("(ack or write) and ldata.source == 1.1.50"));
+}
+
+#[test]
 fn the_menu_shows_only_what_is_like_a_telegram() {
     let mut harness = monitor(Theme::Light, [switch(1), raw(&[0xCC]), from_another(1), switch(0)]);
 
@@ -965,8 +1068,26 @@ fn a_saved_recording_is_opened_in_place_of_another_and_without_what_was_decrypte
 
 #[test]
 #[ignore = "needs a graphics adapter; run with --ignored"]
-fn the_file_menu_draws_in_both_languages() {
+fn the_file_menu_and_the_filter_draw() {
     let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+
+    // The suggestions for a value.
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    record(&mut harness, [kitchen_light(&[0x81]), switch(1), from_another(1), switch(0)]);
+    type_filter(&mut harness, "write source == ");
+    press_key(&mut harness, Key::ArrowDown);
+    let picture = harness.render().expect("the adapter draws");
+    picture.save(directory.join("monitor-suggestions.png")).expect("the directory can be written to");
+
+    // The filter with an error, and the menu of a field.
+    let mut harness = monitor(Theme::Dark, [switch(1), from_another(1), switch(0)]);
+    type_filter(&mut harness, "service ~ write and ldata.sorce == 1.1.5");
+    click_entry(&mut harness, "2");
+    fold(&mut harness, "cEMI");
+    field(&harness, "Source").click_secondary();
+    harness.run();
+    let picture = harness.render().expect("the adapter draws");
+    picture.save(directory.join("monitor-filter.png")).expect("the directory can be written to");
 
     for (language, name) in [(Language::English, "english"), (Language::German, "german")] {
         let mut harness = monitor(Theme::Light, [switch(1)]);

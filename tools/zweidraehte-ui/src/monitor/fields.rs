@@ -65,7 +65,9 @@ impl Fields {
         Self { dissection, selected: None, hidden, reveals_keys: false, reveals_field: false, revealed_octet: None }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
+    /// Returns an expression for telegrams like this one, if the user wants
+    /// to see only those.
+    pub fn show(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) -> Option<String> {
         let palette = Palette::from_ui(ui);
 
         // As wide as sixteen octets and their letters, where there is room.
@@ -74,29 +76,32 @@ impl Fields {
             self.show_octets(ui, layout);
         });
 
-        CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
-            for finding in &self.dissection.findings {
-                let colour = match finding.kind.severity() {
-                    Severity::Error => palette.error,
-                    Severity::Warning => palette.warning,
-                    _ => palette.text_weak,
-                };
-                let text = format!("{} {}", icons::PROBLEM, (texts().finding)(&finding.kind));
-                ui.add(Label::new(RichText::new(text).color(colour)).wrap());
-            }
-
-            if self.hidden.iter().any(|hidden| !hidden.is_empty()) {
-                let (icon, text) = match self.reveals_keys {
-                    true => (icons::HIDE, texts().monitor_hide_keys),
-                    false => (icons::REVEAL, texts().monitor_show_keys),
-                };
-                if ui.button(format!("{icon} {text}")).clicked() {
-                    self.reveals_keys = !self.reveals_keys;
+        CentralPanel::default()
+            .frame(Frame::new())
+            .show(ui, |ui| {
+                for finding in &self.dissection.findings {
+                    let colour = match finding.kind.severity() {
+                        Severity::Error => palette.error,
+                        Severity::Warning => palette.warning,
+                        _ => palette.text_weak,
+                    };
+                    let text = format!("{} {}", icons::PROBLEM, (texts().finding)(&finding.kind));
+                    ui.add(Label::new(RichText::new(text).color(colour)).wrap());
                 }
-            }
 
-            self.show_tree(ui, layout, names);
-        });
+                if self.hidden.iter().any(|hidden| !hidden.is_empty()) {
+                    let (icon, text) = match self.reveals_keys {
+                        true => (icons::HIDE, texts().monitor_hide_keys),
+                        false => (icons::REVEAL, texts().monitor_show_keys),
+                    };
+                    if ui.button(format!("{icon} {text}")).clicked() {
+                        self.reveals_keys = !self.reveals_keys;
+                    }
+                }
+
+                self.show_tree(ui, layout, names)
+            })
+            .inner
     }
 
     /// All fields with what is wrong, as they are shown.
@@ -180,7 +185,7 @@ impl Fields {
         rest.iter().fold(&self.dissection.layers[*first], |field, index| &field.children[*index])
     }
 
-    fn show_tree(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) {
+    fn show_tree(&mut self, ui: &mut Ui, layout: &mut FieldLayout, names: &Names) -> Option<String> {
         let palette = Palette::from_ui(ui);
         let mut rows = Vec::new();
         collect(&self.dissection.layers, &mut Vec::new(), &|field| !layout.folded.contains(&field.key), &mut rows);
@@ -190,6 +195,7 @@ impl Fields {
             .flatten();
         let mut clicked = None;
         let mut folded = None;
+        let mut wanted = None;
 
         ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::both().id_salt("fields").auto_shrink(false).show_rows(
@@ -229,6 +235,13 @@ impl Fields {
                     response
                         .widget_info(|| WidgetInfo::selected(accesskit::Role::TreeItem, true, is_selected, &spoken));
                     let response = response.on_hover_cursor(CursorIcon::PointingHand);
+                    if let Some(expression) = row.field.to_expression() {
+                        response.context_menu(|ui| {
+                            if ui.button((texts().monitor_only)(&expression)).clicked() {
+                                wanted = Some(expression);
+                            }
+                        });
+                    }
 
                     let is_on_caret = response
                         .interact_pointer_pos()
@@ -260,6 +273,8 @@ impl Fields {
             self.selected = Some(path);
             ui.ctx().request_repaint();
         }
+
+        wanted
     }
 
     /// The bits of the field if it has only some of an octet, its name and its

@@ -1,21 +1,23 @@
 //! Which entries of the recording a list shows.
 
+use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use eframe::egui::{Button, RichText, TextEdit, Ui};
 use zweidraehte_client::{GroupAddress, IndividualAddress};
-use zweidraehte_dissect::Destination;
+use zweidraehte_dissect::{Destination, Expression, ExpressionError, ExpressionErrorKind};
 use zweidraehte_editor::monitor::Recording;
 
 use super::Monitor;
-use super::list::Line;
+use super::list::{Line, dissect};
 use super::names::Names;
+use super::suggestions::{Known, Suggestions};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::Palette;
 
-const FIELD_WIDTH: f32 = 160.0;
+const FIELD_WIDTH: f32 = 240.0;
 
 /// How long going through the recording may hold up a frame of the window. A
 /// long one takes several, and the list fills up meanwhile.
@@ -31,14 +33,19 @@ pub enum Condition {
     Service(String),
 }
 
-/// The entries with all words that were typed, of the telegrams that meet all
-/// conditions.
+/// The entries that meet what was typed and all conditions.
 ///
 /// Their numbers are kept, as the recording is too long to be taken apart in
 /// every frame.
 #[derive(Default)]
 pub struct Filter {
-    words: String,
+    /// What was typed.
+    text: String,
+    /// What it means, or meant when it was last understood: half of an
+    /// expression is no reason to show everything.
+    expression: Option<Expression>,
+    error: Option<ExpressionError>,
+    suggestions: Suggestions,
     conditions: Vec<Condition>,
 
     /// The numbers of the entries that pass, in their order.
@@ -88,7 +95,7 @@ impl Condition {
 
 impl Filter {
     fn is_active(&self) -> bool {
-        !self.conditions.is_empty() || !self.words.trim().is_empty()
+        !self.conditions.is_empty() || self.expression.is_some()
     }
 
     /// Show only what also meets `condition`.
@@ -101,6 +108,36 @@ impl Filter {
             self.conditions.push(condition);
         }
         self.restart();
+    }
+
+    /// Show only what also meets `expression`. It is added to the text, where
+    /// it can be read and changed.
+    pub fn narrow(&mut self, expression: &str) {
+        self.text = match &self.expression {
+            // What is not understood cannot be added to.
+            Some(before) if self.error.is_none() => {
+                let text = self.text.trim();
+                let text = if before.is_alternative() { format!("({text})") } else { text.to_owned() };
+
+                format!("{text} and {expression}")
+            }
+            _ => expression.to_owned(),
+        };
+        self.understand();
+        self.restart();
+    }
+
+    fn understand(&mut self) {
+        self.error = None;
+        if self.text.trim().is_empty() {
+            self.expression = None;
+            return;
+        }
+
+        match self.text.parse() {
+            Ok(expression) => self.expression = Some(expression),
+            Err(error) => self.error = Some(error),
+        }
     }
 
     fn restart(&mut self) {
@@ -127,17 +164,27 @@ impl Filter {
         }
         self.next = self.next.max(recording.dropped());
 
-        let words = self.words.to_lowercase();
-        let words: Vec<&str> = words.split_whitespace().collect();
         let start = Instant::now();
 
         // One that is still to be decrypted may turn out to be something else.
         while monitor.openings.has_reached(self.next) {
             let index = (self.next - recording.dropped()) as usize;
             let Some(entry) = recording.get(index) else { return true };
-            let line = Line::new(entry, monitor.openings.get(self.next), &monitor.names);
+            let dissection = dissect(entry, monitor.openings.get(self.next), &monitor.names);
+            let line = Line::of(entry, dissection.as_ref());
+            // An expression may have no words at all. The number and the time
+            // of an entry do not count: they have about any number in them.
+            let columns = OnceCell::new();
+            let has_word = |word: &str| {
+                let columns: &[String; 4] = columns.get_or_init(|| line.columns(&monitor.names));
 
-            if self.conditions.iter().all(|condition| condition.is_met(&line)) && line.has_all(&words, &monitor.names) {
+                columns.iter().any(|column| column.contains(word))
+            };
+            let is_met = |expression: &Expression| expression.is_met(dissection.as_ref(), &has_word);
+
+            if self.conditions.iter().all(|condition| condition.is_met(&line))
+                && self.expression.as_ref().is_none_or(is_met)
+            {
                 self.passed.push_back(self.next);
             }
             self.next += 1;
@@ -150,20 +197,39 @@ impl Filter {
         true
     }
 
-    /// The field for the words, and each condition with a button to remove it.
+    /// The field for the text, and each condition with a button to remove it.
     /// Returns whether other entries are to be shown.
-    pub fn show(&mut self, ui: &mut Ui, recorded: usize, names: &Names) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, known: &Known<'_>) -> bool {
         let palette = Palette::from_ui(ui);
+        let id = ui.scope_id().with("filter");
+        let is_completed = self.suggestions.handle_keys(ui, id, &mut self.text);
 
         let hint = format!("{} {}", icons::SEARCH, texts().filter);
-        let field = TextEdit::singleline(&mut self.words).id_salt("filter").hint_text(hint);
-        let field = ui.add(field.desired_width(FIELD_WIDTH));
+        let is_typing = ui.memory(|memory| memory.has_focus(id));
+        // Somebody who is still typing knows that something is missing.
+        let error = self.error.as_ref().map(|error| &error.kind);
+        let error = error.filter(|error| !(is_typing && **error == ExpressionErrorKind::Incomplete)).cloned();
+
+        let colour = error.as_ref().map(|_| palette.error);
+        let field = TextEdit::singleline(&mut self.text).id(id).hint_text(hint).text_color_opt(colour);
+        let mut field = ui.add(field.desired_width(FIELD_WIDTH));
+        // It would cover the suggestions.
+        if !is_typing {
+            field = field.on_hover_text(texts().monitor_filter_help);
+        }
         ui.ctx().accesskit_node_builder(field.id, |node| node.set_label(texts().filter));
-        let mut is_changed = field.changed();
+        let is_completed = is_completed | self.suggestions.show(ui, &field, &mut self.text, known);
+        let mut is_changed = field.changed() || is_completed;
+        if is_changed {
+            self.understand();
+        }
+        if let Some(error) = error {
+            ui.label(RichText::new((texts().filter_error)(&error)).small().color(palette.error));
+        }
 
         let mut removed = None;
         for (index, condition) in self.conditions.iter().enumerate() {
-            let label = Button::new(format!("{}  {}", condition.label(names), icons::CLOSE)).selected(true);
+            let label = Button::new(format!("{}  {}", condition.label(known.names), icons::CLOSE)).selected(true);
             if ui.add(label).on_hover_text(texts().monitor_no_longer_only).clicked() {
                 removed = Some(index);
             }
@@ -173,13 +239,15 @@ impl Filter {
             is_changed = true;
         }
 
+        let can_clear = self.is_active() || self.error.is_some();
+        if can_clear && ui.button(icons::CLOSE).on_hover_text(texts().monitor_clear_filter).clicked() {
+            self.text.clear();
+            self.understand();
+            self.conditions.clear();
+            is_changed = true;
+        }
         if self.is_active() {
-            if ui.button(icons::CLOSE).on_hover_text(texts().monitor_clear_filter).clicked() {
-                self.words.clear();
-                self.conditions.clear();
-                is_changed = true;
-            }
-            let shown = (texts().shown_of_all)(self.passed.len(), recorded);
+            let shown = (texts().shown_of_all)(self.passed.len(), known.recording.len());
             ui.label(RichText::new(shown).small().color(palette.text_weak));
         }
 

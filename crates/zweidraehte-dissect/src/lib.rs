@@ -25,6 +25,8 @@
 //! opens them, given somebody who has [`Keys`], and the [`Dissector`] shows what
 //! was in them as a [`Source`] of its own.
 //!
+//! An [`Expression`] finds telegrams by their fields.
+//!
 //! # What can be relied on
 //!
 //! - No input panics. What cannot be understood is shown as octets, with a
@@ -42,10 +44,12 @@
 
 mod apdu;
 mod cemi;
+mod completion;
 mod contents;
 mod decrypter;
 mod dissect;
 mod dissector;
+mod expression;
 mod field;
 mod finding;
 mod keys;
@@ -58,8 +62,10 @@ mod tpdu;
 mod values;
 
 pub use cemi::Medium;
+pub use completion::{Completion, Wanted, complete};
 pub use decrypter::{Decrypter, Opening};
 pub use dissector::{Dissector, dissect_cemi, dissect_tp1};
+pub use expression::{Expression, ExpressionError, ExpressionErrorKind, Subject};
 pub use field::{BitRange, Destination, Dissection, Field, FieldKey, FieldValue, Source, SourceKind, Summary, Value};
 pub use finding::{Finding, FindingKind, Severity};
 pub use keys::{KeyKind, KeyName, KeyOwner, Keys, KnownKey};
