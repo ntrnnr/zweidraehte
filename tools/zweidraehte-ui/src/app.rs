@@ -135,6 +135,11 @@ impl App {
         &mut self.monitor
     }
 
+    #[cfg(test)]
+    pub fn save_shown_telegrams(&mut self, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
+        self.monitor.save_shown(&self.monitor_view, file, format);
+    }
+
     /// Have found `interfaces`, as if by a search.
     #[cfg(test)]
     pub fn find(&mut self, interfaces: Vec<zweidraehte_client::FoundInterface>) {
@@ -472,6 +477,8 @@ impl App {
         if !self.projects.iter().any(Workspace::needs_interface) {
             self.monitor.resume(ui.ctx());
         }
+        let projects = &self.projects;
+        self.monitor.follow_operations(|found| projects.iter().any(|project| project.may_operate_through(found)));
         self.show_running_question(ui);
         self.show_closing_question(ui);
         self.monitor.poll();

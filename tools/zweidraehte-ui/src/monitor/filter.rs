@@ -4,7 +4,7 @@ use std::cell::OnceCell;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{Button, RichText, TextEdit, Ui};
+use eframe::egui::{Button, Label, RichText, TextEdit, Ui};
 use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{Destination, Expression, ExpressionError, ExpressionErrorKind};
 use zweidraehte_editor::monitor::Recording;
@@ -31,6 +31,8 @@ pub enum Condition {
     Device(IndividualAddress),
     Group(GroupAddress),
     Service(String),
+    /// It is from an operation of this program, or not.
+    Own(bool),
 }
 
 /// The entries that meet what was typed and all conditions.
@@ -81,6 +83,7 @@ impl Condition {
             }
             Self::Group(address) => line.destination == Some(Destination::Group(*address)),
             Self::Service(service) => line.service == *service,
+            Self::Own(is_own) => line.is_own == *is_own,
         }
     }
 
@@ -89,6 +92,8 @@ impl Condition {
             Self::Device(address) => names.individual(*address),
             Self::Group(address) => names.group(*address),
             Self::Service(service) => service.clone(),
+            Self::Own(true) => texts().monitor_only_own.to_owned(),
+            Self::Own(false) => texts().monitor_without_own.to_owned(),
         }
     }
 }
@@ -100,10 +105,13 @@ impl Filter {
 
     /// Show only what also meets `condition`.
     pub fn add(&mut self, condition: Condition) {
-        // No telegram has two services.
-        if matches!(condition, Condition::Service(_)) {
-            self.conditions.retain(|other| !matches!(other, Condition::Service(_)));
-        }
+        // No telegram has two services, or is ours and is not.
+        self.conditions.retain(|other| {
+            !matches!(
+                (&condition, other),
+                (Condition::Service(_), Condition::Service(_)) | (Condition::Own(_), Condition::Own(_))
+            )
+        });
         if !self.conditions.contains(&condition) {
             self.conditions.push(condition);
         }
@@ -248,7 +256,9 @@ impl Filter {
         }
         if self.is_active() {
             let shown = (texts().shown_of_all)(self.passed.len(), known.recording.len());
-            ui.label(RichText::new(shown).small().color(palette.text_weak));
+            // In a full toolbar the count goes to the next row as a whole
+            // instead of breaking between its words.
+            ui.add(Label::new(RichText::new(shown).small().color(palette.text_weak)).extend());
         }
 
         if is_changed {
@@ -265,6 +275,18 @@ impl Filter {
 }
 
 impl Rows<'_> {
+    pub fn is_filtered(&self) -> bool {
+        self.filter.is_some()
+    }
+
+    /// A recording of what is shown.
+    pub fn to_recording(&self) -> Recording {
+        match self.filter {
+            Some(filter) => self.recording.only(filter.passed.iter().copied()),
+            None => self.recording.clone(),
+        }
+    }
+
     pub fn len(&self) -> usize {
         self.filter.map_or(self.recording.len(), |filter| filter.passed.len())
     }

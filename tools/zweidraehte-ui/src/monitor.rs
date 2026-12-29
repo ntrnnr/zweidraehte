@@ -36,7 +36,8 @@ use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials}
 use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, OwnTraffic, Recording, capture_target};
 use zweidraehte_editor::{Session, error_message};
 
-use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
+use crate::connection::{CredentialForm, Interfaces, name_of, takes_secure_tunnels};
+use crate::dialog::{self, Choice, Heading};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
@@ -76,8 +77,11 @@ pub struct Monitor {
     keys: MonitorKeys,
     files: MonitorFiles,
     capture: Capture,
-    /// It was stopped for an operation, and goes on after that.
-    is_paused: bool,
+    waits: Option<Wait>,
+    /// Whether an operation runs that may use the interface.
+    is_interface_needed: bool,
+    /// The user wants to start although it is, and is asked about that.
+    asks_to_wait: bool,
     openings: Openings,
     last_values: LastValues,
     /// Whether every telegram was tried with the keys there are now, and its
@@ -91,6 +95,24 @@ pub struct Monitor {
     /// The same for the thread, which draws the window anew at once only if
     /// that shows something.
     is_in_sight: Arc<AtomicBool>,
+}
+
+/// What happens once no operation runs any more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Wait {
+    /// It was stopped for one, and goes on.
+    ToGoOn,
+    /// It was not started because of one.
+    ToStart,
+}
+
+/// What to do about an operation that runs when the monitor is to start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StartAnswer {
+    Afterwards,
+    /// The operation uses another interface, as the user knows.
+    Now,
+    Cancel,
 }
 
 /// A place that shows the recording: the tab of the monitor, or a pane of a
@@ -174,7 +196,14 @@ impl Monitor {
 
     #[cfg(test)]
     pub fn save(&mut self, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
-        self.files.save(&self.capture, file.to_owned(), format);
+        self.files.save(self.capture.recording(), file.to_owned(), format);
+    }
+
+    /// Save only what `view` shows.
+    #[cfg(test)]
+    pub fn save_shown(&mut self, view: &MonitorView, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
+        let shown = view.filter.rows(self.capture.recording()).to_recording();
+        self.files.save(&shown, file.to_owned(), format);
     }
 
     /// What was last sent to `group`, in the terms of the project that is in
@@ -201,10 +230,16 @@ impl Monitor {
     /// Look as if `interface` was listened to in `mode`.
     #[cfg(test)]
     pub fn listen_to(&mut self, interface: FoundInterface, mode: CaptureMode) {
+        self.choose(interface, mode);
+        self.start(&Context::default());
+    }
+
+    /// Choose `interface`, which nothing is opened of once it is started.
+    #[cfg(test)]
+    pub fn choose(&mut self, interface: FoundInterface, mode: CaptureMode) {
         self.capture.stand_in();
         self.interface = Some(interface);
         self.mode = Some(mode);
-        self.start(&Context::default());
     }
 
     #[cfg(test)]
@@ -240,11 +275,21 @@ impl Monitor {
     /// one user, one in bus monitor mode may give no other service (03/08/04
     /// §2.2.4), and a server may have a single tunnel.
     pub fn occupied(&self) -> Option<&FoundInterface> {
-        let interface = self.interface.as_ref().filter(|_| self.capture.state().is_running())?;
+        self.interface.as_ref().filter(|found| self.capture.state().is_running() && self.is_alone_with(found))
+    }
+
+    /// Whether nobody else can use `interface` while the monitor does.
+    fn is_alone_with(&self, interface: &FoundInterface) -> bool {
         let is_usb = matches!(interface.access, InterfaceAccess::Usb { .. });
         let has_one_tunnel = interface.tunnels.is_some_and(|tunnels| tunnels.total == 1);
 
-        (is_usb || self.mode() == CaptureMode::BusMonitor || has_one_tunnel).then_some(interface)
+        is_usb || self.mode() == CaptureMode::BusMonitor || has_one_tunnel
+    }
+
+    /// Take note of the operations that run: `may_use` tells whether one of
+    /// them may use an interface.
+    pub fn follow_operations(&mut self, may_use: impl Fn(&FoundInterface) -> bool) {
+        self.is_interface_needed = self.interface.as_ref().is_some_and(may_use);
     }
 
     /// Give the interface back until [`resume`](Self::resume). One that is
@@ -252,21 +297,25 @@ impl Monitor {
     pub fn pause(&mut self) {
         if self.is_running() && !matches!(self.capture.state(), CaptureState::Stopping) {
             self.capture.stop();
-            self.is_paused = true;
+            self.waits = Some(Wait::ToGoOn);
         }
     }
 
-    /// Go on where the monitor was paused, and not where the user stopped it.
+    /// Go on where the monitor was paused, and not where the user stopped it,
+    /// or start if that had to wait. This is called while no operation runs.
     pub fn resume(&mut self, context: &Context) {
-        if std::mem::take(&mut self.is_paused) {
-            self.listen(context, true);
+        if let Some(wait) = self.waits.take() {
+            self.listen(context, wait == Wait::ToGoOn);
         }
     }
 
-    // TODO: Ask also when the monitor is started while an operation runs that
-    // may need the same interface.
+    /// Start, or ask first if that takes the interface away from an operation.
     fn start(&mut self, context: &Context) {
-        self.listen(context, false);
+        if self.is_interface_needed && self.interface.as_ref().is_some_and(|found| self.is_alone_with(found)) {
+            self.asks_to_wait = true;
+        } else {
+            self.listen(context, false);
+        }
     }
 
     /// `is_known` for an interface that was listened to before.
@@ -396,7 +445,7 @@ impl Monitor {
 
     /// Whether [`show_dialog`](Self::show_dialog) has something to ask.
     pub fn has_dialog(&self) -> bool {
-        self.credential_form.is_some() || self.keys.has_dialog()
+        self.asks_to_wait || self.credential_form.is_some() || self.keys.has_dialog()
     }
 
     /// Ask for what it takes to get into the interface, or into a keyring file.
@@ -407,15 +456,49 @@ impl Monitor {
             return;
         }
 
+        if self.asks_to_wait {
+            self.show_start_question(ui);
+            return;
+        }
+
         let Some(mut form) = self.credential_form.take() else { return };
 
         match form.show(ui) {
             Some(true) => {
                 self.credentials = form.entered.check().ok();
-                self.start(ui.ctx());
+                // What there is to ask was asked before the form came up.
+                self.listen(ui.ctx(), false);
             }
             Some(false) => {}
             None => self.credential_form = Some(form),
+        }
+    }
+
+    fn show_start_question(&mut self, ui: &Ui) {
+        let Some(interface) = &self.interface else {
+            self.asks_to_wait = false;
+            return;
+        };
+
+        let heading = Heading {
+            id: "monitor start",
+            icon: icons::MONITOR.glyph,
+            title: texts().monitor_operation_runs,
+            width: dialog::WIDTH,
+        };
+        let choices = [
+            Choice::new(texts().monitor_start_afterwards, StartAnswer::Afterwards),
+            Choice::new(texts().monitor_start_now, StartAnswer::Now),
+        ];
+        let answer = dialog::show(ui, &heading, &choices, StartAnswer::Cancel, |ui| {
+            ui.add(Label::new((texts().monitor_may_disturb)(&name_of(interface))).wrap());
+        });
+
+        self.asks_to_wait = answer.is_none();
+        match answer {
+            Some(StartAnswer::Afterwards) => self.waits = Some(Wait::ToStart),
+            Some(StartAnswer::Now) => self.listen(ui.ctx(), false),
+            Some(StartAnswer::Cancel) | None => {}
         }
     }
 
@@ -426,7 +509,7 @@ impl Monitor {
         // A narrow pane needs several lines for it.
         ui.horizontal_wrapped(|ui| {
             // What is listened to does not change under the recording.
-            let can_choose = !state.is_running() && !self.is_paused;
+            let can_choose = !state.is_running() && self.waits.is_none();
             ui.add_enabled_ui(can_choose, |ui| {
                 if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
                     self.interface = Some(chosen);
@@ -455,7 +538,7 @@ impl Monitor {
                 let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
                 if ui.add_enabled(!matches!(state, CaptureState::Stopping), stop).clicked() {
                     self.capture.stop();
-                    self.is_paused = false;
+                    self.waits = None;
                 }
             } else {
                 let start = Button::new(format!("{} {}", icons::RUNNING, texts().monitor_start));
@@ -471,7 +554,8 @@ impl Monitor {
                 self.start_anew();
             }
 
-            self.files.show_menu(ui, can_choose, !self.capture.recording().is_empty());
+            let rows = view.filter.rows(self.capture.recording());
+            self.files.show_menu(ui, can_choose, &rows, self.is_done && view.is_filtered);
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
@@ -481,7 +565,8 @@ impl Monitor {
             }
 
             let state = match state {
-                _ if self.is_paused => texts().monitor_paused,
+                _ if self.waits == Some(Wait::ToGoOn) => texts().monitor_paused,
+                _ if self.waits == Some(Wait::ToStart) => texts().monitor_waits,
                 CaptureState::Connecting => texts().monitor_connecting,
                 CaptureState::Receiving => texts().monitor_receiving,
                 CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
@@ -533,7 +618,7 @@ impl Monitor {
                     None => return,
                 }
             }
-            CaptureState::Stopped if self.is_paused => return,
+            CaptureState::Stopped if self.waits.is_some() => return,
             // It may try nevertheless: some do more than the standard asks for.
             CaptureState::Stopped
                 if mode == CaptureMode::BusMonitor && self.interface.as_ref().is_some_and(is_router) =>

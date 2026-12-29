@@ -5,6 +5,7 @@ use std::path::Path;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use chrono::Local;
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, Direction};
 use zweidraehte_editor::keys::EditableKey;
@@ -84,9 +85,14 @@ fn record(harness: &mut Harness<'_, App>, events: impl IntoIterator<Item = Event
 /// The rows of the list without their time, which depends on the time zone.
 fn rows(harness: &Harness<'_, App>) -> Vec<String> {
     let without_time = |row: String| {
-        let words = row.split(' ').enumerate().filter(|(at, _)| *at != 1);
+        let (number, rest) = row.split_once(' ').expect("every entry has a time");
+        // Events have a time long ago, so there is a date as well. The program
+        // itself records with that of today.
+        let is_time =
+            |word: &&str| word.split([':', '-']).count() == 3 && word.starts_with(|c: char| c.is_ascii_digit());
+        let words = rest.split(' ').skip_while(is_time);
 
-        words.map(|(_, word)| word).collect::<Vec<_>>().join(" ")
+        std::iter::once(number).chain(words).collect::<Vec<_>>().join(" ")
     };
 
     harness.query_all_by_role(Role::Row).filter_map(|row| row.accesskit_node().label()).map(without_time).collect()
@@ -1079,6 +1085,49 @@ fn our_own_operations_are_recorded_and_marked() {
     assert_eq!(rows(&harness).len(), 1);
 }
 
+#[test]
+fn our_own_operations_can_be_shown_alone_or_left_out() {
+    let mut harness = monitor(Theme::Light, [switch(1)]);
+    open_menu(&mut harness, "1");
+    assert!(harness.query_by_label("Only own operations").is_none(), "there are none");
+    harness.key_press(Key::Escape);
+    harness.run();
+
+    let own = [0x2E, 0x00, 0xB0, 0x60, 0x11, 0xFA, 0x11, 0x64, 0x01, 0x03, 0x80];
+    record(&mut harness, [Event::Frame(Frame::own(own, Some(BusMedium::Tp1))), switch(0)]);
+
+    choose_in_menu(&mut harness, "1", "Without own operations");
+    assert_eq!(rows(&harness), ["1 1.1.5 1/2/3 A_GroupValue_Write 01", "3 1.1.5 1/2/3 A_GroupValue_Write 00"]);
+    // One takes the place of the other, as nothing would meet both.
+    choose_in_menu(&mut harness, "1", "Only own operations");
+    let shown = rows(&harness);
+    assert!(matches!(&shown[..], [only] if only.starts_with("2 1.1.250 ")), "{shown:?}");
+}
+
+/// The times of the events in these tests are from 1970.
+#[test]
+fn times_have_a_date_unless_all_are_from_today() {
+    let label = |harness: &Harness<'_, App>, row: usize| {
+        let row = harness.query_all_by_role(Role::Row).nth(row).expect("the row is there");
+
+        row.accesskit_node().label().expect("a row has a text")
+    };
+    let year = Local::now().format("%Y-").to_string();
+
+    let mut harness = monitor(Theme::Light, []);
+    let traffic = harness.state_mut().monitor_mut().own_traffic();
+    let telegram = [0x2E, 0x00, 0xB0, 0x60, 0x11, 0xFA, 0x11, 0x64, 0x01, 0x03, 0x80];
+    traffic.record(Direction::Received, &telegram, None);
+    harness.run_steps(3);
+    assert!(!label(&harness, 0).contains(&year), "{}", label(&harness, 0));
+
+    let mut harness = monitor(Theme::Light, [switch(1)]);
+    harness.state_mut().monitor_mut().own_traffic().record(Direction::Received, &telegram, None);
+    harness.run_steps(3);
+    assert!(label(&harness, 0).contains("19"), "{}", label(&harness, 0));
+    assert!(label(&harness, 1).contains(&year), "{}", label(&harness, 1));
+}
+
 // ================================================================================
 // Files
 // ================================================================================
@@ -1113,6 +1162,34 @@ fn a_saved_recording_is_opened_in_place_of_another_and_without_what_was_decrypte
 }
 
 #[test]
+fn what_the_filter_shows_is_saved_with_its_interface() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = directory.path().join("house.xml");
+    let mut source = Source::new("Line", CaptureMode::Telegrams);
+    source.medium = Some(BusMedium::Tp1);
+    let mut harness = monitor(Theme::Light, [Event::Connected(source), switch(1), from_another(1), switch(0)]);
+
+    let menu = |harness: &mut Harness<'_, App>| {
+        harness.get_by_label_contains(&format!("File  {}", icons::COLLAPSE)).click();
+        harness.run();
+        let is_offered = harness.query_by_label_contains("Save filtered telegrams").is_some();
+        harness.key_press(Key::Escape);
+        harness.run();
+
+        is_offered
+    };
+    assert!(!menu(&mut harness), "everything is shown");
+    type_filter(&mut harness, "source == 1.1.50");
+    assert!(menu(&mut harness));
+    harness.state_mut().save_shown_telegrams(&file, CaptureFormat::Log);
+
+    let mut harness = monitor(Theme::Light, []);
+    harness.state_mut().monitor_mut().open(&file);
+    harness.run();
+    assert_eq!(rows(&harness), ["1 Connected Line", "2 1.1.50 1/2/3 A_GroupValue_Write 01"]);
+}
+
+#[test]
 #[ignore = "needs a graphics adapter; run with --ignored"]
 fn the_file_menu_and_the_filter_draw() {
     let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
@@ -1140,6 +1217,7 @@ fn the_file_menu_and_the_filter_draw() {
         set_language(language);
         harness.state_mut().monitor_mut().open(Path::new("/nowhere/house.xml"));
         harness.run();
+        type_filter(&mut harness, "write");
         harness.get_by_label_contains(texts().monitor_file).click();
         harness.run();
         let picture = harness.render().expect("the adapter draws");
@@ -1196,6 +1274,14 @@ fn the_question_about_the_monitor_draws_in_both_languages() {
         harness.run_steps(3);
         let picture = harness.render().expect("the adapter draws");
         picture.save(directory.join(format!("monitor-pause-{name}.png"))).expect("the directory can be written to");
+    }
+
+    let (_other, mut starting, _bus) = start_beside_an_operation(CaptureMode::Telegrams, stick());
+    for (language, name) in [(Language::English, "english"), (Language::German, "german")] {
+        set_language(language);
+        starting.run_steps(3);
+        let picture = starting.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-start-{name}.png"))).expect("the directory can be written to");
     }
 
     harness.get_by_label(texts().monitor_pause).click();
@@ -1274,5 +1360,71 @@ fn the_monitor_goes_on_where_another_interface_does_or_the_user_gives_up() {
     // A server has more tunnels than that of the monitor.
     let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::Telegrams, server("Line", false));
     assert_eq!(bus.requests().len(), 1);
+    assert!(harness.state_mut().monitor_mut().is_running());
+}
+
+/// The open house while an operation runs, and the monitor is told to listen
+/// through `interface`.
+fn start_beside_an_operation<'a>(mode: CaptureMode, interface: FoundInterface) -> (Project, Harness<'a, App>, Bus) {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Program address and application");
+    wait_until(&mut harness, |_| !bus.requests().is_empty());
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.state_mut().monitor_mut().choose(interface, mode);
+    harness.run_steps(3);
+    harness.get_by_label(&format!("{} Start", icons::RUNNING)).click();
+    harness.run_steps(3);
+
+    (project, harness, bus)
+}
+
+#[test]
+fn the_monitor_can_start_once_an_operation_is_done() {
+    let (_project, mut harness, bus) = start_beside_an_operation(CaptureMode::Telegrams, stick());
+    harness.get_by_label_contains("The operation may use Stick");
+    assert!(!harness.state_mut().monitor_mut().is_running(), "it asks first");
+
+    harness.get_by_label("Start afterwards").click();
+    harness.run_steps(5);
+    harness.get_by_label_contains("Starts after the operation");
+    assert!(!harness.state_mut().monitor_mut().is_running());
+
+    bus.say(WorkerMessage::Done(Err("there is no bus".into())));
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Starts after the operation").is_none());
+}
+
+#[test]
+fn a_start_that_waits_can_be_called_off() {
+    let (_project, mut harness, bus) = start_beside_an_operation(CaptureMode::BusMonitor, server("Line", false));
+    harness.get_by_label("Start afterwards").click();
+    harness.run_steps(5);
+    harness.get_by_label(&format!("{} Stop", icons::STOP)).click();
+    harness.run_steps(3);
+
+    bus.say(WorkerMessage::Done(Err("there is no bus".into())));
+    wait_until(&mut harness, |harness| harness.state_mut().session_mut().running().is_none());
+    harness.run_steps(5);
+    assert!(!harness.state_mut().monitor_mut().is_running());
+}
+
+#[test]
+fn the_user_can_start_at_once_and_is_not_asked_without_need() {
+    let (_project, mut harness, _bus) = start_beside_an_operation(CaptureMode::Telegrams, stick());
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(!harness.state_mut().monitor_mut().is_running());
+
+    harness.get_by_label(&format!("{} Start", icons::RUNNING)).click();
+    harness.run_steps(3);
+    harness.get_by_label("Start now").click();
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+
+    // A server has more tunnels than that of the operation.
+    let (_project, mut harness, _bus) = start_beside_an_operation(CaptureMode::Telegrams, server("Line", false));
     assert!(harness.state_mut().monitor_mut().is_running());
 }

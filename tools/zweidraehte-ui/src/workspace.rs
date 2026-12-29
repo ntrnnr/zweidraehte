@@ -1431,6 +1431,11 @@ impl Workspace {
         self.held.is_some() || self.has_running_operation()
     }
 
+    /// Whether an operation that is under way may use `interface`.
+    pub fn may_operate_through(&self, interface: &FoundInterface) -> bool {
+        self.needs_interface() && self.session.settings().interface.may_use(interface)
+    }
+
     fn begin(&mut self, requests: Vec<OperationRequest>) {
         self.message = None;
 

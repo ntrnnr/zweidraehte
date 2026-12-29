@@ -121,6 +121,9 @@ pub const TEXTS: Texts = Texts {
     monitor_file_save: "Aufzeichnung speichern…",
     monitor_file_export: "Für Wireshark exportieren…",
     monitor_file_save_help: "Alle Telegramme, wie sie empfangen wurden, unabhängig vom Filter. Entschlüsselte Inhalte und Schlüssel werden nicht gespeichert.",
+    monitor_file_save_shown: "Gefilterte Telegramme speichern…",
+    monitor_file_export_shown: "Gefilterte Telegramme für Wireshark exportieren…",
+    monitor_file_save_shown_help: "Nur die Telegramme, die der Filter jetzt zeigt, wie sie empfangen wurden. Entschlüsselte Inhalte und Schlüssel werden nicht gespeichert.",
     monitor_log_files: "KNX-Telegrammprotokoll",
     monitor_file_skipped: |count| format!("Ausgelassene Telegramme, deren Format nicht unterstützt wird: {count}"),
     monitor_file_not_opened: |error| format!("Die Aufzeichnung wurde nicht geöffnet: {error}"),
@@ -155,6 +158,8 @@ pub const TEXTS: Texts = Texts {
     },
     monitor_only: |what| format!("Nur {what}"),
     monitor_no_longer_only: "Diesen Filter entfernen",
+    monitor_only_own: "Nur eigene Vorgänge",
+    monitor_without_own: "Ohne eigene Vorgänge",
     monitor_go_to: |what| format!("Gehe zu {what}"),
     monitor_copy_text: "Als Text kopieren",
     monitor_copy_octets: "Hexadezimal kopieren",
@@ -171,6 +176,15 @@ pub const TEXTS: Texts = Texts {
     monitor_is_leaving: "Die Vorgänge starten, sobald der Monitor seine Schnittstelle freigegeben hat.",
     monitor_leave: "Nicht unterbrechen",
     monitor_paused: "Für einen Vorgang unterbrochen",
+    monitor_operation_runs: "Ein Vorgang läuft",
+    monitor_may_disturb: |name| {
+        format!(
+            "Der Vorgang benutzt möglicherweise {name}. Wenn der Monitor diese Schnittstelle jetzt belegt, kann der Vorgang fehlschlagen."
+        )
+    },
+    monitor_start_afterwards: "Danach starten",
+    monitor_start_now: "Jetzt starten",
+    monitor_waits: "Startet nach dem Vorgang",
     monitor_stopped: "Angehalten",
     monitor_connecting: "Verbindung wird aufgebaut",
     monitor_receiving: "Empfang läuft",

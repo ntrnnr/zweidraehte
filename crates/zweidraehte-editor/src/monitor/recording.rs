@@ -129,6 +129,36 @@ impl Recording {
         self.entries.iter()
     }
 
+    /// A copy with only the entries that have these `numbers`, which ascend.
+    /// Those that are gone are left out.
+    ///
+    /// The interface that they came from is among them, as without it nobody
+    /// could tell where they are from.
+    pub fn only(&self, numbers: impl IntoIterator<Item = u64>) -> Self {
+        let mut chosen = Self::new(self.limit);
+        let mut next = 0;
+        let mut source = None;
+
+        for number in numbers {
+            let Some(index) = number.checked_sub(self.dropped).and_then(|index| usize::try_from(index).ok()) else {
+                continue;
+            };
+            let Some(entry) = self.entries.get(index) else { break };
+
+            // The last one before the entry counts, and only once.
+            let mut passed_over = self.entries.range(next.min(index)..index);
+            source = passed_over.rfind(|entry| matches!(entry.event, Event::Connected(_))).or(source);
+            if matches!(entry.event, Event::Connected(_)) {
+                source = None;
+            }
+            chosen.entries.extend(source.take().cloned());
+            chosen.entries.push_back(entry.clone());
+            next = index + 1;
+        }
+
+        chosen
+    }
+
     pub(super) fn limit(&self) -> usize {
         self.limit
     }
@@ -199,6 +229,36 @@ mod tests {
                 _ => panic!("only numbers were recorded"),
             })
             .collect()
+    }
+
+    #[test]
+    fn chosen_entries_come_with_their_interface() {
+        let connected = |name: &str| Entry {
+            time: SystemTime::UNIX_EPOCH,
+            event: Event::Connected(Source::new(name, CaptureMode::Telegrams)),
+        };
+        let mut recording = Recording::new(7);
+        for entry in
+            [entry(0), entry(1), connected("a"), entry(3), entry(4), connected("b"), connected("c"), entry(7), entry(8)]
+        {
+            recording.push(entry);
+        }
+
+        let shown = |numbers: &[u64]| {
+            let chosen = recording.only(numbers.iter().copied());
+            let described = chosen.iter().map(|entry| match &entry.event {
+                Event::Connected(source) => source.interface.clone(),
+                Event::FramesLost(Some(number)) => number.to_string(),
+                other => panic!("nothing else was recorded: {other:?}"),
+            });
+
+            described.collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(shown(&[3, 4, 8]), "a 3 4 c 8");
+        assert_eq!(shown(&[2, 3, 7]), "a 3 c 7");
+        // The first two are gone, and the last one is not there yet.
+        assert_eq!(shown(&[0, 1, 4, 9]), "a 4");
+        assert_eq!(shown(&[]), "");
     }
 
     quickcheck! {

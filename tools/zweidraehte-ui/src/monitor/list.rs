@@ -8,7 +8,7 @@
 
 use std::borrow::Cow;
 
-use chrono::{DateTime, Local};
+use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
     self, Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Popup, PopupAnchor, PopupKind, RichText,
@@ -40,6 +40,8 @@ pub struct List {
     /// Whether the list was drawn with entries before. It starts at its end,
     /// also where there is a long recording already.
     has_started: bool,
+    /// Whether the times had their dates in the last frame.
+    has_dates: bool,
     scroll: Scroll,
     /// The entry that the menu was opened on. The row may be gone from there
     /// while telegrams come in.
@@ -67,7 +69,7 @@ pub struct Line {
     pub service: Cow<'static, str>,
     value: String,
     is_secured: bool,
-    is_own: bool,
+    pub is_own: bool,
     /// How bad what it tells is; `None` for an ordinary telegram.
     severity: Option<Severity>,
 }
@@ -105,8 +107,14 @@ impl List {
         let focus = ui.scope_id().with("telegrams");
         let from_keys = self.handle_keys(ui, focus, rows);
 
+        // An old recording has nothing else that says when it was made, and one
+        // that goes on over midnight has some times twice.
+        let has_dates = is_from_another_day(rows.recording, Local::now().date_naive());
+        let is_another_table = std::mem::replace(&mut self.has_dates, has_dates) != has_dates;
+
         let mut table = TableBuilder::new(ui)
-            .id_salt("telegrams")
+            // Each has column widths of its own.
+            .id_salt(("telegrams", has_dates))
             .striped(true)
             .resizable(true)
             .sense(Sense::click())
@@ -116,7 +124,7 @@ impl List {
             .stick_to_bottom(true)
             .animate_scrolling(false)
             .cell_layout(Layout::left_to_right(Align::Center));
-        for width in [70.0, 100.0, 200.0, 220.0, 210.0] {
+        for width in [70.0, if has_dates { 175.0 } else { 100.0 }, 200.0, 220.0, 210.0] {
             table = table.column(Column::initial(width).at_least(30.0).clip(true));
         }
         table = table.column(Column::remainder().at_least(80.0).clip(true));
@@ -130,6 +138,13 @@ impl List {
             table = table.scroll_to_row(rows.len() - 1, Some(Align::BOTTOM));
         } else if let Some(offset) = self.scroll.offset_after(rows.dropped()) {
             table = table.vertical_scroll_offset(offset);
+        } else if is_another_table {
+            // It does not know yet where the one before was scrolled to.
+            table = if self.scroll.is_at_end {
+                table.scroll_to_row(rows.len() - 1, Some(Align::BOTTOM))
+            } else {
+                table.vertical_scroll_offset(self.scroll.offset)
+            };
         }
 
         let mut clicked = None;
@@ -172,7 +187,7 @@ impl List {
                 let service = marks.chain([&*line.service]).collect::<Vec<_>>().join(" ");
                 let cells = [
                     (number + 1).to_string(),
-                    time_of(entry),
+                    time_of(entry, has_dates),
                     line.source_text(names),
                     line.destination_text(names),
                     service,
@@ -249,7 +264,7 @@ impl List {
                     let item = match end {
                         Condition::Device(address) => names.device(*address),
                         Condition::Group(address) => names.net(*address),
-                        Condition::Service(_) => None,
+                        Condition::Service(_) | Condition::Own(_) => None,
                     };
                     let Some(item) = item else { continue };
 
@@ -265,6 +280,14 @@ impl List {
                 for condition in ends.into_iter().chain([Condition::Service(line.service.into_owned())]) {
                     if ui.button((texts().monitor_only)(&condition.label(names))).clicked() {
                         chosen = Some(ListAction::Filter(condition));
+                    }
+                }
+                // Without any there is nothing to tell apart.
+                if recording.iter().any(|entry| matches!(&entry.event, Event::Frame(frame) if frame.is_own)) {
+                    for condition in [Condition::Own(true), Condition::Own(false)] {
+                        if ui.button(condition.label(names)).clicked() {
+                            chosen = Some(ListAction::Filter(condition));
+                        }
                     }
                 }
                 ui.separator();
@@ -421,7 +444,7 @@ impl Line {
     /// Everything in one line, as it is copied.
     pub fn as_text(&self, entry: &Entry, names: &Names) -> String {
         let cells = [
-            time_of(entry),
+            time_of(entry, true),
             self.source_text(names),
             self.destination_text(names),
             self.service.to_string(),
@@ -432,8 +455,18 @@ impl Line {
     }
 }
 
-fn time_of(entry: &Entry) -> String {
-    DateTime::<Local>::from(entry.time).format("%H:%M:%S%.3f").to_string()
+fn time_of(entry: &Entry, has_date: bool) -> String {
+    let format = if has_date { "%Y-%m-%d %H:%M:%S%.3f" } else { "%H:%M:%S%.3f" };
+
+    DateTime::<Local>::from(entry.time).format(format).to_string()
+}
+
+/// Whether some of the recording is not from `today`. Its entries are in the
+/// order of their times, so the first and the last one tell.
+fn is_from_another_day(recording: &Recording, today: NaiveDate) -> bool {
+    let ends = [recording.iter().next(), recording.iter().next_back()];
+
+    ends.into_iter().flatten().any(|entry| DateTime::<Local>::from(entry.time).date_naive() != today)
 }
 
 fn describe_destination(destination: Destination, names: &Names) -> String {
