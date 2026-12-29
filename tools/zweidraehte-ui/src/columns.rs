@@ -5,6 +5,7 @@
 //! in every pane and project, and after a restart.
 
 use std::collections::BTreeMap;
+use std::hash::{Hash, Hasher};
 
 use eframe::egui::{Id, Ui};
 use serde::{Deserialize, Serialize};
@@ -158,6 +159,14 @@ impl ColumnChoices {
         arranged
     }
 
+    /// The places of those of `columns` that are shown, in their order.
+    pub fn visible(&self, columns: &[Column]) -> Vec<usize> {
+        let mut visible = self.arranged(columns);
+        visible.retain(|&index| self.is_shown(&columns[index]));
+
+        visible
+    }
+
     /// Put a column beside another one. The icon of the row stays in front.
     pub fn move_column(&mut self, columns: &[Column], moved: usize, target: Beside) {
         let (Beside::Before(other) | Beside::After(other)) = target;
@@ -191,6 +200,19 @@ impl ColumnChoices {
         self.revision += 1;
     }
 
+    /// Remember the `widths` that the `visible` columns were drawn with.
+    ///
+    /// One that differs was dragged. The last column only takes the room that
+    /// is left, which is nobody's choice.
+    pub fn follow_widths(&mut self, columns: &[Column], visible: &[usize], widths: &[f32]) {
+        for (&index, &width) in visible.iter().zip(widths).take(visible.len().saturating_sub(1)) {
+            let column = &columns[index];
+            if (width - self.width(column)).abs() > 0.5 {
+                self.set_width(column, width);
+            }
+        }
+    }
+
     /// Make `column` as wide as its widest text.
     pub fn fit(&mut self, column: &Column, text_width: f32) {
         self.set_width(column, text_width.ceil().clamp(MIN_WIDTH, MAX_FITTED_WIDTH));
@@ -205,6 +227,43 @@ impl ColumnChoices {
     /// has seen.
     pub fn reset(&mut self) {
         *self = Self { revision: self.revision + 1, ..Self::default() };
+    }
+}
+
+/// Which choices a grid is drawn with. Its hash tells one that is laid out
+/// anew from the one before, for the ID of the grid.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct GridRevision {
+    /// The revision that is drawn, and the one the grid was last laid out anew
+    /// for. They part when the user drags a column here, since a grid laid out
+    /// anew would end the drag.
+    followed: u64,
+    laid_out: u64,
+}
+
+impl GridRevision {
+    /// Take over what was chosen since, here or in another pane. Returns
+    /// whether the grid is laid out anew for it.
+    pub fn follow(&mut self, choices: &ColumnChoices) -> bool {
+        let is_new = choices.revision() != self.followed;
+        if is_new {
+            self.followed = choices.revision();
+            self.laid_out = self.followed;
+        }
+
+        is_new
+    }
+
+    /// The grid already shows what was dragged in it. The panes with the same
+    /// columns follow in the next frame.
+    pub fn was_drawn(&mut self, choices: &ColumnChoices) {
+        self.followed = choices.revision();
+    }
+}
+
+impl Hash for GridRevision {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.laid_out.hash(state);
     }
 }
 

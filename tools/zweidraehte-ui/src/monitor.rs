@@ -16,6 +16,7 @@
 //!
 //! TODO: A tab that can be dragged out into a window.
 
+mod columns;
 mod fields;
 mod files;
 mod filter;

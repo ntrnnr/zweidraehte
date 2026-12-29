@@ -24,6 +24,7 @@ mod expert;
 mod exporting;
 mod files;
 mod functions;
+mod header;
 mod hex;
 mod highlight;
 mod home;

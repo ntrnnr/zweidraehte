@@ -55,12 +55,7 @@ struct Row<'a> {
 
 impl Fields {
     pub fn new(dissection: Dissection) -> Self {
-        let mut hidden = vec![Vec::new(); dissection.sources.len()];
-        let secrets = dissection.layers.iter().flat_map(Field::descendants).filter(|field| field.is_secret);
-        for at in secrets.filter_map(|field| field.at) {
-            let octets = at.octets();
-            hidden[at.source].push(octets.start as u32..octets.end as u32);
-        }
+        let hidden = (0..dissection.sources.len()).map(|source| secret_octets(&dissection, source)).collect();
 
         Self { dissection, selected: None, hidden, reveals_keys: false, reveals_field: false, revealed_octet: None }
     }
@@ -126,13 +121,9 @@ impl Fields {
     /// The octets of the frame. A key is as hidden in them as it is on the
     /// screen: what is copied is often sent to somebody else.
     pub fn as_octets(&self) -> String {
-        let Some(frame) = self.dissection.sources.first() else { return String::new() };
-        let is_hidden =
-            |at: usize| !self.reveals_keys && self.hidden[0].iter().any(|hidden| hidden.contains(&(at as u32)));
-        let octets = frame.octets.iter().enumerate();
-        let octets = octets.map(|(at, octet)| if is_hidden(at) { "••".to_owned() } else { format!("{octet:02X}") });
+        let hidden = if self.reveals_keys { &[] } else { self.hidden.first().map_or(&[][..], Vec::as_slice) };
 
-        octets.collect::<Vec<_>>().join(" ")
+        octets_without(&self.dissection, hidden)
     }
 
     fn show_octets(&mut self, ui: &mut Ui, layout: &mut FieldLayout) {
@@ -312,6 +303,28 @@ impl Fields {
             _ => field.shown_value().to_string(),
         })
     }
+}
+
+/// The octets of the frame, with dots for those of a key.
+pub fn frame_octets(dissection: &Dissection) -> String {
+    octets_without(dissection, &secret_octets(dissection, 0))
+}
+
+fn octets_without(dissection: &Dissection, hidden: &[Range<u32>]) -> String {
+    let Some(frame) = dissection.sources.first() else { return String::new() };
+    let is_hidden = |at: usize| hidden.iter().any(|hidden| hidden.contains(&(at as u32)));
+    let octets = frame.octets.iter().enumerate();
+    let octets = octets.map(|(at, octet)| if is_hidden(at) { "••".to_owned() } else { format!("{octet:02X}") });
+
+    octets.collect::<Vec<_>>().join(" ")
+}
+
+/// The octets of keys and passwords in a source.
+fn secret_octets(dissection: &Dissection, source: usize) -> Vec<Range<u32>> {
+    let secrets = dissection.fields().filter(|field| field.is_secret);
+    let octets = secrets.filter_map(|field| octets_of(field, source));
+
+    octets.map(|octets| octets.start as u32..octets.end as u32).collect()
 }
 
 /// The octets of a source that the field has at least a bit of.

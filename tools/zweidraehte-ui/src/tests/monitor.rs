@@ -160,6 +160,60 @@ fn the_list_tells_telegrams_from_what_happened_to_the_connection() {
     assert!(rows[5].starts_with("6 1.1.5 1/2/3 A_GroupValue_Write The check octet is 00"), "{}", rows[5]);
 }
 
+/// Tick or untick `columns` in the menu of the header.
+fn toggle_columns(harness: &mut Harness<'_, App>, columns: &[&str]) {
+    harness.get_by_role_and_label(Role::ColumnHeader, "No.").click_secondary();
+    harness.run();
+    for column in columns {
+        harness.get_by_role_and_label(Role::CheckBox, column).click();
+        harness.run();
+    }
+
+    harness.key_press(egui::Key::Escape);
+    harness.run();
+}
+
+#[test]
+fn the_header_offers_columns_for_comparing_telegrams() {
+    let mut harness = monitor(Theme::Light, [
+        switch(1),
+        // The same once more, repeated on the bus and with another hop count.
+        raw(&[0x9C, 0x11, 0x05, 0x0A, 0x03, 0xD1, 0x00, 0x81, 0x2E]),
+        // T_ACK for telegram 3 of a connection.
+        raw(&[0xB0, 0x11, 0x05, 0x11, 0x64, 0x60, 0xCE, 0x81]),
+        raw(&[0xCC]),
+    ]);
+    assert!(harness.query_by_role_and_label(Role::ColumnHeader, "Priority").is_none());
+
+    toggle_columns(&mut harness, &[
+        "Priority",
+        "Hop count",
+        "Repeated",
+        "Transport layer",
+        "Length",
+        "Octets",
+        "Value",
+    ]);
+
+    assert_eq!(rows(&harness), [
+        "1 1.1.5 1/2/3 A_GroupValue_Write Low 6 T_Data_Group 1 29 00 BC E0 11 05 0A 03 01 00 81",
+        "2 1.1.5 1/2/3 A_GroupValue_Write Low 5 Yes T_Data_Group 1 2B 03 03 01 00 9C 11 05 0A 03 D1 00 81 2E",
+        "3 1.1.5 1.1.100 T_ACK System 6 T_ACK 3 0 2B 03 03 01 00 B0 11 05 11 64 60 CE 81",
+        "4 ACK 2B 03 03 01 00 CC",
+    ]);
+}
+
+#[test]
+fn the_list_stays_at_its_end_when_a_column_comes() {
+    let mut harness = monitor(Theme::Light, (0..200).map(|_| switch(1)));
+    assert!(start_of_entry(&harness, "200").is_some());
+
+    toggle_columns(&mut harness, &["Priority"]);
+
+    assert!(start_of_entry(&harness, "200").is_some());
+    assert!(start_of_entry(&harness, "1").is_none());
+}
+
 #[test]
 fn a_field_and_its_octets_find_each_other() {
     let mut harness = monitor(Theme::Dark, [switch(1)]);
@@ -340,6 +394,17 @@ fn the_monitor_draws_in_both_themes() {
 
         let picture = harness.render().expect("the adapter draws");
         picture.save(directory.join(format!("monitor-{name}.png"))).expect("the directory can be written to");
+
+        harness.get_by_role_and_label(Role::ColumnHeader, texts().monitor_number).click_secondary();
+        harness.run();
+        for column in [texts().monitor_priority, texts().monitor_hop_count, texts().monitor_octets] {
+            harness.get_by_role_and_label(Role::CheckBox, column).click();
+            harness.run();
+        }
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-columns-{name}.png"))).expect("the directory can be written to");
+        harness.get_by_label(texts().default_columns).click();
+        harness.run();
 
         let keys = tempfile::tempdir().expect("a temporary directory can be made");
         harness.state_mut().monitor_mut().add_keyring(&keyring(&keys));
@@ -634,6 +699,19 @@ fn a_key_in_a_telegram_is_seen_only_on_request() {
     click_entry(&mut harness, "2");
     assert!(!is_seen(&harness));
     harness.get_by_label_contains("Show keys");
+}
+
+#[test]
+fn a_key_is_dots_in_the_column_of_octets() {
+    // On RF the key is in the frame itself, and not in what was decrypted.
+    let key: Vec<String> = TOOL_KEY.iter().map(|octet| format!("{octet:02X}")).collect();
+    let mut harness = monitor(Theme::Light, [key_write_on_rf(), secured_key_write(&TOOL_KEY, 7)]);
+
+    toggle_columns(&mut harness, &["Secure sequence number", "Octets"]);
+
+    let rows = rows(&harness);
+    assert!(rows[0].contains("•• ••") && !rows[0].contains(&key[2..6].join(" ")), "{}", rows[0]);
+    assert!(rows[1].contains(" 7 ") && rows[1].contains("29 00 3C 60"), "{}", rows[1]);
 }
 
 #[test]

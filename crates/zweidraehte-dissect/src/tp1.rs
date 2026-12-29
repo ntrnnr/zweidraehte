@@ -163,6 +163,7 @@ impl Dissect for DataFrame<'_> {
     fn dissect(&self, scope: &mut Scope<'_>) {
         let LinkHeader { control_1, control_2, addresses, length } = &self.header;
         self.header.summarize(scope);
+        scope.summary.is_repeated = !bool::from(control_1.r());
 
         scope.group("ldata", "Link layer", FieldValue::None, |scope| {
             scope.add(&control_1.ft());

@@ -25,6 +25,20 @@ fn services() {
 }
 
 #[test]
+fn only_a_frame_from_the_bus_counts_as_repeated() {
+    let is_repeated = |frame| dissect_cemi(&common::hex(frame), Medium::Tp1).summary.is_repeated;
+
+    assert!(is_repeated("29 00 9C E0 1105 0A03 01 00 81"));
+    assert!(!is_repeated("29 00 BC E0 1105 0A03 01 00 81"));
+    assert!(is_repeated("2B 03 03 01 00 9C 1105 0A03 E1 00 81 1E"));
+
+    // The flag is cleared in these as well. It asks for something in a request,
+    // and has no meaning in a confirmation.
+    assert!(!is_repeated("11 00 9C E0 0000 0A03 01 00 81"));
+    assert!(!is_repeated("2E 00 9C E0 1105 0A03 01 00 81"));
+}
+
+#[test]
 fn cemi_frames() {
     let frames = [
         ("request", "11 00 BC E0 0000 0A03 01 00 81"),

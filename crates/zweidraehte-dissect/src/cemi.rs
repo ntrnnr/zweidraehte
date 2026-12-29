@@ -259,13 +259,19 @@ impl LinkData {
         scope.add(&control.ft());
         scope.reserved(1);
 
-        // The flag tells a request what to do, and otherwise what happened.
-        let repeat = if self.code == CemiMessageCode::LDataReq {
-            ["Do not repeat", "Repeat on error"]
-        } else {
-            ["Repeated", "Not repeated"]
-        };
-        scope.flag("ldata.repeat", "Repeat", bool::from(control.r()), repeat);
+        // The flag tells a request what to do, and otherwise what happened. In
+        // a confirmation it is not to be interpreted (03/06/03 §4.1.5.3.4).
+        let repeat = bool::from(control.r());
+        match self.code {
+            CemiMessageCode::LDataReq => {
+                scope.flag("ldata.repeat", "Repeat", repeat, ["Do not repeat", "Repeat on error"]);
+            }
+            CemiMessageCode::LDataCon => scope.unused(1),
+            _ => {
+                scope.flag("ldata.repeat", "Repeat", repeat, ["Repeated", "Not repeated"]);
+                scope.summary.is_repeated = !repeat;
+            }
+        }
         scope.named("ldata.system_broadcast", "System broadcast", 1, bool::from(control.sb()), control.sb());
         scope.add(&control.priority());
 

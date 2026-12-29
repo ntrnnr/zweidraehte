@@ -53,6 +53,8 @@ pub struct Summary {
     pub source: Option<IndividualAddress>,
     pub destination: Option<Destination>,
     pub priority: Option<Priority>,
+    /// The frame was on the bus before, and was not acknowledged as it should.
+    pub is_repeated: bool,
     /// The telegram is one of Data Secure, whether it could be opened or not.
     pub is_secured: bool,
     /// The value of a group service.

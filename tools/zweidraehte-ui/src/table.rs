@@ -3,25 +3,25 @@
 //! Like the tree, it knows nothing of projects: a row carries a key of the
 //! caller's choice and one [`Cell`] for each [`Column`].
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::hash::Hash;
 use std::slice;
 
-use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
-    Align, Button, Checkbox, Color32, DragAndDrop, EventFilter, Id, Key, Label, Layout, Modifiers, PointerButton,
-    Popup, PopupAnchor, PopupCloseBehavior, PopupKind, Response, RichText, ScrollArea, Sense, SetOpenCommand, Stroke,
-    TextEdit, TextStyle, Ui, WidgetInfo, accesskit, vec2,
+    Align, EventFilter, Id, Key, Label, Layout, Modifiers, Response, RichText, ScrollArea, Sense, TextEdit, Ui,
+    WidgetInfo, accesskit, vec2,
 };
-use egui_extras::{Column as TableColumn, TableBuilder};
+use egui_extras::TableBuilder;
 
-use crate::columns::{Beside, Column, ColumnChoices, DraggedColumn, MIN_WIDTH};
+use crate::columns::{Column, ColumnChoices, GridRevision};
+use crate::header::{HeaderAction, handle_header, show_column_choices, show_header_menu, with_columns};
 use crate::highlight::{highlights_changes, show_switch};
 use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::theme::{Palette, strong};
-use crate::widgets::{scroll_while_dragging, scroll_while_dragging_column, show_beside_pointer};
+use crate::widgets::{scroll_while_dragging, scroll_while_dragging_column};
 
 #[derive(Debug, Clone)]
 pub struct Cell {
@@ -111,11 +111,7 @@ pub struct Table<K> {
     /// What the cells were last [filled](Self::fill) with.
     filled: Option<(u64, u64)>,
 
-    /// The revision of the choices that are drawn, and the one the grid was
-    /// last laid out anew for. They part when the user drags a column here,
-    /// since a grid laid out anew would end the drag.
-    followed: u64,
-    laid_out: u64,
+    grid: GridRevision,
     /// The column the menu of the header was opened on.
     menu_column: usize,
 }
@@ -151,8 +147,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
             has_switch: false,
             empty_note: None,
             filled: None,
-            followed: 0,
-            laid_out: 0,
+            grid: GridRevision::default(),
             menu_column: 0,
         }
     }
@@ -201,8 +196,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
         self.filter = other.filter;
         self.sort_column = other.sort_column;
         self.descending = other.descending;
-        self.followed = other.followed;
-        self.laid_out = other.laid_out;
+        self.grid = other.grid;
 
         let keys: HashSet<&K> = self.rows.iter().map(|row| &row.key).collect();
         self.selected = other.selected.filter(|key| keys.contains(key));
@@ -451,10 +445,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
 
         let mut choices = ColumnChoices::load(ui, self.id);
         let before = choices.revision();
-        if choices.revision() != self.followed {
-            self.followed = choices.revision();
-            self.laid_out = self.followed;
-        }
+        self.grid.follow(&choices);
 
         let focus = ui.scope_id().with("table");
         let from_keys = self.handle_keys(ui, focus, &shown, takes_several);
@@ -464,11 +455,10 @@ impl<K: Clone + Eq + Hash> Table<K> {
             .show(ui, |ui| self.show_grid(ui, &shown, &mut choices, on_row))
             .inner;
 
-        // The panes that show the same columns follow with the next frame.
-        self.followed = choices.revision();
-        let opens_menu = matches!(clicked, Some(Click::Menu(_)));
-        self.show_header_menu(ui, &mut choices, opens_menu.then_some(SetOpenCommand::Bool(true)));
-        if let Some(Click::Drop(column, target)) = clicked {
+        self.grid.was_drawn(&choices);
+        let opens_menu = matches!(clicked, Some(Click::Header(HeaderAction::Menu(_))));
+        show_header_menu(ui, opens_menu, |ui| self.show_header_choices(ui, &mut choices));
+        if let Some(Click::Header(HeaderAction::Drop(column, target))) = clicked {
             choices.move_column(&self.columns, column, target);
         }
 
@@ -498,14 +488,14 @@ impl<K: Clone + Eq + Hash> Table<K> {
                 self.select_only(self.rows[row].key.clone());
                 Some(true)
             }
-            Some(Click::Header(_) | Click::Menu(_) | Click::Drop(..)) => None,
+            Some(Click::Header(_)) => None,
             None => from_keys,
         };
         self.shown = Some(shown);
 
         match clicked {
-            Some(Click::Header(column)) => self.sort_by(column),
-            Some(Click::Menu(column)) => self.menu_column = column,
+            Some(Click::Header(HeaderAction::Click(column))) => self.sort_by(column),
+            Some(Click::Header(HeaderAction::Menu(column))) => self.menu_column = column,
             _ => {}
         }
 
@@ -580,34 +570,21 @@ impl<K: Clone + Eq + Hash> Table<K> {
     ) -> Option<Click> {
         let palette = Palette::from_ui(ui);
         let mut clicked = None;
-        let mut visible = choices.arranged(&self.columns);
-        visible.retain(|&index| choices.is_shown(&self.columns[index]));
+        let visible = choices.visible(&self.columns);
         let chosen = self.selection_in(shown);
 
         scroll_while_dragging_column(ui);
 
         let highlights = highlights_changes(ui);
         let mut builder = TableBuilder::new(ui)
-            .id_salt(("grid", self.laid_out))
+            .id_salt(("grid", self.grid))
             .striped(true)
             .resizable(true)
             .sense(Sense::click_and_drag())
             .auto_shrink(false)
             .cell_layout(Layout::left_to_right(Align::Center));
 
-        // The last column takes the room that is left, so the rows reach the
-        // edge of the pane.
-        for &index in &visible {
-            let width = choices.width(&self.columns[index]);
-            let width = if Some(&index) == visible.last() {
-                TableColumn::remainder().at_least(width)
-            } else {
-                TableColumn::initial(width).at_least(MIN_WIDTH)
-            };
-
-            builder = builder.column(width.clip(true));
-        }
-
+        builder = with_columns(builder, choices, &self.columns, &visible);
         if std::mem::take(&mut self.reveal)
             && let Some(position) = self.position_of_selected(shown)
         {
@@ -633,12 +610,8 @@ impl<K: Clone + Eq + Hash> Table<K> {
 
                 let response = if column.icon.is_some() { response.on_hover_text(column.title) } else { response };
 
-                if let Some(target) = drag_column(&response, self.id, index, column) {
-                    clicked = Some(target);
-                } else if response.clicked() {
-                    clicked = Some(Click::Header(index));
-                } else if response.secondary_clicked() {
-                    clicked = Some(Click::Menu(index));
+                if let Some(action) = handle_header(&response, self.id, index, column) {
+                    clicked = Some(Click::Header(action));
                 }
             }
         });
@@ -646,15 +619,7 @@ impl<K: Clone + Eq + Hash> Table<K> {
         table.body(|mut body| {
             scroll_while_dragging(body.ui_mut());
 
-            // A width that differs was dragged. The last column only takes
-            // the room that is left, which is nobody's choice.
-            let resizable = visible.iter().zip(body.widths()).take(visible.len() - 1);
-            for (&index, &width) in resizable {
-                let column = &self.columns[index];
-                if (width - choices.width(column)).abs() > 0.5 {
-                    choices.set_width(column, width);
-                }
-            }
+            choices.follow_widths(&self.columns, &visible, body.widths());
 
             // Only the rows in sight get here.
             body.rows(ROW_HEIGHT, shown.len(), |mut drawn| {
@@ -705,21 +670,8 @@ impl<K: Clone + Eq + Hash> Table<K> {
         clicked
     }
 
-    /// The menu of the header: how to sort by the column it was opened on,
-    /// and which columns there are. It stays open while columns are ticked,
-    /// even where the one it was opened on goes.
-    fn show_header_menu(&mut self, ui: &mut Ui, choices: &mut ColumnChoices, open: Option<SetOpenCommand>) {
-        let id = ui.scope_id().with("header menu");
-
-        Popup::new(id, ui.ctx().clone(), PopupAnchor::PointerFixed, ui.layer_id())
-            .kind(PopupKind::Menu)
-            .layout(Layout::top_down_justified(Align::Min))
-            .style(menu_style)
-            .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .open_memory(open)
-            .show(|ui| self.show_header_choices(ui, choices));
-    }
-
+    /// What the menu of the header has: how to sort by the column it was
+    /// opened on, and which columns there are.
     fn show_header_choices(&mut self, ui: &mut Ui, choices: &mut ColumnChoices) {
         let column = self.columns[self.menu_column];
         let is_sorted = self.sort_column == self.menu_column;
@@ -736,86 +688,18 @@ impl<K: Clone + Eq + Hash> Table<K> {
         }
         ui.separator();
 
-        for column in self.columns.iter().filter(|column| column.can_be_hidden()) {
-            let mut is_shown = choices.is_shown(column);
-            let can_change = !is_shown || choices.can_hide_one(&self.columns);
-
-            if ui.add_enabled(can_change, Checkbox::new(&mut is_shown, column.title)).changed() {
-                choices.toggle(&self.columns, column);
-            }
-        }
-        ui.separator();
-
-        if ui.button(texts().fit_widths).clicked() {
-            self.fit_widths(ui, choices);
-            ui.close();
-        }
-        if ui.add_enabled(!choices.is_default(), Button::new(texts().default_columns)).clicked() {
-            choices.reset();
-            ui.close();
-        }
+        show_column_choices(ui, choices, &self.columns, |index| {
+            self.rows.iter().map(move |row| Cow::Borrowed(row.cells[index].text.as_str()))
+        });
     }
-
-    fn fit_widths(&self, ui: &Ui, choices: &mut ColumnChoices) {
-        /// Room for the arrow of the column that is sorted by.
-        const ARROW: f32 = 20.0;
-
-        let width_of = |text: &str, style: TextStyle| {
-            let font = style.resolve(ui.style());
-            ui.painter().layout_no_wrap(text.to_owned(), font, Color32::PLACEHOLDER).size().x
-        };
-
-        // A column of icons has the width of an icon.
-        for (index, column) in self.columns.iter().enumerate().filter(|(_, column)| column.is_of_texts()) {
-            let title = width_of(column.title, TextStyle::Button) + ARROW;
-            let texts = self.rows.iter().map(|row| width_of(&row.cells[index].text, TextStyle::Body));
-
-            choices.fit(column, texts.fold(title, f32::max));
-        }
-    }
-}
-
-/// Let a column be dragged by its header, and others be dropped beside it.
-/// Returns what a drop asks for.
-fn drag_column(response: &Response, table: &'static str, index: usize, column: &Column) -> Option<Click> {
-    let context = &response.ctx;
-    let this = DraggedColumn { table, column: index };
-
-    if response.drag_started_by(PointerButton::Primary) && column.can_be_hidden() {
-        DragAndDrop::set_payload(context, this);
-    }
-    if response.dragged() && DragAndDrop::payload::<DraggedColumn>(context).is_some_and(|dragged| *dragged == this) {
-        show_beside_pointer(context, None, column.title);
-    }
-
-    let dragged = response.dnd_hover_payload::<DraggedColumn>().filter(|dragged| dragged.table == table)?;
-    if *dragged == this {
-        return None;
-    }
-
-    // Nothing goes in front of the icon of the row.
-    let area = response.rect;
-    let is_before = column.can_be_hidden() && context.pointer_latest_pos().is_some_and(|at| at.x < area.center().x);
-    let (x, target) =
-        if is_before { (area.left() + 1.0, Beside::Before(index)) } else { (area.right() - 1.0, Beside::After(index)) };
-
-    let palette = Palette::from_context(context);
-    let painter = context.layer_painter(response.layer_id).with_clip_rect(response.interact_rect);
-    painter.vline(x, area.y_range(), Stroke::new(3.0, palette.accent));
-
-    response.dnd_release_payload::<DraggedColumn>().map(|dragged| Click::Drop(dragged.column, target))
 }
 
 type OnRow<'a, K> = &'a mut dyn FnMut(&Response, &K, &[K]);
 
-/// What was clicked: a column by its place in `columns`, or a row by its place in `rows`.
+/// What was clicked: a header, or a row by its place in `rows`.
 #[derive(Clone, Copy)]
 enum Click {
-    Header(usize),
-    /// The other mouse button on a header.
-    Menu(usize),
-    /// A column was dropped beside another one.
-    Drop(usize, Beside),
+    Header(HeaderAction),
     Row(usize),
     /// The other mouse button on a row.
     RowMenu(usize),

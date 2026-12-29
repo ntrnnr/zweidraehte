@@ -7,27 +7,34 @@
 //! of its rows, all of them each time one is added.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
     self, Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Popup, PopupAnchor, PopupKind, RichText,
-    Sense, SetOpenCommand, Ui, WidgetInfo, accesskit,
+    ScrollArea, Sense, SetOpenCommand, Ui, WidgetInfo, accesskit,
 };
-use egui_extras::{Column, TableBuilder};
+use egui_extras::TableBuilder;
 use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::{Destination, Dissection, Opening, Severity};
 use zweidraehte_editor::error_message;
 use zweidraehte_editor::monitor::{Entry, Event, Openings, Recording};
 
+use super::columns::{ListColumn, RowContents};
 use super::filter::{Condition, Rows};
 use super::names::{Names, octets_of};
+use crate::columns::{Column, ColumnChoices, GridRevision};
+use crate::header::{HeaderAction, handle_header, show_column_choices, show_header_menu, with_columns};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::theme::{Palette, strong};
+use crate::widgets::scroll_while_dragging_column;
 
 const ROW_HEIGHT: f32 = 22.0;
+/// What the choices about the columns are kept by.
+const TABLE: &str = "telegrams";
 /// How far from the end the list still counts as being there.
 const NEAR_END: f32 = 1.0;
 
@@ -42,7 +49,12 @@ pub struct List {
     has_started: bool,
     /// Whether the times had their dates in the last frame.
     has_dates: bool,
+    grid: GridRevision,
     scroll: Scroll,
+    /// The rows that were in sight in the last frame.
+    in_sight: Range<usize>,
+    /// The column that the menu of the header was opened on.
+    menu_column: usize,
     /// The entry that the menu was opened on. The row may be gone from there
     /// while telegrams come in.
     menu: u64,
@@ -62,13 +74,22 @@ impl Default for Scroll {
     }
 }
 
+/// What was clicked in the grid.
+enum Click {
+    Header(HeaderAction),
+    /// An entry, by its number.
+    Entry(u64),
+    /// The other mouse button on an entry.
+    EntryMenu(u64),
+}
+
 /// What an entry says in one line.
 pub struct Line {
     pub source: Option<IndividualAddress>,
     pub destination: Option<Destination>,
     pub service: Cow<'static, str>,
-    value: String,
-    is_secured: bool,
+    pub value: String,
+    pub is_secured: bool,
     pub is_own: bool,
     /// How bad what it tells is; `None` for an ordinary telegram.
     severity: Option<Severity>,
@@ -110,24 +131,95 @@ impl List {
         // An old recording has nothing else that says when it was made, and one
         // that goes on over midnight has some times twice.
         let has_dates = is_from_another_day(rows.recording, Local::now().date_naive());
-        let is_another_table = std::mem::replace(&mut self.has_dates, has_dates) != has_dates;
+        let mut is_another_table = std::mem::replace(&mut self.has_dates, has_dates) != has_dates;
 
-        let mut table = TableBuilder::new(ui)
-            // Each has column widths of its own.
-            .id_salt(("telegrams", has_dates))
+        let columns = ListColumn::ALL.map(|column| column.as_made(has_dates));
+        let mut choices = ColumnChoices::load(ui, TABLE);
+        let before = choices.revision();
+        is_another_table |= self.grid.follow(&choices);
+
+        let clicked = ScrollArea::horizontal()
+            .auto_shrink(false)
+            .show(ui, |ui| self.show_grid(ui, rows, openings, names, &columns, &mut choices, is_another_table))
+            .inner;
+
+        self.grid.was_drawn(&choices);
+        if let Some(Click::Header(HeaderAction::Menu(column))) = clicked {
+            self.menu_column = column;
+        }
+        let opens_menu = matches!(clicked, Some(Click::Header(HeaderAction::Menu(_))));
+        show_header_menu(ui, opens_menu, |ui| {
+            if ui.button(texts().reset_width).clicked() {
+                choices.reset_width(&columns[self.menu_column]);
+                ui.close();
+            }
+            ui.separator();
+
+            // To take all entries apart for this could take long, so the
+            // columns are only made to fit what is in sight.
+            show_column_choices(ui, &mut choices, &columns, |column| {
+                self.in_sight.clone().filter(|&index| index < rows.len()).map(move |index| {
+                    let row = RowContents::new(rows, index, openings, names, has_dates);
+
+                    Cow::Owned(ListColumn::ALL[column].text(&row))
+                })
+            });
+        });
+        // A click has nothing to sort by: the entries stay in their order.
+        if let Some(Click::Header(HeaderAction::Drop(column, target))) = clicked {
+            choices.move_column(&columns, column, target);
+        }
+
+        if choices.revision() != before {
+            choices.store(ui, TABLE);
+            ui.ctx().request_repaint();
+        }
+
+        let (clicked, opens_menu) = match clicked {
+            Some(Click::Entry(number)) => (Some(number), false),
+            Some(Click::EntryMenu(number)) => (Some(number), true),
+            Some(Click::Header(_)) | None => (None, false),
+        };
+        if let Some(number) = clicked {
+            self.selected = clicked;
+            if opens_menu {
+                self.menu = number;
+            }
+            ui.memory_mut(|memory| memory.request_focus(focus));
+        }
+        let from_menu = self.show_menu(ui, opens_menu, rows.recording, openings, names);
+
+        clicked.map(ListAction::Select).or(from_menu).or(from_keys)
+    }
+
+    #[expect(clippy::too_many_arguments, reason = "it is a part of `show`")]
+    fn show_grid(
+        &mut self,
+        ui: &mut Ui,
+        rows: &Rows<'_>,
+        openings: &Openings,
+        names: &Names,
+        columns: &[Column],
+        choices: &mut ColumnChoices,
+        is_another_table: bool,
+    ) -> Option<Click> {
+        let has_dates = self.has_dates;
+        let visible = choices.visible(columns);
+
+        scroll_while_dragging_column(ui);
+
+        let table = TableBuilder::new(ui)
+            .id_salt((TABLE, has_dates, self.grid))
             .striped(true)
             .resizable(true)
-            .sense(Sense::click())
+            .sense(Sense::click_and_drag())
             // Nothing above and below, so that a row is as high as it says.
             .cell_margin(Margin::symmetric(4, 0))
             .auto_shrink(false)
             .stick_to_bottom(true)
             .animate_scrolling(false)
             .cell_layout(Layout::left_to_right(Align::Center));
-        for width in [70.0, if has_dates { 175.0 } else { 100.0 }, 200.0, 220.0, 210.0] {
-            table = table.column(Column::initial(width).at_least(30.0).clip(true));
-        }
-        table = table.column(Column::remainder().at_least(80.0).clip(true));
+        let mut table = with_columns(table, choices, columns, &visible);
 
         if std::mem::take(&mut self.reveal)
             && let Some(index) = self.selected.and_then(|number| rows.find(number).ok())
@@ -148,51 +240,40 @@ impl List {
         }
 
         let mut clicked = None;
-        let mut opens_menu = false;
+        let mut in_sight: Option<Range<usize>> = None;
         let table = table.header(ROW_HEIGHT, |mut header| {
-            for title in [
-                texts().monitor_number,
-                texts().monitor_time,
-                texts().monitor_source,
-                texts().monitor_destination,
-                texts().monitor_service,
-                texts().monitor_value,
-            ] {
-                header.col(|ui| {
-                    ui.add(Label::new(strong(title)).truncate());
+            for &index in &visible {
+                let column = &columns[index];
+                let (_, response) = header.col(|ui| {
+                    ui.add(Label::new(strong(column.title)).truncate());
                 });
+                response.widget_info(|| WidgetInfo::labeled(accesskit::Role::ColumnHeader, true, column.title));
+
+                if let Some(action) = handle_header(&response, TABLE, index, column) {
+                    clicked = Some(Click::Header(action));
+                }
             }
         });
 
         let shown = table.body(|mut body| {
             let palette = Palette::from_ui(body.ui_mut());
+            choices.follow_widths(columns, &visible, body.widths());
 
             body.rows(ROW_HEIGHT, rows.len(), |mut drawn| {
                 let index = drawn.index();
-                let number = rows.number(index);
-                let entry = entry_of(rows.recording, number).expect("a dropped entry has no row");
-                let line = Line::new(entry, openings.get(number), names);
+                in_sight = Some(in_sight.as_ref().map_or(index, |rows| rows.start)..index + 1);
+
+                let row = RowContents::new(rows, index, openings, names, has_dates);
+                let number = row.number;
                 let is_selected = self.selected == Some(number);
                 drawn.set_selected(is_selected);
 
-                let colour = match line.severity {
+                let colour = match row.line.severity {
                     Some(Severity::Error) => palette.error,
                     Some(Severity::Warning) => palette.warning,
                     _ => palette.text,
                 };
-                // Otherwise one that was decrypted would look like any other.
-                // The same for what this program has to do with itself.
-                let marks = [(line.is_own, icons::PROGRAM_DEVICE), (line.is_secured, icons::SECURITY)];
-                let marks = marks.into_iter().filter(|(is_shown, _)| *is_shown).map(|(_, icon)| icon);
-                let service = marks.chain([&*line.service]).collect::<Vec<_>>().join(" ");
-                let cells = [
-                    (number + 1).to_string(),
-                    time_of(entry, has_dates),
-                    line.source_text(names),
-                    line.destination_text(names),
-                    service,
-                    line.value,
-                ];
+                let cells: Vec<String> = visible.iter().map(|&column| ListColumn::ALL[column].text(&row)).collect();
                 for cell in &cells {
                     drawn.col(|ui| {
                         ui.add(Label::new(RichText::new(cell).color(colour)).truncate());
@@ -205,9 +286,10 @@ impl List {
 
                     WidgetInfo::selected(accesskit::Role::Row, true, is_selected, texts.join(" "))
                 });
-                if response.clicked() || response.secondary_clicked() {
-                    clicked = Some(number);
-                    opens_menu = response.secondary_clicked();
+                if response.clicked() {
+                    clicked = Some(Click::Entry(number));
+                } else if response.secondary_clicked() {
+                    clicked = Some(Click::EntryMenu(number));
                 }
             });
         });
@@ -217,17 +299,9 @@ impl List {
             is_at_end: shown.state.clamped_offset().y + shown.inner_rect.height() >= shown.content_size.y - NEAR_END,
             dropped: rows.dropped(),
         };
+        self.in_sight = in_sight.unwrap_or_default();
 
-        if let Some(number) = clicked {
-            self.selected = clicked;
-            if opens_menu {
-                self.menu = number;
-            }
-            ui.memory_mut(|memory| memory.request_focus(focus));
-        }
-        let from_menu = self.show_menu(ui, opens_menu, rows.recording, openings, names);
-
-        clicked.map(ListAction::Select).or(from_menu).or(from_keys)
+        clicked
     }
 
     /// The menu of a telegram on the other mouse button.
@@ -426,11 +500,11 @@ impl Line {
         }
     }
 
-    fn source_text(&self, names: &Names) -> String {
+    pub fn source_text(&self, names: &Names) -> String {
         self.source.map(|address| names.individual(address)).unwrap_or_default()
     }
 
-    fn destination_text(&self, names: &Names) -> String {
+    pub fn destination_text(&self, names: &Names) -> String {
         self.destination.map(|destination| describe_destination(destination, names)).unwrap_or_default()
     }
 
@@ -455,7 +529,7 @@ impl Line {
     }
 }
 
-fn time_of(entry: &Entry, has_date: bool) -> String {
+pub fn time_of(entry: &Entry, has_date: bool) -> String {
     let format = if has_date { "%Y-%m-%d %H:%M:%S%.3f" } else { "%H:%M:%S%.3f" };
 
     DateTime::<Local>::from(entry.time).format(format).to_string()
