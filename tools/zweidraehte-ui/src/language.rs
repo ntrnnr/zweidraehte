@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
+use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
 
 mod english;
@@ -273,6 +274,35 @@ pub struct Texts {
     pub send_no_last_value: &'static str,
     pub send_through: &'static str,
     pub send_starts_monitor: &'static str,
+    pub send_group_value: &'static str,
+    pub send_apdu: &'static str,
+    pub send_apdu_help: &'static str,
+    pub send_apdu_start: &'static str,
+    pub send_message: &'static str,
+    pub send_message_help: &'static str,
+    pub send_octets_of: &'static str,
+    pub send_general: &'static str,
+    pub send_recent: &'static str,
+    pub send_search: &'static str,
+    pub send_mode_name: &'static str,
+    pub send_sequence: &'static str,
+    pub send_hop_count: &'static str,
+    pub send_hop_count_help: &'static str,
+    pub send_from: &'static str,
+    pub send_from_help: &'static str,
+    pub send_own_address: &'static str,
+    pub send_no_device: &'static str,
+    pub send_frame_too_long: &'static str,
+    pub send_other_value: &'static str,
+    pub send_fields: &'static str,
+    pub send_fields_help: &'static str,
+    pub send_was_secured: &'static str,
+    pub send_plain_to_secured: &'static str,
+    pub send_edit: &'static str,
+    pub send_edit_impossible: &'static str,
+    pub send_mode: fn(CommunicationMode) -> &'static str,
+    pub send_form_group: fn(FormGroup) -> &'static str,
+    pub send_input_problem: fn(&InputProblem) -> String,
     pub monitor_own: &'static str,
     pub monitor_own_help: &'static str,
     pub monitor_in_the_way: &'static str,

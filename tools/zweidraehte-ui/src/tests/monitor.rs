@@ -1660,6 +1660,78 @@ fn a_recorded_telegram_can_be_changed_and_sent_again() {
     });
 }
 
+/// The monitor in the expert mode, connected to an interface that takes
+/// everything.
+fn expert_monitor<'a>(events: impl IntoIterator<Item = Event>) -> Harness<'a, App> {
+    let mut harness = monitor(Theme::Light, events);
+    set_expert_mode(true);
+    harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::Telegrams);
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Receiving").is_some());
+
+    harness
+}
+
+fn enter(harness: &mut Harness<'_, App>, field: &str, text: &str) {
+    harness.get_by_role_and_label(Role::TextInput, field).click();
+    harness.run_steps(3);
+    harness.event(egui::Event::Text(text.into()));
+    harness.run_steps(3);
+}
+
+fn choose_service(harness: &mut Harness<'_, App>, search: &str, service: &str) {
+    harness.get_by_role_and_label(Role::ComboBox, "Service").click();
+    harness.run_steps(3);
+    harness.event(egui::Event::Text(search.into()));
+    harness.run_steps(3);
+    harness.get_all_by_label(service).last().expect("it is in the list").click();
+    harness.run_steps(3);
+}
+
+#[test]
+fn the_expert_mode_sends_any_service() {
+    let mut harness = expert_monitor([]);
+    press_button(&mut harness, &format!("{} Send", icons::SEND));
+    // Values of group addresses are sent as ever.
+    assert!(harness.query_by_label("Up to 6 bits").is_some());
+
+    choose_service(&mut harness, "descriptor read", "A_DeviceDescriptor_Read");
+    assert!(harness.query_by_label("Up to 6 bits").is_none());
+    assert!(harness.get_by_role_and_label(Role::Button, "Send").accesskit_node().is_disabled());
+    enter(&mut harness, "To", "1.1.5");
+    // How it is read is shown before it goes out.
+    press_button(&mut harness, "Fields");
+    assert!(harness.query_all_by_role(Role::TreeItem).count() > 3);
+
+    press_button(&mut harness, "Send");
+    wait_until(&mut harness, |harness| {
+        rows(harness).iter().any(|row| row.contains(" 1.1.250 1.1.5 ") && row.contains("A_DeviceDescriptor_Read"))
+    });
+}
+
+#[test]
+fn a_telegram_of_any_kind_can_be_edited_in_the_expert_mode() {
+    // `T_Disconnect` from 1.1.5 to 1.1.9.
+    let disconnect = [0x29, 0x00, 0xB0, 0x60, 0x11, 0x05, 0x11, 0x09, 0x00, 0x81];
+    let disconnect = Event::Frame(Frame::new(disconnect, Some(BusMedium::Tp1)));
+    let mut harness = expert_monitor([disconnect]);
+
+    choose_in_menu(&mut harness, "1", "Edit and send");
+    harness.run_steps(3);
+    let to = harness.get_by_role_and_label(Role::TextInput, "To").accesskit_node().value();
+    assert_eq!(to.as_deref(), Some("1.1.9"));
+    press_button(&mut harness, "Send");
+    wait_until(&mut harness, |harness| {
+        rows(harness).iter().any(|row| row.contains(" 1.1.250 1.1.9 ") && row.contains("T_Disconnect"))
+    });
+
+    // Without the expert mode there are only the values of group addresses.
+    set_expert_mode(false);
+    harness.run_steps(3);
+    assert!(harness.query_by_label("Up to 6 bits").is_some());
+    open_menu(&mut harness, "1");
+    assert!(harness.query_by_label_contains("Edit and send").is_none());
+}
+
 #[test]
 #[ignore = "needs a graphics adapter; run with --ignored"]
 fn the_forms_for_sending_draw_in_both_languages() {
@@ -1693,4 +1765,13 @@ fn the_forms_for_sending_draw_in_both_languages() {
     choose_in_menu(&mut harness, "1", "Send again");
     harness.run_steps(5);
     save(&mut harness, "send-bar");
+
+    set_expert_mode(true);
+    harness.run_steps(3);
+    choose_service(&mut harness, "property write", "A_PropertyValue_Write");
+    enter(&mut harness, "To", "1.1.100");
+    enter(&mut harness, "Data", "01");
+    save(&mut harness, "send-service");
+    press_button(&mut harness, "Fields");
+    save(&mut harness, "send-service-fields");
 }

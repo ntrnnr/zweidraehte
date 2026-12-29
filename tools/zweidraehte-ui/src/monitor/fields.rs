@@ -30,6 +30,13 @@ pub struct FieldLayout {
     source: Option<SourceKind>,
 }
 
+impl FieldLayout {
+    /// With what is in `keys` folded at first.
+    pub fn folding(keys: &[&str]) -> Self {
+        Self { folded: keys.iter().filter_map(|key| FieldKey::find(key)).collect(), source: None }
+    }
+}
+
 /// Where a field is in the tree: the index at each level.
 type FieldPath = Vec<usize>;
 

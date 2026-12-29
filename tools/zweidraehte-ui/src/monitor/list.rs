@@ -12,8 +12,8 @@ use std::ops::Range;
 use chrono::{DateTime, Local, NaiveDate};
 use eframe::egui::containers::menu::menu_style;
 use eframe::egui::{
-    self, Align, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Popup, PopupAnchor, PopupKind, RichText,
-    ScrollArea, Sense, SetOpenCommand, Ui, WidgetInfo, accesskit,
+    self, Align, Button, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Popup, PopupAnchor, PopupKind,
+    RichText, ScrollArea, Sense, SetOpenCommand, Ui, WidgetInfo, accesskit,
 };
 use egui_extras::TableBuilder;
 use zweidraehte_client::IndividualAddress;
@@ -22,6 +22,7 @@ use zweidraehte_editor::error_message;
 use zweidraehte_editor::monitor::{Entry, Event, Openings, Recording};
 
 use super::columns::{ListColumn, RowContents};
+use super::composer::Composer;
 use super::filter::{Condition, Rows};
 use super::names::{Names, octets_of};
 use crate::columns::{Column, ColumnChoices, GridRevision};
@@ -29,6 +30,7 @@ use crate::header::{HeaderAction, handle_header, show_column_choices, show_heade
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::settings::expert_mode;
 use crate::theme::{Palette, strong};
 use crate::widgets::scroll_while_dragging_column;
 
@@ -108,6 +110,8 @@ pub enum ListAction {
     CopyOctets(u64),
     /// Fill in the form for sending with what is in this.
     SendAgain(u64),
+    /// The same for a telegram of any kind, in the expert mode.
+    Edit(u64),
 }
 
 impl List {
@@ -381,13 +385,22 @@ impl List {
                 // Other services take more than an address and a value.
                 // A secured one would go out without its protection.
                 let is_group_value = GROUP_SERVICES.contains(&&*service);
-                if let Some(Destination::Group(_)) = line.destination
-                    && is_group_value
-                    && !line.is_secured
-                {
+                let is_sent_by_value =
+                    is_group_value && !line.is_secured && matches!(line.destination, Some(Destination::Group(_)));
+                if is_sent_by_value || expert_mode() {
                     ui.separator();
-                    if ui.button(format!("{} {} …", icons::SEND, texts().send_again)).clicked() {
-                        chosen = Some(ListAction::SendAgain(number));
+                }
+                if is_sent_by_value && ui.button(format!("{} {} …", icons::SEND, texts().send_again)).clicked() {
+                    chosen = Some(ListAction::SendAgain(number));
+                }
+                if expert_mode()
+                    && let Event::Frame(telegram) = &entry.event
+                {
+                    let dissection = names.dissect(telegram, openings.get(number));
+                    let edit = Button::new(format!("{} {} …", icons::SEND, texts().send_edit));
+                    let edit = ui.add_enabled(Composer::takes(&dissection), edit);
+                    if edit.on_disabled_hover_text(texts().send_edit_impossible).clicked() {
+                        chosen = Some(ListAction::Edit(number));
                     }
                 }
             });

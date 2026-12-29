@@ -160,6 +160,10 @@ impl Names {
         self.directory.is_secured(address)
     }
 
+    pub fn device_name(&self, address: IndividualAddress) -> Option<&str> {
+        self.directory.device_name(address)
+    }
+
     /// The device of the project that has `address`.
     pub fn device(&self, address: IndividualAddress) -> Option<Item> {
         self.directory.device_id(address).cloned().map(Item::Device)

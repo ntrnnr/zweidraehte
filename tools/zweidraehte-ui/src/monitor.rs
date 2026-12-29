@@ -19,6 +19,7 @@
 //! TODO: A tab that can be dragged out into a window.
 
 mod columns;
+mod composer;
 mod fields;
 mod files;
 mod filter;
@@ -40,8 +41,8 @@ use eframe::egui::{
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials};
 use zweidraehte_editor::monitor::{
-    Capture, CaptureState, Event, GroupCommand, GroupRequest, Openings, OwnTraffic, Recording, SendRefusal, Sending,
-    can_send, capture_target,
+    Capture, CaptureState, Event, GroupCommand, GroupRequest, Openings, OwnTraffic, Recording, SendRefusal,
+    SendRequest, Sending, can_send, capture_target,
 };
 use zweidraehte_editor::{Session, error_message};
 
@@ -50,7 +51,9 @@ use crate::dialog::{self, Choice, Heading};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::settings::expert_mode;
 use crate::theme::Palette;
+use composer::{Composer, Kind};
 use fields::Fields;
 use files::MonitorFiles;
 use filter::Filter;
@@ -100,11 +103,13 @@ pub struct Monitor {
 
     /// The bar for sending, and whether it is shown.
     send_form: SendForm,
+    /// What the bar has in the expert mode for all other telegrams.
+    composer: Composer,
     shows_send_form: bool,
     /// The dialog for a group address of a project.
     access: Option<GroupAccess>,
     /// What is sent once the interface is connected, which was started for it.
-    pending: Option<GroupRequest>,
+    pending: Option<SendRequest>,
     outcome: Outcome,
 
     /// Whether every telegram was tried with the keys there are now, and its
@@ -435,10 +440,14 @@ impl Monitor {
 
     /// Send `request`. The monitor is started for it if it does not listen yet,
     /// so the answer is seen as well.
-    fn send(&mut self, request: GroupRequest, context: &Context) {
+    fn send(&mut self, request: impl Into<SendRequest>, context: &Context) {
+        let request = request.into();
         self.outcome = Outcome::AsSent;
 
-        if self.names.is_secured(request.group) {
+        // Whoever puts a whole message together was told.
+        if let SendRequest::Group(request) = &request
+            && self.names.is_secured(request.group)
+        {
             self.outcome = Outcome::Refused(texts().send_secured.to_owned());
             return;
         }
@@ -527,11 +536,17 @@ impl Monitor {
     }
 
     fn show_send_bar(&mut self, ui: &mut Ui) {
-        let mut request = None;
+        let mut request: Option<SendRequest> = None;
+        let can_send = !self.is_bus_monitor();
+        let is_by_value = !expert_mode() || self.composer.kind() == Kind::GroupValue;
 
         ui.horizontal_wrapped(|ui| {
-            let can_send = !self.is_bus_monitor();
-            request = self.send_form.show(ui, &self.names, can_send);
+            if expert_mode() {
+                self.composer.show_picker(ui);
+            }
+            if is_by_value {
+                request = self.send_form.show(ui, &self.names, can_send).map(SendRequest::Group);
+            }
 
             if can_send {
                 self.show_outcome(ui);
@@ -539,6 +554,9 @@ impl Monitor {
                 self.show_bus_monitor_note(ui);
             }
         });
+        if !is_by_value {
+            request = self.composer.show(ui, &self.names, can_send).map(SendRequest::Message);
+        }
 
         if let Some(request) = request {
             self.send(request, ui.ctx());
@@ -664,7 +682,7 @@ impl Monitor {
                 None
             }
         });
-        if let Some(expression) = wanted.inner {
+        if let Some(expression) = wanted.inner.or(self.composer.take_wanted()) {
             view.filter.narrow(&expression);
             view.list.restart();
             ui.ctx().request_repaint();
@@ -703,9 +721,21 @@ impl Monitor {
                     Event::Frame(telegram) => self.names.dissect(telegram, self.openings.get(number)),
                     _ => return None,
                 };
+                self.composer.choose(Kind::GroupValue);
                 self.send_form.fill(&dissection.summary, &self.names);
                 self.outcome = Outcome::Unsaid;
                 self.shows_send_form = true;
+                ui.ctx().request_repaint();
+            }
+            ListAction::Edit(number) => {
+                let dissection = match &entry_of(self.capture.recording(), number)?.event {
+                    Event::Frame(telegram) => self.names.dissect(telegram, self.openings.get(number)),
+                    _ => return None,
+                };
+                if self.composer.fill(&dissection, &self.names) {
+                    self.outcome = Outcome::Unsaid;
+                    self.shows_send_form = true;
+                }
                 ui.ctx().request_repaint();
             }
             ListAction::CopyOctets(number) => self.copy(ui, view, number, Fields::as_octets),

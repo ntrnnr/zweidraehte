@@ -497,6 +497,34 @@ fn a_telegram_goes_over_the_connection_that_is_listened_to() {
 }
 
 #[test]
+fn a_whole_message_goes_out_as_it_is() {
+    let (target, serving) = serve(vec![Answer::Confirm(vec![None])]);
+    let mut capture = capture(10);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+
+    // `A_DeviceDescriptor_Read` to 1.1.5, without a source.
+    let read = [0x11, 0x00, 0xB0, 0x60, 0x00, 0x00, 0x11, 0x05, 0x01, 0x03, 0x00];
+    capture.send(SendRequest::Message(read.to_vec())).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| {
+        telegrams(capture).len() == 1 && matches!(capture.sending(), Sending::Done)
+    });
+    let confirmed = vec![0x2E, 0x00, 0xB0, 0x60, 0x11, 0xFA, 0x11, 0x05, 0x01, 0x03, 0x00];
+    assert_eq!(telegrams(&capture), [(true, confirmed.clone())]);
+
+    // The stand-in for an interface does the same.
+    assert_eq!(SendRequest::Message(read.to_vec()).confirmation(), Some(confirmed));
+
+    // A tunnel has nothing to say about the interface itself.
+    capture.send(SendRequest::Message(vec![0xF1])).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| matches!(capture.sending(), Sending::Failed(_)));
+    assert_eq!(telegrams(&capture).len(), 1);
+
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+#[test]
 fn nothing_is_sent_without_a_connection_that_can() {
     let write = || request(GroupCommand::Write(Value::Short(1)));
     let (target, serving) = serve(vec![Answer::Stay(vec![ACKNOWLEDGE_AFTER_A_GAP.to_vec()])]);

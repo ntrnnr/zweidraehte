@@ -1,11 +1,23 @@
 //! Telegrams that are sent by hand, over the connection that is listened to.
 
+use std::fmt;
 use std::sync::Arc;
 
 use zweidraehte_client::{BusError, BusResult, GroupAddress, GroupValueEncoding, KnxBus};
 use zweidraehte_dissect::Value;
 
-/// A telegram to a group address, for [`Capture::send`](super::Capture::send).
+/// What [`Capture::send`](super::Capture::send) sends.
+#[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SendRequest {
+    Group(GroupRequest),
+    /// A cEMI message that goes out as it is, for
+    /// [`KnxBus::send_frame`](zweidraehte_client::KnxBus::send_frame). It is not
+    /// secured.
+    Message(Vec<u8>),
+}
+
+/// A telegram to a group address.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GroupRequest {
     pub group: GroupAddress,
@@ -54,8 +66,56 @@ pub enum Sending {
     Failed(Arc<BusError>),
 }
 
-impl GroupRequest {
+impl From<GroupRequest> for SendRequest {
+    fn from(request: GroupRequest) -> Self {
+        Self::Group(request)
+    }
+}
+
+/// Without the octets, which can be a key.
+impl fmt::Debug for SendRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Group(request) => f.debug_tuple("Group").field(request).finish(),
+            Self::Message(octets) => write!(f, "Message({} octets)", octets.len()),
+        }
+    }
+}
+
+impl SendRequest {
     pub(super) async fn send_over(&self, bus: &KnxBus) -> BusResult<()> {
+        match self {
+            Self::Group(request) => request.send_over(bus).await,
+            Self::Message(octets) => bus.send_frame(octets).await,
+        }
+    }
+
+    /// What a TP1 interface with the address 1.1.250 says to it, for a
+    /// [stand-in](super::Capture::stand_in): that a telegram was sent, and
+    /// nothing to a message for itself.
+    pub(super) fn confirmation(&self) -> Option<Vec<u8>> {
+        /// Behind the message code, an empty additional information and the
+        /// control octets.
+        const SOURCE: std::ops::Range<usize> = 4..6;
+
+        match self {
+            Self::Group(request) => Some(request.confirmation()),
+            Self::Message(octets) => {
+                let mut confirmation = octets.clone();
+                *confirmation.first_mut().filter(|code| **code == 0x11)? = 0x2E;
+                let source = confirmation.get_mut(SOURCE).filter(|source| **source == [0, 0]);
+                if let Some(source) = source {
+                    source.copy_from_slice(&[0x11, 0xFA]);
+                }
+
+                Some(confirmation)
+            }
+        }
+    }
+}
+
+impl GroupRequest {
+    async fn send_over(&self, bus: &KnxBus) -> BusResult<()> {
         match &self.service {
             GroupCommand::Read => bus.group_read(self.group).await,
             GroupCommand::Write(value) => {
@@ -71,9 +131,8 @@ impl GroupRequest {
         }
     }
 
-    /// The confirmation of a TP1 interface with the address 1.1.250, for a
-    /// [stand-in](super::Capture::stand_in).
-    pub(super) fn confirmation(&self) -> Vec<u8> {
+    /// The confirmation of a TP1 interface with the address 1.1.250.
+    fn confirmation(&self) -> Vec<u8> {
         let (service, value) = match &self.service {
             GroupCommand::Read => (0x00, &Value::Short(0)),
             GroupCommand::Write(value) => (0x80, value),

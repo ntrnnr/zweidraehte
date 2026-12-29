@@ -1,5 +1,6 @@
 //! The texts in German.
 
+use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
 
 use super::Texts;
@@ -208,6 +209,68 @@ pub const TEXTS: Texts = Texts {
     send_no_last_value: "noch nicht gesehen",
     send_through: "Über",
     send_starts_monitor: "Das startet den Monitor, der bis zum Stoppen weiterläuft",
+    send_group_value: "Gruppenwert nach Datentyp",
+    send_apdu: "Dienst aus Oktetten",
+    send_apdu_help: "Die APCI und die Daten dahinter, wie 03 00 zum Lesen eines Gerätedeskriptors",
+    send_apdu_start: "Das erste Oktett hat nur die beiden höchsten Bits der APCI, ist also 00 bis 03",
+    send_message: "Ganze cEMI-Nachricht",
+    send_message_help: "Ein L_Data.req oder eine Anfrage an die Schnittstelle selbst. Ist die Quelle 0.0.0, setzt die Schnittstelle ihre Adresse ein",
+    send_octets_of: "Oktette",
+    send_general: "Allgemein",
+    send_recent: "Zuletzt gesendet",
+    send_search: "Dienst suchen",
+    send_mode_name: "Sendeart",
+    send_sequence: "Folgenummer",
+    send_hop_count: "Hop Count",
+    send_hop_count_help: "Wie viele Koppler das Telegramm weitergeben dürfen. Bei 7 gibt es keine Grenze",
+    send_from: "Von",
+    send_from_help: "Die meisten Schnittstellen setzen an die Stelle einer anderen Adresse ihre eigene",
+    send_own_address: "eigene",
+    send_no_device: "Das ist keine physikalische Adresse",
+    send_frame_too_long: "Das ist zu lang für ein Telegramm",
+    send_other_value: "Andere",
+    send_fields: "Felder",
+    send_fields_help: "Zeigen, wie der Monitor liest, was gesendet wird",
+    send_was_secured: "Das Telegramm war gesichert. Dieses ist es nicht, ein Gerät mit Sicherheit beachtet es also nicht",
+    send_plain_to_secured: "Die Gruppenadresse ist gesichert, dieses Telegramm aber nicht. Die Geräte beachten es nicht",
+    send_edit: "Bearbeiten und senden",
+    send_edit_impossible: "Das Telegramm ist beschädigt, verschlüsselt oder hat etwas, wofür es kein Formular gibt",
+    send_mode: |mode| match mode {
+        CommunicationMode::Group => "An eine Gruppenadresse",
+        CommunicationMode::Broadcast => "Broadcast",
+        CommunicationMode::SystemBroadcast => "System-Broadcast",
+        CommunicationMode::Connected => "An ein Gerät, in einer Verbindung",
+        _ => "An ein Gerät",
+    },
+    send_form_group: |group| match group {
+        FormGroup::Group => "Gruppenadressen",
+        FormGroup::Transport => "Transportschicht",
+        FormGroup::Device => "Gerät",
+        FormGroup::Memory => "Speicher",
+        FormGroup::Property => "Properties",
+        FormGroup::FunctionProperty => "Function Properties",
+        FormGroup::NetworkParameter => "Netzwerkparameter",
+        FormGroup::IndividualAddress => "Physikalische Adresse",
+        FormGroup::DomainAddress => "Domain-Adresse",
+        FormGroup::Coupler => "Koppler",
+        FormGroup::Interface => "Schnittstelle selbst",
+        _ => "Andere",
+    },
+    send_input_problem: |problem| match problem {
+        InputProblem::Missing => "fehlt".to_owned(),
+        InputProblem::NotANumber => "keine Zahl".to_owned(),
+        InputProblem::TooHigh { max } => format!("höchstens {max} (0x{max:X})"),
+        InputProblem::NotOctets => "keine hexadezimalen Oktette".to_owned(),
+        InputProblem::WrongLength { lengths: Lengths::Between(min, max) } if min == max => format!("{min} Oktette"),
+        InputProblem::WrongLength { lengths: Lengths::Between(min, max) } => format!("{min} bis {max} Oktette"),
+        InputProblem::WrongLength { lengths: Lengths::OneOf(lengths) } => {
+            let lengths: Vec<_> = lengths.iter().map(ToString::to_string).collect();
+            format!("{} Oktette", lengths.join(" oder "))
+        }
+        InputProblem::NotAnAddress => "keine Adresse".to_owned(),
+        InputProblem::TooMany { max } => format!("höchstens {max}"),
+        other => format!("{other:?}"),
+    },
     monitor_own: "Eigene Vorgänge",
     monitor_own_help: "Auch aufzeichnen, was dieses Programm mit Geräten austauscht, etwa beim Programmieren. Außer im Busmonitor gibt eine Schnittstelle das nicht an andere weiter",
     monitor_in_the_way: "Der Monitor benutzt eine Schnittstelle",
@@ -648,7 +711,7 @@ pub const TEXTS: Texts = Texts {
 
     // The expert mode
     expert_mode: "Expertenmodus",
-    expert_help: "Zeigt genau, was ein Download auf welche Weise in ein Gerät schreibt.",
+    expert_help: "Zeigt genau, was ein Download auf welche Weise in ein Gerät schreibt. Der Monitor kann jedes Telegramm senden, nicht nur Gruppentelegramme.",
     show_plans: "Speicher, Tabellen und Ladeprozeduren von Geräten anzeigen",
     memory: "Speicher",
     tables: "Tabellen",

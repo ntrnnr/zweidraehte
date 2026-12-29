@@ -55,7 +55,7 @@ pub use key_ring::KeyRing;
 pub use openings::Openings;
 pub use own::OwnTraffic;
 pub use recording::{Entry, Event, Frame, Recording, Source};
-pub use sending::{GroupCommand, GroupRequest, SendRefusal, Sending};
+pub use sending::{GroupCommand, GroupRequest, SendRefusal, SendRequest, Sending};
 
 /// How many entries a capture keeps. The oldest go first.
 ///
@@ -121,7 +121,7 @@ struct Run {
     /// Set with every change of `state`, until the front end polls.
     has_changed: Arc<AtomicBool>,
     /// The telegrams to send. `None` where the connection can only listen.
-    requests: Option<mpsc::UnboundedSender<GroupRequest>>,
+    requests: Option<mpsc::UnboundedSender<SendRequest>>,
     sending: Arc<Mutex<Sending>>,
     /// Closed once the thread is through; nothing is ever sent.
     finished: Receiver<()>,
@@ -222,7 +222,7 @@ impl Capture {
     /// # Errors
     ///
     /// Nothing was sent, and nothing will be.
-    pub fn send(&mut self, request: GroupRequest) -> Result<(), SendRefusal> {
+    pub fn send(&mut self, request: impl Into<SendRequest>) -> Result<(), SendRefusal> {
         let run = self.run.as_ref().ok_or(SendRefusal::NotConnected)?;
         if !matches!(self.state(), CaptureState::Receiving) {
             return Err(SendRefusal::NotConnected);
@@ -231,7 +231,7 @@ impl Capture {
 
         *lock(&run.sending) = Sending::UnderWay;
 
-        requests.send(request).map_err(|_| SendRefusal::NotConnected)
+        requests.send(request.into()).map_err(|_| SendRefusal::NotConnected)
     }
 
     /// What became of the telegram that was sent last.
@@ -383,7 +383,7 @@ struct Listener<N> {
     state: Arc<Mutex<CaptureState>>,
     has_changed: Arc<AtomicBool>,
     inbox: Arc<Mutex<Recording>>,
-    requested: mpsc::UnboundedReceiver<GroupRequest>,
+    requested: mpsc::UnboundedReceiver<SendRequest>,
     sending: Arc<Mutex<Sending>>,
     retry_pause: Duration,
     /// It had a connection to this interface before.
@@ -413,7 +413,9 @@ impl<N: Fn()> Listener<N> {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no driver is needed");
         runtime.block_on(async {
             while let Some(request) = self.next_request().await {
-                self.record(Event::Frame(Frame::own(request.confirmation(), None)));
+                if let Some(confirmation) = request.confirmation() {
+                    self.record(Event::Frame(Frame::own(confirmation, None)));
+                }
                 self.set_sending(Sending::Done);
             }
         });
@@ -465,7 +467,7 @@ impl<N: Fn()> Listener<N> {
     /// The next telegram to send, or `None` once this was told to stop.
     ///
     /// Cancel-safe: dropping the future loses nothing.
-    async fn next_request(&mut self) -> Option<GroupRequest> {
+    async fn next_request(&mut self) -> Option<SendRequest> {
         tokio::select! {
             // An error as well: the sender is gone with the `Capture`.
             _ = self.stopped.wait_for(|stopped| *stopped) => None,

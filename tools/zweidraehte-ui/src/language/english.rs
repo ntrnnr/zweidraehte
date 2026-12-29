@@ -2,6 +2,8 @@
 
 use zweidraehte_dissect::ExpressionErrorKind;
 
+use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
+
 use super::Texts;
 
 pub const TEXTS: Texts = Texts {
@@ -204,6 +206,68 @@ pub const TEXTS: Texts = Texts {
     send_no_last_value: "not seen yet",
     send_through: "Through",
     send_starts_monitor: "This starts the monitor, which goes on until it is stopped",
+    send_group_value: "Group value by data type",
+    send_apdu: "Service from octets",
+    send_apdu_help: "The APCI and the data behind it, as in 03 00 for reading a device descriptor",
+    send_apdu_start: "The first octet has only the two highest bits of the APCI, so it is 00 to 03",
+    send_message: "Whole cEMI message",
+    send_message_help: "An L_Data.req, or a request to the interface itself. The interface fills in its address where the source is 0.0.0",
+    send_octets_of: "Octets",
+    send_general: "General",
+    send_recent: "Recently sent",
+    send_search: "Search for a service",
+    send_mode_name: "Way of sending",
+    send_sequence: "Sequence number",
+    send_hop_count: "Hop count",
+    send_hop_count_help: "How many couplers may pass the telegram on. With 7 there is no limit",
+    send_from: "From",
+    send_from_help: "Most interfaces put their own address in the place of another one",
+    send_own_address: "own",
+    send_no_device: "This is no individual address",
+    send_frame_too_long: "This is too long for a telegram",
+    send_other_value: "Other",
+    send_fields: "Fields",
+    send_fields_help: "Show how the monitor reads what will be sent",
+    send_was_secured: "The telegram was secured. This one is not, so a device that wants security ignores it",
+    send_plain_to_secured: "The group address is secured, but this telegram is not. Its devices ignore it",
+    send_edit: "Edit and send",
+    send_edit_impossible: "The telegram is damaged, is encrypted, or has something that no form has",
+    send_mode: |mode| match mode {
+        CommunicationMode::Group => "To a group address",
+        CommunicationMode::Broadcast => "Broadcast",
+        CommunicationMode::SystemBroadcast => "System broadcast",
+        CommunicationMode::Connected => "To a device, in a connection",
+        _ => "To a device",
+    },
+    send_form_group: |group| match group {
+        FormGroup::Group => "Group addresses",
+        FormGroup::Transport => "Transport layer",
+        FormGroup::Device => "Device",
+        FormGroup::Memory => "Memory",
+        FormGroup::Property => "Properties",
+        FormGroup::FunctionProperty => "Function properties",
+        FormGroup::NetworkParameter => "Network parameters",
+        FormGroup::IndividualAddress => "Individual address",
+        FormGroup::DomainAddress => "Domain address",
+        FormGroup::Coupler => "Couplers",
+        FormGroup::Interface => "Interface itself",
+        _ => "Others",
+    },
+    send_input_problem: |problem| match problem {
+        InputProblem::Missing => "is missing".to_owned(),
+        InputProblem::NotANumber => "no number".to_owned(),
+        InputProblem::TooHigh { max } => format!("not above {max} (0x{max:X})"),
+        InputProblem::NotOctets => "no hexadecimal octets".to_owned(),
+        InputProblem::WrongLength { lengths: Lengths::Between(min, max) } if min == max => format!("{min} octets"),
+        InputProblem::WrongLength { lengths: Lengths::Between(min, max) } => format!("{min} to {max} octets"),
+        InputProblem::WrongLength { lengths: Lengths::OneOf(lengths) } => {
+            let lengths: Vec<_> = lengths.iter().map(ToString::to_string).collect();
+            format!("{} octets", lengths.join(" or "))
+        }
+        InputProblem::NotAnAddress => "no address".to_owned(),
+        InputProblem::TooMany { max } => format!("not more than {max}"),
+        other => format!("{other:?}"),
+    },
     monitor_own: "Own operations",
     monitor_own_help: "Also record what this program exchanges with devices, such as while programming. An interface does not pass that on to others, except in bus monitor mode",
     monitor_in_the_way: "The monitor uses an interface",
@@ -611,7 +675,7 @@ pub const TEXTS: Texts = Texts {
 
     // The expert mode
     expert_mode: "Expert mode",
-    expert_help: "Shows exactly what a download writes to a device, and how.",
+    expert_help: "Shows exactly what a download writes to a device, and how. The monitor can send any telegram, not only group telegrams.",
     show_plans: "Show memory, tables and load procedures of devices",
     memory: "Memory",
     tables: "Tables",
