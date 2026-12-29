@@ -435,9 +435,6 @@ impl DeviceConnection {
     /// There is deliberately no corresponding write API: 03/03/07 defines
     /// only `A_PropertyDescription_Read/Response`. Load-control descriptor
     /// declarations describe tool-side cached metadata rather than bus writes.
-    // TODO: expose the lookup by property index (property ID 0) if a client
-    // needs to enumerate an object's properties; only the device stacks'
-    // tests exercise it today.
     pub async fn property_description_read(&mut self, property: PropertyAddress) -> Result<PropertyDescription> {
         match property {
             PropertyAddress::Indexed { object_index, property_id } => {
@@ -477,6 +474,35 @@ impl DeviceConnection {
                 Ok(PropertyDescription::from_extended(description))
             }
         }
+    }
+
+    /// Read the description of the property at `property_index` of an object,
+    /// whichever property that is: with a property ID of zero the device looks
+    /// up the index and names the property in its answer (03/03/07 §3.4.3.1).
+    ///
+    /// The properties of an object have indices without a gap from 0 on, so the
+    /// first one that is [absent](PropertyDescription::is_absent) is behind the
+    /// last property.
+    // TODO: the same with `A_PropertyExtDescription_Read`, for objects and
+    // properties beyond what one octet numbers.
+    pub async fn property_description_at(
+        &mut self,
+        object_index: u8,
+        property_index: u8,
+    ) -> Result<PropertyDescription> {
+        let buf = self
+            .request(ApciCode::PropertyDescriptionRead, PropertyDescriptionRead::MIN_MSG_LEN, |buf| {
+                PropertyDescriptionRead::write(buf, object_index, 0, property_index)
+            })
+            .await?;
+
+        let description =
+            PropertyDescription::parse(&buf).ok_or(Error::Parse("PropertyDescriptionResponse too short"))?;
+        if buf[offsets::MSG_APCI + 2] != object_index || description.prop_idx != u16::from(property_index) {
+            return Err(Error::UnexpectedResponse);
+        }
+
+        Ok(description)
     }
 
     async fn function_property_request(

@@ -1,0 +1,336 @@
+//! Looks into an assumed device that answers as real ones do, the unfriendly
+//! ways included.
+
+use std::future::Future;
+use std::ops::ControlFlow;
+use std::pin::pin;
+use std::task::{Context, Poll, Waker};
+
+use zweidraehte_download::access::{AccessErrorKind, Credential};
+use zweidraehte_proto::dpt::InterfaceObjectType;
+
+use crate::fixture::{Assumed, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table};
+use crate::{Inspector, MemoryService, Reading, ScanEnd, Snapshot};
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let mut context = Context::from_waker(Waker::noop());
+
+    match pin!(future).poll(&mut context) {
+        Poll::Ready(output) => output,
+        Poll::Pending => unreachable!("the assumed device answers at once"),
+    }
+}
+
+fn go_on(_: &Snapshot) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
+fn scan(device: &mut Assumed, snapshot: &mut Snapshot) -> ScanEnd {
+    block_on(async {
+        let mut inspector = Inspector::open(device, Credential::Plain).await.expect("the device is there");
+
+        inspector.scan(snapshot, go_on).await
+    })
+}
+
+/// Read what a scan found.
+fn read_all(device: &mut Assumed, snapshot: &mut Snapshot) -> ScanEnd {
+    let numbers = listed(snapshot).into_iter().zip(0..);
+    let all: Vec<_> = numbers.flat_map(|(ids, object)| ids.into_iter().map(move |id| (object, id))).collect();
+
+    block_on(async {
+        let mut inspector = Inspector::open(device, Credential::Plain).await.expect("the device is there");
+
+        inspector.read_properties(snapshot, &all, go_on).await.expect("they are all in the snapshot")
+    })
+}
+
+/// The numbers of the properties of each object.
+fn listed(snapshot: &Snapshot) -> Vec<Vec<u16>> {
+    let numbers = |object: &crate::Object| object.properties.iter().map(|it| it.description.property_id).collect();
+
+    snapshot.objects.iter().map(numbers).collect()
+}
+
+fn there(device: &Assumed) -> Vec<Vec<u16>> {
+    device.objects.iter().map(|object| object.iter().map(|property| property.id).collect()).collect()
+}
+
+// ================================================================================
+// Properties
+// ================================================================================
+
+#[test]
+fn all_properties_of_every_mask_family_are_listed() {
+    for mut device in families() {
+        let mut snapshot = Snapshot::new(device.descriptor);
+
+        assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+        assert!(snapshot.is_scanned());
+        assert_eq!(listed(&snapshot), there(&device), "{:#06X}", device.descriptor);
+
+        // The list takes no longer than it has to.
+        assert_eq!(snapshot.property(0, 11).expect("it was found").value, Reading::NotRead);
+
+        assert_eq!(read_all(&mut device, &mut snapshot), ScanEnd::Complete);
+        let serial = snapshot.property(0, 11).and_then(|property| property.value.value());
+        assert_eq!(serial.expect("it is not secret").octets, [0, 0xFA, 1, 2, 3, 4]);
+    }
+}
+
+#[test]
+fn a_device_without_interface_objects_is_no_lost_one() {
+    let mut device = Assumed::new(0x0012, Vec::new());
+    device.knows_properties = false;
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert!(snapshot.is_scanned());
+    assert!(snapshot.objects.is_empty());
+}
+
+#[test]
+fn a_table_says_how_many_elements_it_has() {
+    let mut device = Assumed::new(0x07B0, vec![device_object(), table(1)]);
+    // More than is read at once.
+    device.objects[1][2].value = Some(vec![0x0A; 600]);
+    device.objects[1].push(held(24, UNSIGNED_INT, 10, &[]));
+    let mut snapshot = Snapshot::new(device.descriptor);
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert_eq!(read_all(&mut device, &mut snapshot), ScanEnd::Complete);
+
+    let long = snapshot.property(1, 23).expect("the table was found");
+    assert_eq!(long.description.max_elements, 254, "without the reserved bits");
+    let value = long.value.value().expect("the table was read");
+    assert_eq!((value.elements, value.read_elements, value.octets.len()), (300, 128, 256));
+    assert!(!value.is_whole());
+
+    // An empty one was read, too.
+    let empty = snapshot.property(1, 24).and_then(|property| property.value.value()).expect("the table was read");
+    assert_eq!((empty.elements, empty.is_whole()), (0, true));
+}
+
+#[test]
+fn values_that_are_missing_say_why() {
+    let security = object(17, vec![
+        held(53, GENERIC_16, 10, &[0xAB; 16]),
+        held(56, GENERIC_16, 1, &[0xAB; 16]),
+        held(51, FUNCTION, 1, &[]),
+        Held { id: 59, pdt: UNSIGNED_INT, max_elements: 1, value: None },
+    ]);
+    let mut device = Assumed::new(0x07B0, vec![device_object(), security]);
+    let mut snapshot = Snapshot::new(device.descriptor);
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert_eq!(snapshot.property(1, 56).expect("it was found").value, Reading::Withheld, "nobody needs to ask");
+    assert_eq!(read_all(&mut device, &mut snapshot), ScanEnd::Complete);
+
+    let value = |id| &snapshot.property(1, id).expect("the property was found").value;
+    assert_eq!(*value(56), Reading::Withheld, "the tool key");
+    assert_eq!(*value(51), Reading::NotRead, "a function has no value");
+    assert!(matches!(value(59), Reading::Refused(_)));
+    assert!(!format!("{snapshot:?}").contains("171, 171"), "no key is in it");
+}
+
+#[test]
+fn one_lost_telegram_leaves_nothing_out() {
+    let mut whole = families().swap_remove(2);
+    let mut expected = Snapshot::new(whole.descriptor);
+    assert_eq!(scan(&mut whole, &mut expected), ScanEnd::Complete);
+
+    for lost in 0..whole.requests {
+        let mut device = families().swap_remove(2);
+        device.loses = Some(lost);
+        let mut snapshot = Snapshot::new(device.descriptor);
+
+        assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete, "without request {lost}");
+        assert_eq!(listed(&snapshot), listed(&expected), "without request {lost}");
+    }
+}
+
+#[test]
+fn a_scan_goes_on_where_the_device_was_lost() {
+    let mut whole = families().swap_remove(2);
+    let mut expected = Snapshot::new(whole.descriptor);
+    assert_eq!(scan(&mut whole, &mut expected), ScanEnd::Complete);
+
+    for answers in 1..whole.requests {
+        let mut device = families().swap_remove(2);
+        device.answers_left = Some(answers);
+        let mut snapshot = Snapshot::new(device.descriptor);
+        let end = scan(&mut device, &mut snapshot);
+        assert!(matches!(end, ScanEnd::Lost(_)), "after {answers} answers: {end:?}");
+        assert!(!snapshot.is_scanned(), "after {answers} answers");
+
+        device.answers_left = None;
+        assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+        assert_eq!(listed(&snapshot), listed(&expected), "after {answers} answers");
+    }
+}
+
+#[test]
+fn a_scan_can_be_stopped() {
+    let mut device = families().swap_remove(0);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    let end = block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        inspector.scan(&mut snapshot, |it| if it.objects.len() < 2 { go_on(it) } else { ControlFlow::Break(()) }).await
+    });
+    assert_eq!(end, ScanEnd::Stopped);
+    assert_eq!(snapshot.objects.len(), 2);
+
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert_eq!(listed(&snapshot), there(&device));
+}
+
+#[test]
+fn a_written_property_is_read_again() {
+    let mut device = families().swap_remove(0);
+    let mut snapshot = Snapshot::new(device.descriptor);
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        inspector.write_property(&mut snapshot, 1, 23, 2, 1, &[0x0B, 0x01]).await.expect("it can be written");
+        let value = snapshot.property(1, 23).and_then(|property| property.value.value()).expect("it was read again");
+        assert_eq!(value.octets, [0x0A, 0x03, 0x0B, 0x01]);
+
+        // Behind its end the table takes nothing, and stays known.
+        let before = snapshot.clone();
+        let error = inspector.write_property(&mut snapshot, 1, 23, 255, 1, &[1, 2]).await.expect_err("it is full");
+        assert_eq!(error.kind, AccessErrorKind::WriteProtected);
+        assert_eq!(snapshot, before);
+
+        let answer = inspector.call_function(4, 51, &[7], true).await.expect("it answers");
+        assert_eq!(answer, [0, 1, 7]);
+    });
+}
+
+/// Manufacturers have properties that a scan does not find.
+#[test]
+fn a_property_that_is_not_listed_is_asked_for_by_its_number() {
+    let mut device = Assumed::new(0x07B0, vec![device_object(), object(17, vec![held(56, GENERIC_16, 1, &[1; 16])])]);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        // Without a scan, or one that does not describe itself.
+        inspector.find_property(&mut snapshot, 0, 11).await.expect("the device answers");
+        inspector.find_property(&mut snapshot, 0, 242).await.expect("the device answers");
+        // One that is a key is that also without knowing its object.
+        inspector.find_property(&mut snapshot, 1, 56).await.expect("the device answers");
+    });
+
+    let serial = snapshot.property(0, 11).expect("it is kept");
+    assert!(serial.is_described);
+    assert_eq!(serial.value.value().expect("it was read").octets, [0, 0xFA, 1, 2, 3, 4]);
+    let hidden = snapshot.property(0, 242).expect("it is kept, to be called");
+    assert!(!hidden.is_described);
+    assert_eq!(hidden.value, Reading::NotRead);
+    assert_eq!(snapshot.property(1, 56).expect("it is kept").value, Reading::Withheld);
+
+    // A scan is not misled by them.
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert_eq!(listed(&snapshot), there(&device));
+    assert_eq!(snapshot.unlisted().map(|(object, _)| object).collect::<Vec<_>>(), [0], "the others are listed now");
+}
+
+#[test]
+fn properties_have_the_names_of_their_object() {
+    let mut device = Assumed::new(0x07B0, vec![device_object()]);
+    let mut snapshot = Snapshot::new(device.descriptor);
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+
+    let object = snapshot.object(0).expect("the device object was found");
+    assert_eq!(object.object_type, Reading::Read(InterfaceObjectType::Device));
+    assert_eq!(object.property_name(11), Some("PID_SERIAL_NUMBER"));
+    assert_eq!(object.property_name(56), Some("PID_MAX_APDU_LENGTH"));
+}
+
+// ================================================================================
+// Memory
+// ================================================================================
+
+fn with_memory(octets: impl IntoIterator<Item = u32>) -> Assumed {
+    let mut device = Assumed::new(0x07B0, Vec::new());
+    device.memory = octets.into_iter().map(|at| (at, at as u8)).collect();
+
+    device
+}
+
+#[test]
+fn a_changed_octet_is_read_back() {
+    let mut device = with_memory(0x100..0x140);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        for service in MemoryService::ALL {
+            let end = inspector.read_memory(&mut snapshot, service, 0x100, 0x40, go_on).await;
+            assert_eq!(end, Ok(ScanEnd::Complete));
+            assert_eq!(snapshot.memory.octets(service).count(), 0x40);
+
+            inspector.write_memory(&mut snapshot, service, 0x105, &[0xEE]).await.expect("it can be written");
+            assert_eq!(*snapshot.memory.octet(service, 0x105), Reading::Read(0xEE));
+            assert_eq!(*snapshot.memory.octet(service, 0x106), Reading::Read(0x06));
+        }
+    });
+    assert_eq!(device.memory[&0x105], 0xEE);
+}
+
+#[test]
+fn memory_that_does_not_take_a_value_is_told() {
+    let mut device = with_memory(0x100..0x110);
+    device.stuck_bits = 0x0F;
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        let written = inspector.write_memory(&mut snapshot, MemoryService::Memory, 0x101, &[0xFF]).await;
+        assert_eq!(written.expect_err("four bits do not change").kind, AccessErrorKind::VerificationMismatch);
+    });
+    // What is shown is what it has, not what it should have.
+    assert_eq!(*snapshot.memory.octet(MemoryService::Memory, 0x101), Reading::Read(0xF1));
+}
+
+#[test]
+fn a_gap_in_the_memory_does_not_end_the_reading() {
+    // The gap begins and ends within what one service asks for.
+    let mut device = with_memory((0x100..0x10D).chain(0x113..0x11E));
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        let end = inspector.read_memory(&mut snapshot, MemoryService::Memory, 0x100, 30, go_on).await;
+        assert_eq!(end, Ok(ScanEnd::Complete));
+
+        // No service was used for what it cannot name.
+        let beyond = inspector.read_memory(&mut snapshot, MemoryService::Memory, 0xFFFF, 2, go_on).await;
+        assert!(beyond.is_err());
+    });
+
+    let octet = |at| snapshot.memory.octet(MemoryService::Memory, at);
+    for at in 0x100..0x11E {
+        match octet(at) {
+            Reading::Read(held) => assert!(!(0x10D..0x113).contains(&at) && *held == at as u8),
+            Reading::Refused(_) => assert!((0x10D..0x113).contains(&at)),
+            other => panic!("{at:#X} is {other:?}"),
+        }
+    }
+    // Ten octets at a time, and six octets that are not there.
+    assert!(device.requests < 20, "{} requests", device.requests);
+    assert_eq!(device.connections, 1, "a refusal does not end the connection");
+    assert_eq!(*octet(0x200), Reading::NotRead);
+    assert_eq!(*snapshot.memory.octet(MemoryService::UserMemory, 0x109), Reading::NotRead);
+}
+
+#[test]
+fn the_service_to_begin_with_can_name_the_address() {
+    assert_eq!(MemoryService::for_address(0xFFFF), MemoryService::Memory);
+    assert_eq!(MemoryService::for_address(0x1_0000), MemoryService::MemoryExtended);
+}

@@ -13,6 +13,7 @@ members = [
     "crates/zweidraehte-ets",
     "crates/zweidraehte-ets-files",
     "crates/zweidraehte-ets-model",
+    "crates/zweidraehte-inspect",
     "crates/zweidraehte-device-macros",
     "crates/zweidraehte-knxprod",
     "crates/zweidraehte-project",

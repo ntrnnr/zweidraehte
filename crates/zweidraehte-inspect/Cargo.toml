@@ -1,0 +1,15 @@
+[package]
+name = "zweidraehte-inspect"
+version = "0.1.0"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Reads what a KNX device holds, without a project or a product, and changes single values of it"
+
+[features]
+# An assumed device, for the tests of a front end.
+test-fixtures = []
+
+[dependencies]
+zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download" }
+zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto", features = ["std"] }

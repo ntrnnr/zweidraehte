@@ -409,7 +409,10 @@ impl<'a, D: ToolAccess> DeviceLink<'a, D> {
     /// device refusal does not trigger a retry. Once the service limit reaches
     /// [`FALLBACK_APDU`] or less, keep the current limit.
     fn falls_back(&mut self, extended: bool, error: &AccessError) -> bool {
-        if !extended || error.kind != AccessErrorKind::Failed || self.carried <= FALLBACK_APDU {
+        if !extended
+            || !matches!(error.kind, AccessErrorKind::Failed | AccessErrorKind::MemoryRefused)
+            || self.carried <= FALLBACK_APDU
+        {
             return false;
         }
 

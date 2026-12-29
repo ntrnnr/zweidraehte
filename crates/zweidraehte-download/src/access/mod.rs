@@ -71,6 +71,10 @@ pub struct PropertyDescription {
     pub pdt: u8,
     pub max_elements: u16,
     pub writable: bool,
+    /// The access level a read takes, of the four bits the description has.
+    pub read_level: u8,
+    /// The access level a write takes.
+    pub write_level: u8,
 }
 
 /// Why a management service failed.
@@ -109,6 +113,10 @@ pub enum AccessErrorKind {
     /// [`DeviceManagement::keep_fast_reception`] uses this when the receiver may
     /// have missed the frame.
     Unanswered,
+    /// The device answered a memory read without the memory. The services say
+    /// so for the whole of a request, of which it may have had a part. For a
+    /// load this is a failure like [`Self::Failed`].
+    MemoryRefused,
     /// Any other negative response or transport failure.
     Failed,
 }
@@ -257,6 +265,23 @@ pub trait DeviceManagement {
     ) -> AccessResult<()>;
 
     async fn describe_property(&mut self, object: ObjectSelector, pid: u16) -> AccessResult<PropertyDescription>;
+
+    /// Describe the property at `property_index` of the object, whichever it
+    /// is, to find out what properties the object has. Behind the last one this
+    /// fails as [`AccessErrorKind::ResourceNotFound`].
+    ///
+    /// No load asks for this. The default fails in another way, so that an
+    /// implementation without it does not pass for a device without properties.
+    async fn describe_property_at(
+        &mut self,
+        object_index: u16,
+        property_index: u16,
+    ) -> AccessResult<PropertyDescription> {
+        Err(AccessError::new(
+            AccessErrorKind::Failed,
+            format!("property index {property_index} of object {object_index} cannot be looked up"),
+        ))
+    }
 
     /// Write a control property (load state control); returns its state.
     async fn control_property(&mut self, object: ObjectSelector, pid: u16, data: &[u8]) -> AccessResult<u8>;

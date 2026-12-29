@@ -9959,6 +9959,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "zweidraehte-inspect"
+version = "0.1.0"
+dependencies = [
+ "zweidraehte-download",
+ "zweidraehte-proto",
+]
+
+[[package]]
 name = "zweidraehte-knxprod"
 version = "0.1.0"
 dependencies = [

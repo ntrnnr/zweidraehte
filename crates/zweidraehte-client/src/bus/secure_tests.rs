@@ -1469,6 +1469,55 @@ async fn plain_device_skips_handshake() {
     device.await.expect("mock device runs to completion");
 }
 
+/// The properties of an object are found by their index, as nothing else is
+/// known of them. The device names the property in its answer.
+#[tokio::test(start_paused = true)]
+async fn a_property_is_described_by_its_index() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.confirm(&connect);
+
+        // Of two properties, the second one is the last: PID 11, PDT_GENERIC_06.
+        for (sequence, description) in [[11, 1, 0x16, 0, 1, 0x30], [0, 2, 0, 0, 0, 0]].into_iter().enumerate() {
+            let sequence = sequence as u8;
+            // Our acknowledgement to the answer before may come first.
+            let request = loop {
+                let frame = mock.recv().await;
+                if KnxMessageBuffer::from_buffer(frame.as_slice()).get_apci_code() == ApciCode::PropertyDescriptionRead
+                {
+                    break frame;
+                }
+            };
+            assert_eq!(request[offsets::MSG_APCI + 2..], [0, 0, sequence + 1], "no property ID, but an index");
+            mock.confirm(&request);
+            bus_ack(&mock, sequence);
+
+            let mut response = frames::build_individual_frame(
+                device_ia(),
+                client_ia(),
+                Tpci::DataConnected(0),
+                ApciCode::PropertyDescriptionResponse,
+                offsets::MSG_APCI + 9,
+                |buf| buf[offsets::MSG_APCI + 3..].copy_from_slice(&description),
+            );
+            frames::set_connected_seq(&mut response, sequence);
+            mock.indicate(&response);
+        }
+
+        mock
+    });
+
+    let mut connection = bus.connect_device(device_ia()).await.expect("the device takes the connection");
+    let found = connection.property_description_at(0, 1).await.expect("it is there");
+    assert_eq!((found.prop_id, found.pdt, found.max_elements, found.read_access), (11, 22, 1, 3));
+    let behind = connection.property_description_at(0, 2).await.expect("the device answers");
+    assert!(behind.is_absent());
+
+    device.await.expect("mock device runs to completion");
+}
+
 /// Verify that the interrupted request receives the connector error and that a later
 /// bus close reports the recorded failure.
 #[tokio::test]

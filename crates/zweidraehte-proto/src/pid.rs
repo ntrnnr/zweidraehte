@@ -774,6 +774,21 @@ pub fn name(object_type: Option<InterfaceObjectType>, property_id: u16) -> Optio
     Some(general)
 }
 
+/// Whether a property has keys or passwords (03/05/01 §4 and §6.3), which are
+/// not to be shown or kept.
+pub fn is_secret(object_type: Option<InterfaceObjectType>, property_id: u16) -> bool {
+    match object_type {
+        Some(InterfaceObjectType::Security) => matches!(
+            property_id,
+            security::P2P_KEY_TABLE | security::GROUP_KEY_TABLE | security::TOOL_KEY | security::ZONE_KEY_TABLE
+        ),
+        Some(InterfaceObjectType::IPParameter) => {
+            matches!(property_id, ip::BACKBONE_KEY | ip::DEVICE_AUTHENTICATION_CODE | ip::PASSWORD_HASHES)
+        }
+        _ => false,
+    }
+}
+
 /// The names of properties whose number depends on the type of the object.
 fn name_in_object(object_type: InterfaceObjectType, property_id: u16) -> Option<&'static str> {
     let name = match object_type {

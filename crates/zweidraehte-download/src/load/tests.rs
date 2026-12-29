@@ -645,12 +645,21 @@ impl DeviceManagement for Fake {
                 pdt: 16 + *width as u8,
                 max_elements: 255,
                 writable: true,
+                read_level: 0,
+                write_level: 0,
             });
         }
 
         let value = self.properties.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
 
-        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
+        Ok(PropertyDescription {
+            property_id: pid,
+            pdt: 16 + value.len() as u8,
+            max_elements: 1,
+            writable: false,
+            read_level: 0,
+            write_level: 0,
+        })
     }
 
     async fn control_property(&mut self, _object: ObjectSelector, pid: u16, _data: &[u8]) -> AccessResult<u8> {
@@ -832,7 +841,14 @@ impl CouplerAccess for Fake {
 
         let value = self.couplers[&coupler].1.get(&(index, pid)).ok_or_else(|| unavailable(format!("pid {pid}")))?;
 
-        Ok(PropertyDescription { property_id: pid, pdt: 16 + value.len() as u8, max_elements: 1, writable: false })
+        Ok(PropertyDescription {
+            property_id: pid,
+            pdt: 16 + value.len() as u8,
+            max_elements: 1,
+            writable: false,
+            read_level: 0,
+            write_level: 0,
+        })
     }
 
     async fn disconnect_coupler(&mut self) -> AccessResult<()> {

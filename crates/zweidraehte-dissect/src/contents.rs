@@ -95,30 +95,10 @@ impl Dissect for PropertyData {
 
             _ => {
                 scope.octets("property.data", "Data", data.len());
-                if self.is_secret() {
+                if pid::is_secret(self.object, self.property_id) {
                     scope.mark_secret();
                 }
             }
-        }
-    }
-}
-
-impl PropertyData {
-    /// Whether a property has keys or passwords (03/05/01 §4 and §6.3).
-    fn is_secret(&self) -> bool {
-        match self.object {
-            Some(InterfaceObjectType::Security) => matches!(
-                self.property_id,
-                pid::security::P2P_KEY_TABLE
-                    | pid::security::GROUP_KEY_TABLE
-                    | pid::security::TOOL_KEY
-                    | pid::security::ZONE_KEY_TABLE
-            ),
-            Some(InterfaceObjectType::IPParameter) => matches!(
-                self.property_id,
-                pid::ip::BACKBONE_KEY | pid::ip::DEVICE_AUTHENTICATION_CODE | pid::ip::PASSWORD_HASHES
-            ),
-            _ => false,
         }
     }
 }

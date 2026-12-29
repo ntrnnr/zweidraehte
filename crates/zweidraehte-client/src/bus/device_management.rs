@@ -20,7 +20,10 @@ use zweidraehte_proto::messages::apdu::secure;
 use zweidraehte_proto::pid;
 
 use crate::bus::driver::LinkCredential;
-use crate::bus::{BusError, DeviceConnection, KnxBus, MemorySpace, PropertyAddress, SegmentRegistration, WriteCheck};
+use crate::bus::{
+    BusError, DeviceConnection, KnxBus, MemorySpace, PropertyAddress, PropertyDescription, SegmentRegistration,
+    WriteCheck,
+};
 use crate::security::{DeviceSecurityMode, SecurityEntry};
 
 /// Standard-frame APDU size, supported by every device and coupler on the path.
@@ -383,6 +386,18 @@ fn property_address(object: ObjectSelector, pid: u16) -> AccessResult<PropertyAd
     })
 }
 
+/// A property description in the words of the download engine.
+fn described(description: &PropertyDescription) -> Description {
+    Description {
+        property_id: description.prop_id,
+        pdt: description.pdt,
+        max_elements: description.max_elements,
+        writable: description.write_enabled,
+        read_level: description.read_access,
+        write_level: description.write_access,
+    }
+}
+
 /// Maximum number of whole property elements per request. Keep unknown-width
 /// transfers and individual elements intact.
 fn elements_per_frame(property: PropertyAddress, element_size: u16, count: u16, max_apdu: u16) -> u16 {
@@ -418,6 +433,19 @@ fn access_error(error: BusError) -> AccessError {
     };
 
     AccessError::new(kind, error.to_string())
+}
+
+/// Classify what a memory read failed with. An answer without the memory is told
+/// apart from no answer: after it, the connection is as good as before.
+fn memory_error(error: BusError) -> AccessError {
+    let is_answer = matches!(error, BusError::DeviceError(_));
+    let mut error = access_error(error);
+
+    if is_answer && error.kind == AccessErrorKind::Failed {
+        error.kind = AccessErrorKind::MemoryRefused;
+    }
+
+    error
 }
 
 /// Classify failures during connection and the initial descriptor read. An
@@ -651,7 +679,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
         while offset < count {
             let length = chunk.min(count - offset);
-            let part = connection.memory_read(space, address + offset, length as u8).await.map_err(access_error)?;
+            let part = connection.memory_read(space, address + offset, length as u8).await.map_err(memory_error)?;
             data.extend_from_slice(&part);
             offset += length;
         }
@@ -807,12 +835,30 @@ impl DeviceManagement for BusDeviceManagement<'_> {
             ));
         }
 
-        Ok(Description {
-            property_id: description.prop_id,
-            pdt: description.pdt,
-            max_elements: description.max_elements,
-            writable: description.write_enabled,
-        })
+        Ok(described(&description))
+    }
+
+    async fn describe_property_at(&mut self, object_index: u16, property_index: u16) -> AccessResult<Description> {
+        self.keep_registered().await;
+
+        let absent = || {
+            AccessError::new(
+                AccessErrorKind::ResourceNotFound,
+                format!("object {object_index} has no property at index {property_index}"),
+            )
+        };
+
+        // What the service cannot number is not there to be scanned.
+        let (Ok(object), Ok(index)) = (u8::try_from(object_index), u8::try_from(property_index)) else {
+            return Err(absent());
+        };
+
+        let description = self.connection()?.property_description_at(object, index).await.map_err(access_error)?;
+        if description.is_absent() {
+            return Err(absent());
+        }
+
+        Ok(described(&description))
     }
 
     /// Return the new state from a standard control-property write. An extended

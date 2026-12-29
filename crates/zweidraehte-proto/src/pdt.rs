@@ -27,6 +27,7 @@ impl PropertyDataType {
     pub const GENERIC_04: Self = Self(20);
     pub const GENERIC_10: Self = Self(26);
     pub const FUNCTION: Self = Self(62);
+    pub const ESCAPE: Self = Self(63);
 
     /// Whether the type is an integer whose highest bit is a sign
     /// (`PDT_CHAR`, `PDT_INT`, `PDT_LONG`).
@@ -36,54 +37,63 @@ impl PropertyDataType {
 
     /// The type named `name` in Master Data spelling, e.g. `PDT_UNSIGNED_CHAR`.
     pub fn from_name(name: &str) -> Option<Self> {
-        let number = match name {
-            "PDT_CONTROL" => 0,
-            "PDT_CHAR" => 1,
-            "PDT_UNSIGNED_CHAR" => 2,
-            "PDT_INT" => 3,
-            "PDT_UNSIGNED_INT" => 4,
-            "PDT_KNX_FLOAT" => 5,
-            "PDT_DATE" => 6,
-            "PDT_TIME" => 7,
-            "PDT_LONG" => 8,
-            "PDT_UNSIGNED_LONG" => 9,
-            "PDT_FLOAT" => 10,
-            "PDT_DOUBLE" => 11,
-            "PDT_CHAR_BLOCK" => 12,
-            "PDT_POLL_GROUP_SETTINGS" => 13,
-            "PDT_SHORT_CHAR_BLOCK" => 14,
-            "PDT_DATE_TIME" => 15,
-            "PDT_VARIABLE_LENGTH" => 16,
-            "PDT_UTF-8" => 47,
-            "PDT_VERSION" => 48,
-            "PDT_ALARM_INFO" => 49,
-            "PDT_BINARY_INFORMATION" => 50,
-            "PDT_BITSET8" => 51,
-            "PDT_BITSET16" => 52,
-            "PDT_ENUM8" => 53,
-            "PDT_SCALING" => 54,
-            "PDT_NE_VL" => 60,
-            "PDT_NE_FL" => 61,
-            "PDT_FUNCTION" => 62,
-            "PDT_ESCAPE" => 63,
-            other => {
-                // PDT_GENERIC_01 … PDT_GENERIC_20 are numbers 17 … 36.
-                let generic = other.strip_prefix("PDT_GENERIC_")?;
-                if generic.len() != 2 {
-                    return None;
-                }
+        (0..=u8::MAX).map(Self).find(|data_type| data_type.name() == Some(name))
+    }
 
-                let width: u8 = generic.parse().ok()?;
-
-                if !(1..=20).contains(&width) {
-                    return None;
-                }
-
-                16 + width
-            }
-        };
-
-        Some(Self(number))
+    /// The name in Master Data spelling, `None` for a reserved number.
+    pub const fn name(self) -> Option<&'static str> {
+        Some(match self.0 {
+            0 => "PDT_CONTROL",
+            1 => "PDT_CHAR",
+            2 => "PDT_UNSIGNED_CHAR",
+            3 => "PDT_INT",
+            4 => "PDT_UNSIGNED_INT",
+            5 => "PDT_KNX_FLOAT",
+            6 => "PDT_DATE",
+            7 => "PDT_TIME",
+            8 => "PDT_LONG",
+            9 => "PDT_UNSIGNED_LONG",
+            10 => "PDT_FLOAT",
+            11 => "PDT_DOUBLE",
+            12 => "PDT_CHAR_BLOCK",
+            13 => "PDT_POLL_GROUP_SETTINGS",
+            14 => "PDT_SHORT_CHAR_BLOCK",
+            15 => "PDT_DATE_TIME",
+            16 => "PDT_VARIABLE_LENGTH",
+            17 => "PDT_GENERIC_01",
+            18 => "PDT_GENERIC_02",
+            19 => "PDT_GENERIC_03",
+            20 => "PDT_GENERIC_04",
+            21 => "PDT_GENERIC_05",
+            22 => "PDT_GENERIC_06",
+            23 => "PDT_GENERIC_07",
+            24 => "PDT_GENERIC_08",
+            25 => "PDT_GENERIC_09",
+            26 => "PDT_GENERIC_10",
+            27 => "PDT_GENERIC_11",
+            28 => "PDT_GENERIC_12",
+            29 => "PDT_GENERIC_13",
+            30 => "PDT_GENERIC_14",
+            31 => "PDT_GENERIC_15",
+            32 => "PDT_GENERIC_16",
+            33 => "PDT_GENERIC_17",
+            34 => "PDT_GENERIC_18",
+            35 => "PDT_GENERIC_19",
+            36 => "PDT_GENERIC_20",
+            47 => "PDT_UTF-8",
+            48 => "PDT_VERSION",
+            49 => "PDT_ALARM_INFO",
+            50 => "PDT_BINARY_INFORMATION",
+            51 => "PDT_BITSET8",
+            52 => "PDT_BITSET16",
+            53 => "PDT_ENUM8",
+            54 => "PDT_SCALING",
+            60 => "PDT_NE_VL",
+            61 => "PDT_NE_FL",
+            62 => "PDT_FUNCTION",
+            63 => "PDT_ESCAPE",
+            _ => return None,
+        })
     }
 
     /// Bytes per element for a read (`write = false`) or write.
@@ -145,6 +155,18 @@ mod tests {
         for variable in ["PDT_VARIABLE_LENGTH", "PDT_UTF-8", "PDT_NE_VL", "PDT_NE_FL", "PDT_FUNCTION", "PDT_ESCAPE"] {
             assert_eq!(width(variable), 0, "{variable}");
         }
+    }
+
+    #[test]
+    fn names_and_numbers_lead_to_each_other() {
+        for data_type in (0..=u8::MAX).map(PropertyDataType) {
+            if let Some(name) = data_type.name() {
+                assert_eq!(PropertyDataType::from_name(name), Some(data_type));
+            }
+        }
+
+        assert_eq!(PropertyDataType::GENERIC_10.name(), Some("PDT_GENERIC_10"));
+        assert_eq!(PropertyDataType(55).name(), None);
     }
 
     #[test]

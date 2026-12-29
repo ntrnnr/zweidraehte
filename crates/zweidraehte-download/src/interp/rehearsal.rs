@@ -805,6 +805,8 @@ impl DeviceManagement for AssumedDevice {
             pdt: (GENERIC + width) as u8,
             max_elements: u16::MAX,
             writable: true,
+            read_level: 0,
+            write_level: 0,
         })
     }
 
