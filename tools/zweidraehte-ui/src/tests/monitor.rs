@@ -2025,30 +2025,74 @@ fn the_telegrams_and_their_fields_are_in_sight_below_a_device() {
     assert_eq!(entries.len(), 2);
     assert!(entries.iter().all(|entry| device.bottom() < entry.top() && entry.bottom() < fields.top()));
 
-    // Nor can they be pushed out: drag the lower edge of the device down to the
-    // end of the window. It is above the header of the list.
-    let header = harness.get_by_role_and_label(Role::ColumnHeader, "Service").rect();
-    let edge = egui::pos2(header.center().x, header.top() - 2.0);
+    // Nor can their pane be pushed out: drag the line above it down to the end
+    // of the window.
+    let head = |harness: &Harness<'_, App>| {
+        harness.get_by_role_and_label(Role::Button, &(texts().view_named)(texts().monitor)).rect()
+    };
+    let before = head(&harness);
+    let edge = egui::pos2(before.center().x, before.top() - 2.0);
     let far_down = egui::pos2(edge.x, 5000.0);
-    harness.drag_at(edge);
-    harness.run_steps(2);
-    harness.hover_at(far_down);
-    harness.run_steps(3);
-    harness.drop_at(far_down);
-    harness.run_steps(3);
-    let moved = harness.get_by_role_and_label(Role::ColumnHeader, "Service").rect();
-    assert!(moved.top() > header.top() + 50.0, "the edge was dragged");
+    let drag = |harness: &mut Harness<'_, App>, from: egui::Pos2, to: egui::Pos2| {
+        harness.drag_at(from);
+        harness.run_steps(2);
+        harness.hover_at(to);
+        harness.run_steps(3);
+        harness.drop_at(to);
+        harness.run_steps(3);
+    };
+    drag(&mut harness, edge, far_down);
+    let moved = head(&harness);
+    assert!(moved.top() > before.top() + 50.0, "the edge was dragged");
+    assert!(moved.bottom() < harness.ctx.content_rect().bottom());
+    drag(&mut harness, egui::pos2(edge.x, moved.top() - 2.0), edge);
     assert_eq!(harness.query_all_by_role(Role::Row).count(), 2);
-    assert!(field(&harness, "Link layer").rect().top() < harness.ctx.content_rect().bottom());
 
-    // The height is kept, and can be more than all there is where the window is
-    // lower the next time.
+    // The window can be lower the next time.
     let window = harness.ctx.content_rect().size();
     harness.set_size(egui::vec2(window.x, window.y - 250.0));
     harness.run_steps(3);
     let bottom = harness.ctx.content_rect().bottom();
     assert!(harness.query_all_by_role(Role::Row).any(|row| row.rect().bottom() < bottom));
-    assert!(harness.query_by_label_contains("Link layer").is_some_and(|it| it.rect().bottom() < bottom));
+    // The first of the fields, as there is no room for all.
+    assert!(harness.query_by_label_contains("Message code").is_some_and(|it| it.rect().bottom() < bottom));
+}
+
+#[test]
+fn the_panes_of_the_monitor_are_split_and_closed() {
+    let views = |harness: &Harness<'_, App>, name: &str| {
+        let name = (texts().view_named)(name);
+
+        harness.query_all_by_role(Role::Button).filter(|it| it.accesskit_node().label().as_ref() == Some(&name)).count()
+    };
+    let press_first = |harness: &mut Harness<'_, App>, name: &str| {
+        harness.query_all_by_role_and_label(Role::Button, name).next().expect("a pane has it").click();
+        harness.run_steps(3);
+    };
+
+    // Without the expert mode there is nothing but telegrams, also twice.
+    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1)]);
+    press_first(&mut harness, texts().split_pane_beside);
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
+    assert_eq!(harness.query_all_by_role(Role::Row).count(), 2, "each pane has the telegram");
+    press_first(&mut harness, texts().close_pane);
+    assert_eq!(views(&harness, texts().monitor), 1);
+
+    // There is one device at most.
+    set_expert_mode(true);
+    harness.run_steps(3);
+    press_first(&mut harness, texts().split_pane_below);
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (1, 1));
+    press_first(&mut harness, texts().split_pane_below);
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 1));
+
+    // The button in the bar closes its pane again, wherever it is.
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    set_expert_mode(false);
+    harness.run_steps(3);
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
 }
 
 /// It need not be in the list, and there need not be one.

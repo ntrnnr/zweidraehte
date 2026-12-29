@@ -20,7 +20,7 @@ use crate::home::{self, HomeAction, RecentProject, RecentProjects, project_name}
 use crate::importing::{Import, ImportAction};
 use crate::language::{Language, set_language, texts};
 use crate::logo;
-use crate::monitor::{Monitor, MonitorView};
+use crate::monitor::{Monitor, MonitorPanes};
 use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
 use crate::widgets::{draw_on, icon_button, message_bar};
@@ -78,7 +78,7 @@ pub struct App {
     settings: Settings,
     interfaces: Interfaces,
     monitor: Monitor,
-    monitor_view: MonitorView,
+    monitor_panes: MonitorPanes,
     picker: FilePicker<Purpose>,
     creation: Creation,
     import: Import,
@@ -111,7 +111,7 @@ impl App {
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
             monitor: Monitor::default(),
-            monitor_view: MonitorView::default(),
+            monitor_panes: MonitorPanes::default(),
             picker: FilePicker::default(),
             creation: Creation::default(),
             import: Import::default(),
@@ -142,7 +142,7 @@ impl App {
 
     #[cfg(test)]
     pub fn save_shown_telegrams(&mut self, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
-        self.monitor.save_shown(&self.monitor_view, file, format);
+        self.monitor.save_shown(self.monitor_panes.first_view(), file, format);
     }
 
     /// Have found `interfaces`, as if by a search.
@@ -499,6 +499,7 @@ impl App {
             }
         }
         if self.monitor.take_wanted() {
+            self.monitor_panes.show_device();
             self.page = Page::Monitor;
         }
 
@@ -552,7 +553,7 @@ impl App {
             Page::Monitor => {
                 let found = CentralPanel::default()
                     .frame(Frame::new())
-                    .show(ui, |ui| self.monitor.show(ui, &mut self.monitor_view, &mut self.interfaces))
+                    .show(ui, |ui| self.monitor_panes.show(ui, &mut self.monitor, &mut self.interfaces))
                     .inner;
                 let project = self.monitor.project();
                 let project = self.projects.iter().position(|open| Some(open.session().editor().path()) == project);

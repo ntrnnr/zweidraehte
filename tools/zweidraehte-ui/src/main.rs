@@ -39,6 +39,7 @@ mod monitor;
 mod navigation;
 mod network;
 mod operations;
+mod panes;
 mod parameters;
 mod picker;
 mod properties;

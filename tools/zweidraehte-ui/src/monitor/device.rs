@@ -1,9 +1,8 @@
 //! Looks into a device, beside the telegrams that this makes.
 //!
 //! ```text
-//! +------------------------------------------+
-//! | address | security                       |
 //! / Search \/ Overview \/ Properties \/ Memory \/ Security \
+//! | address | security                       |
 //! | Scan  Read  Write                        |
 //! +------------------------------------------+
 //! | how the device is doing, or its objects  |
@@ -50,7 +49,7 @@ use crate::hex::{Hex, IN_A_ROW, Owner};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
-use crate::widgets::{bar, tab_button};
+use crate::widgets::tab_button;
 
 const ADDRESS_WIDTH: f32 = 80.0;
 /// The most that are read at once. A device gives a few hundred octets a second.
@@ -334,7 +333,30 @@ impl DevicePage {
         self.state == InspectionState::UnderWay
     }
 
-    /// Draw the page. Nothing can be asked unless `is_connected`.
+    /// Draw the tabs of the page, which are in the head of its pane.
+    pub fn show_tabs(&mut self, ui: &mut Ui, protection: Protection<'_>) {
+        self.secured.know(protection.keys.secured_devices());
+        if self.tab == Tab::Security && self.secured.count() == 0 {
+            self.tab = Tab::Overview;
+        }
+
+        let mut tabs = vec![
+            (Tab::Search, icons::DEVICE_SEARCH, texts().search),
+            (Tab::Overview, icons::OVERVIEW, texts().inspect_overview),
+            (Tab::Properties, icons::PROPERTY_LIST, texts().properties),
+            (Tab::Memory, icons::MEMORY, texts().memory),
+        ];
+        if self.secured.count() > 0 {
+            tabs.push((Tab::Security, icons::SECURED_DEVICES, texts().security));
+        }
+        for (tab, icon, name) in tabs {
+            if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
+                self.tab = tab;
+            }
+        }
+    }
+
+    /// Draw the page below its tabs. Nothing can be asked unless `is_connected`.
     pub fn show(&mut self, ui: &mut Ui, protection: Protection<'_>, is_connected: bool) -> Option<Wanted> {
         if !self.is_asking()
             && let Some(address) = self.opens_next.take()
@@ -342,34 +364,17 @@ impl DevicePage {
             self.open(address);
         }
 
-        let credentials = self.show_device(ui, protection);
+        let palette = Palette::from_ui(ui);
+        let entered = Frame::new().fill(palette.panel).inner_margin(Margin { left: 8, right: 8, top: 5, bottom: 0 });
+        let credentials = entered.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            self.show_device(ui, protection)
+        });
+        let credentials = credentials.inner;
         let is_free = is_connected && !self.is_asking() && self.queue.is_empty();
         let can_ask = is_free && self.device.is_some();
-        self.secured.know(protection.keys.secured_devices());
-        if self.tab == Tab::Security && self.secured.count() == 0 {
-            self.tab = Tab::Overview;
-        }
-
-        let palette = Palette::from_ui(ui);
-        bar(ui, palette.strip, |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            let mut tabs = vec![
-                (Tab::Search, icons::DEVICE_SEARCH, texts().search),
-                (Tab::Overview, icons::OVERVIEW, texts().inspect_overview),
-                (Tab::Properties, icons::PROPERTY_LIST, texts().properties),
-                (Tab::Memory, icons::MEMORY, texts().memory),
-            ];
-            if self.secured.count() > 0 {
-                tabs.push((Tab::Security, icons::SECURED_DEVICES, texts().security));
-            }
-            for (tab, icon, name) in tabs {
-                if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
-                    self.tab = tab;
-                }
-            }
-        });
-
-        // The active tab is open towards its tools.
+        // Both rows are one bar.
         ui.add_space(-ui.spacing().item_spacing.y);
 
         // It takes more than one line where there is no room for all of it.
@@ -409,31 +414,37 @@ impl DevicePage {
             })
         });
         let (mut requests, searches, begins_round, mut stops) = tools.inner.inner;
-        match self.tab {
-            Tab::Search => {
-                let can_open = self.is_searching || !self.is_asking();
-                if let Some(address) = self.search.show(ui, protection.names, can_open) {
-                    // A search has found what was looked for, then.
-                    self.opens_next = Some(address);
-                    stops |= self.is_asking();
-                }
-            }
-            Tab::Overview => requests.extend(self.show_overview(ui, can_ask, protection.names)),
-            Tab::Properties => self.show_properties(ui),
-            Tab::Memory => self.show_memory(ui, protection.names),
-            Tab::Security => {
-                let asked = self.asked.filter(|_| self.is_synchronizing && self.is_asking());
-                let can_accept = can_ask && protection.has_numbers() && self.security > 0;
-                match self.secured.show(ui, protection.names, self.device, asked, can_accept) {
-                    // The device does not change under a request.
-                    Some(Choice::Device(device)) if !self.is_asking() => self.address = device.to_string(),
-                    Some(Choice::Accept(behind)) => {
-                        requests.push(InspectionRequest::Synchronize { accepted: Some(behind) });
+        // Tables go up to the edges, and text does not.
+        let is_known = self.device.is_some_and(|device| self.known.contains_key(&device));
+        let has_table = self.tab == Tab::Security || self.tab == Tab::Properties && is_known;
+        let margin = if has_table { Margin::ZERO } else { Margin::symmetric(8, 0) };
+        Frame::new().inner_margin(margin).show(ui, |ui| {
+            match self.tab {
+                Tab::Search => {
+                    let can_open = self.is_searching || !self.is_asking();
+                    if let Some(address) = self.search.show(ui, protection.names, can_open) {
+                        // A search has found what was looked for, then.
+                        self.opens_next = Some(address);
+                        stops |= self.is_asking();
                     }
-                    _ => {}
+                }
+                Tab::Overview => requests.extend(self.show_overview(ui, can_ask, protection.names)),
+                Tab::Properties => self.show_properties(ui),
+                Tab::Memory => self.show_memory(ui, protection.names),
+                Tab::Security => {
+                    let asked = self.asked.filter(|_| self.is_synchronizing && self.is_asking());
+                    let can_accept = can_ask && protection.has_numbers() && self.security > 0;
+                    match self.secured.show(ui, protection.names, self.device, asked, can_accept) {
+                        // The device does not change under a request.
+                        Some(Choice::Device(device)) if !self.is_asking() => self.address = device.to_string(),
+                        Some(Choice::Accept(behind)) => {
+                            requests.push(InspectionRequest::Synchronize { accepted: Some(behind) });
+                        }
+                        _ => {}
+                    }
                 }
             }
-        }
+        });
 
         if begins_round {
             return self.begin_round(protection);

@@ -1,4 +1,5 @@
-//! How the panes of a project divide the window among themselves.
+//! How the panes of a project, or of the monitor, divide the window among
+//! themselves.
 //!
 //! Any pane can be split, below or beside, and each half again. That makes a
 //! tree: a leaf is a pane, and everything else is a line between two halves.
@@ -80,6 +81,14 @@ impl Layout {
         }
 
         split(&mut self.root, pane, direction, share, new);
+    }
+
+    /// Give `share` of the whole room to `new`, above everything else.
+    pub fn put_above(&mut self, new: PaneId, share: f32) {
+        let others = std::mem::replace(&mut self.root, Node::Pane(new));
+        let halves = Box::new([Node::Pane(new), others]);
+
+        self.root = Node::Split { direction: Direction::Below, share, halves };
     }
 
     /// Take `pane` out; what stood on the other side of its line gets the
@@ -187,6 +196,18 @@ mod tests {
             (2, Rect::from_min_max(pos2(504.0, 404.0), pos2(1004.0, 804.0))),
         ]);
         assert_eq!(dividers.len(), 2);
+    }
+
+    #[test]
+    fn a_pane_can_go_above_all_others() {
+        let mut layout = three_panes();
+        layout.put_above(3, 0.5);
+        assert_eq!(layout.panes(), [3, 0, 1, 2]);
+
+        let (panes, _) = layout.arrange(WINDOW);
+        assert_eq!(panes[0].1, Rect::from_min_max(pos2(0.0, 0.0), pos2(1004.0, 400.0)));
+        layout.close(3);
+        assert_eq!(layout.arrange(WINDOW), three_panes().arrange(WINDOW), "nothing else has moved");
     }
 
     #[test]

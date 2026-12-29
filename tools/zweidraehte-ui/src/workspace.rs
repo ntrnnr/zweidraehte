@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use eframe::egui::containers::menu::MenuButton;
 use eframe::egui::{
-    Align, Align2, Button, CentralPanel, Color32, Context, CursorIcon, FontId, Frame, Key, Label,
-    Layout as Arrangement, Margin, Modifiers, Panel, PointerButton, Popup, Rect, Response, RichText, Sense, TextStyle,
-    Ui, UiBuilder, Vec2, WidgetInfo, accesskit, pos2, vec2,
+    Align, Align2, Button, CentralPanel, Context, CursorIcon, FontId, Frame, Key, Label, Layout as Arrangement, Margin,
+    Modifiers, Panel, PointerButton, Rect, Response, RichText, Sense, TextStyle, Ui, UiBuilder, Vec2, WidgetInfo,
+    accesskit, pos2, vec2,
 };
 use rfd::AsyncFileDialog;
 use zweidraehte_client::{FoundInterface, IndividualAddress};
@@ -40,6 +40,7 @@ use crate::monitor::{Monitor, MonitorView};
 use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
 use crate::operations::{self, Command, CurrentAddressForm, ListAction, OperationsView};
+use crate::panes::{PaneButton, show_dividers, show_pane_buttons, show_selector, splitter, within};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Properties, Request, Section, TextField, changed_by, shared_properties};
 use crate::renumber::renumbered;
@@ -48,7 +49,7 @@ use crate::security::{Assessment, assess, assess_all, assess_step};
 use crate::settings::expert_mode;
 use crate::structure::{self, Action, Addition};
 use crate::table::RowAction;
-use crate::theme::{Palette, bold_family, strong};
+use crate::theme::{Palette, strong};
 use crate::tree::{Node, TreeState, path_to};
 use crate::widgets::{
     BAR_HEIGHT, ROUND_BUTTON, badge, bar, draw_on, icon_button, message_bar, name_button, round_button, tab_button,
@@ -500,8 +501,6 @@ pub struct Workspace {
 const MIN_TREE_WIDTH: f32 = 120.0;
 /// The most of a pane that its tree takes.
 const TREE_SHARE: f32 = 0.45;
-/// A pane smaller than twice this cannot be split further.
-const MIN_PANE: Vec2 = vec2(300.0, 150.0);
 
 /// How often to look what a running operation says.
 const OPERATION_POLL: Duration = Duration::from_millis(100);
@@ -2274,20 +2273,7 @@ impl Workspace {
             }
         }
 
-        // The lines go over what is drawn already, so they can be grabbed
-        // where a scroll bar ends next to them.
-        for (index, divider) in dividers.iter().enumerate() {
-            let cursor = match divider.direction {
-                Direction::Below => CursorIcon::ResizeVertical,
-                Direction::Beside => CursorIcon::ResizeHorizontal,
-            };
-            let moved = splitter(ui, ("panes", index), divider.area, cursor);
-
-            let distance = if divider.direction == Direction::Below { moved.y } else { moved.x };
-            if distance != 0.0 {
-                self.layout.drag(divider, distance);
-            }
-        }
+        show_dividers(ui, &mut self.layout, &dividers);
 
         // A click beside a field ends the typing in it and does something of
         // its own as well, which may leave the place that was typed in.
@@ -2371,7 +2357,7 @@ impl Workspace {
         let table_area = area.with_min_x(divide_x + SPLITTER);
 
         let from_tree = within(ui, ("tree", id), tree_area, |ui| {
-            let switched = show_view_selector(ui, pane.place.view);
+            let switched = show_selector(ui, pane.place.view, &View::ALL, |view| (view.icon(), view.label()));
             let view = pane.place.view;
             let mut asked = None;
 
@@ -2418,7 +2404,9 @@ impl Workspace {
         let divide_x = area.left() + self.tree_width.clamp(MIN_TREE_WIDTH, widest);
         let head = area.with_max_y(area.top() + BAR_HEIGHT);
 
-        let switched = within(ui, ("tree", id), head.with_max_x(divide_x), |ui| show_view_selector(ui, View::Monitor));
+        let switched = within(ui, ("tree", id), head.with_max_x(divide_x), |ui| {
+            show_selector(ui, View::Monitor, &View::ALL, |view| (view.icon(), view.label()))
+        });
         let from_head = within(ui, ("table", id), head.with_min_x(divide_x), |ui| {
             show_tabs(ui, &self.session, pane, area.size(), has_others)
         });
@@ -2440,18 +2428,6 @@ impl Workspace {
             ui.painter().rect_filled(line, 0.0, Palette::from_ui(ui).accent);
         }
     }
-}
-
-/// Draw `contents` into `area`, cut off at its edges.
-fn within<R>(ui: &mut Ui, name: (&str, PaneId), area: Rect, contents: impl FnOnce(&mut Ui) -> R) -> R {
-    let builder = UiBuilder::new().id_salt(name).max_rect(area).layout(Arrangement::top_down(Align::Min));
-
-    ui.scope_builder(builder, |ui| {
-        ui.set_clip_rect(area.intersect(ui.clip_rect()));
-        ui.spacing_mut().item_spacing.y = 0.0;
-        contents(ui)
-    })
-    .inner
 }
 
 /// The head of the properties or of the operations, all of which opens them.
@@ -2485,17 +2461,6 @@ fn devices_among(project: &AuthoredProject, items: &[Item]) -> Vec<ProjectDevice
     devices.into_iter().map(|device| device.id.clone()).collect()
 }
 
-/// A line that can be dragged. Returns how far it was moved.
-fn splitter(ui: &Ui, name: (&str, usize), area: Rect, cursor: CursorIcon) -> Vec2 {
-    let palette = Palette::from_ui(ui);
-    let response = ui.interact(area, ui.scope_id().with(("splitter", name)), Sense::drag()).on_hover_cursor(cursor);
-
-    let is_active = response.hovered() || response.dragged();
-    ui.painter().rect_filled(area, 0.0, if is_active { palette.accent } else { palette.border });
-
-    response.drag_delta()
-}
-
 fn section_label(section: Section) -> (&'static str, &'static str) {
     match section {
         Section::Settings => (icons::SETTINGS, texts().settings),
@@ -2504,48 +2469,6 @@ fn section_label(section: Section) -> (&'static str, &'static str) {
         Section::Comment => (icons::COMMENT, texts().comment),
         Section::Information => (icons::INFORMATION, texts().information),
     }
-}
-
-/// The head of a tree: what it shows, and all across it the menu for the
-/// others.
-fn show_view_selector(ui: &mut Ui, view: View) -> Option<View> {
-    let palette = Palette::from_ui(ui);
-    let (area, response) = ui.allocate_exact_size(vec2(ui.available_width(), BAR_HEIGHT), Sense::click());
-    let name = (texts().view_named)(view.label());
-    response.widget_info(|| WidgetInfo::labeled(accesskit::Role::Button, true, &name));
-
-    let fill = if response.hovered() { palette.hovered } else { palette.panel };
-    ui.painter().rect_filled(area, 0.0, fill);
-    ui.painter().hline(area.x_range(), area.bottom() - 0.5, palette.border_stroke());
-
-    let text = |x: f32, align: Align2, text: &str, font: FontId, colour: Color32| {
-        ui.painter().text(pos2(x, area.center().y), align, text, font, colour);
-    };
-    let icon = view.icon();
-    let size = TextStyle::Body.resolve(ui.style()).size;
-    text(
-        area.left() + 10.0,
-        Align2::LEFT_CENTER,
-        icon.glyph,
-        FontId::new(17.0, icon.family()),
-        palette.tint(icon.tint),
-    );
-    text(area.left() + 34.0, Align2::LEFT_CENTER, view.label(), FontId::new(size, bold_family()), palette.text);
-    text(area.right() - 10.0, Align2::RIGHT_CENTER, icons::COLLAPSE, FontId::proportional(14.0), palette.text_weak);
-
-    let mut chosen = None;
-    Popup::menu(&response).width(area.width()).show(|ui| {
-        for other in View::ALL {
-            let icon = other.icon().text(&palette, 16.0);
-
-            if ui.add(Button::selectable(other == view, (icon, other.label()))).clicked() {
-                chosen = Some(other);
-                ui.close();
-            }
-        }
-    });
-
-    chosen
 }
 
 /// The menu of a row on the other mouse button, with what there is to do with
@@ -2632,22 +2555,10 @@ fn show_tabs(ui: &mut Ui, session: &Session, pane: &mut Pane, size: Vec2, has_ot
 
     bar(ui, palette.strip, |ui| {
         ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 2.0;
-            ui.spacing_mut().button_padding.x = 4.0;
-
-            if has_others && icon_button(ui, true, icons::CLOSE, texts().close_pane).clicked() {
-                action = Some(PaneAction::Close);
-            }
-
-            let is_wide = size.x >= 2.0 * MIN_PANE.x;
-            if icon_button(ui, is_wide, icons::SPLIT_BESIDE, texts().split_pane_beside).clicked() {
-                action = Some(PaneAction::Split(Direction::Beside));
-            }
-
-            let is_high = size.y >= 2.0 * MIN_PANE.y;
-            if icon_button(ui, is_high, icons::SPLIT_BELOW, texts().split_pane_below).clicked() {
-                action = Some(PaneAction::Split(Direction::Below));
-            }
+            action = show_pane_buttons(ui, size, has_others).map(|button| match button {
+                PaneButton::Split(direction) => PaneAction::Split(direction),
+                PaneButton::Close => PaneAction::Close,
+            });
 
             ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
                 // A narrow pane cuts its tabs off before the buttons.

@@ -2,8 +2,10 @@
 //!
 //! ```text
 //! +--------------------------------------------------+
-//! | interface | Telegrams  Bus monitor | Start Clear |
-//! | names | keys | filter                            |
+//! | interface | Telegrams  Bus monitor | Start        |
+//! | names | keys                                      |
+//! +--------------------------------------------------+
+//! | Clear | Send | File | filter                      |
 //! +--------------------------------------------------+
 //! | list of telegrams                                |
 //! +------------------------------+-------------------+
@@ -13,10 +15,9 @@
 //! +--------------------------------------------------+
 //! ```
 //!
-//! In the expert mode a device can be looked into, on a page above the list.
-//!
 //! It has a tab of its own, which needs no project, and is one of the views
-//! that a pane of a project can show.
+//! that a pane of a project can show. In its tab it has panes as well, and in
+//! the expert mode one of them can look into a device.
 //!
 //! TODO: A tab that can be dragged out into a window.
 
@@ -30,6 +31,7 @@ mod keys;
 mod last_values;
 mod list;
 mod names;
+mod panes;
 mod protection;
 mod search;
 mod security;
@@ -68,6 +70,7 @@ use keys::MonitorKeys;
 use last_values::LastValues;
 use list::{Line, List, ListAction, entry_of};
 use names::Names;
+pub use panes::MonitorPanes;
 use protection::Protection;
 use sending::{SendForm, ValueEntry};
 use suggestions::Known;
@@ -86,12 +89,9 @@ const HIDDEN_POLL: Duration = Duration::from_secs(1);
 /// recording that is gone through again takes several.
 const OPENING_LIMIT: Duration = Duration::from_millis(5);
 
-/// The least heights that the parts of the page have while it shows a device.
-const LEAST_DEVICE: f32 = 160.0;
 const LEAST_FIELDS: f32 = 60.0;
 /// The header of the list and a few telegrams.
 const ROOM_FOR_LIST: f32 = 110.0;
-const ROOM_FOR_TELEGRAMS: f32 = ROOM_FOR_LIST + 2.0 * LEAST_FIELDS;
 
 /// The one recording there is, and what is recorded.
 ///
@@ -121,13 +121,13 @@ pub struct Monitor {
     /// What the bar has in the expert mode for all other telegrams.
     composer: Composer,
     shows_send_form: bool,
-    /// Looks into a device in the expert mode, and whether it is shown.
+    /// Looks into a device in the expert mode, and whether a pane shows it.
     device: DevicePage,
     shows_device: bool,
     /// The devices that something was written to from that page, until
     /// [`take_changed`](Self::take_changed).
     changed: Vec<IndividualAddress>,
-    /// The page was asked for from somewhere else.
+    /// The page was asked for from a project.
     is_wanted: bool,
     /// The dialog for a group address of a project.
     access: Option<GroupAccess>,
@@ -488,7 +488,7 @@ impl Monitor {
         }
     }
 
-    /// Whether to go to the monitor, once after [`look_into`](Self::look_into).
+    /// Whether to go to the page for a device, once after it was asked for.
     pub fn take_wanted(&mut self) -> bool {
         std::mem::take(&mut self.is_wanted)
     }
@@ -643,6 +643,17 @@ impl Monitor {
         }
     }
 
+    fn set_shows_device(&mut self, is_shown: bool, context: &Context) {
+        if std::mem::replace(&mut self.shows_device, is_shown) != is_shown {
+            // The keys are read for it.
+            context.request_repaint();
+        }
+    }
+
+    fn show_device_tabs(&mut self, ui: &mut Ui) {
+        self.device.show_tabs(ui, Protection { names: &self.names, keys: self.keys.ring() });
+    }
+
     fn show_device(&mut self, ui: &mut Ui) {
         let is_connected =
             matches!(self.capture.state(), CaptureState::Receiving) && self.mode() == CaptureMode::Telegrams;
@@ -759,22 +770,43 @@ impl Monitor {
     // Drawing
     // ================================================================================
 
-    /// Draw the monitor with what `view` shows of it. Returns what to go to in
-    /// the project that the names are from.
+    /// Draw the monitor in a pane of a project, with what `view` shows of it.
+    /// Returns what to go to in the project that the names are from.
     pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) -> Option<Item> {
+        // TODO: A project has no pane for a device yet.
+        self.is_wanted |= self.show_connection(ui, interfaces);
+
+        self.show_telegrams(ui, view, false)
+    }
+
+    /// Draw what is the same for all panes: the interface, where names and keys
+    /// are from, and what went wrong. Returns whether the button for a device was
+    /// pressed.
+    fn show_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> bool {
         self.was_drawn = true;
         self.is_in_sight.store(true, Ordering::Relaxed);
-        let size = ui.available_size();
 
-        let palette = Palette::from_ui(ui);
-        let bar = Frame::new().fill(palette.panel).inner_margin(8);
-        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, view, interfaces));
+        let bar = Frame::new().fill(Palette::from_ui(ui).panel).inner_margin(8);
+        let is_pressed = Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces)).inner;
         self.files.show_outcome(ui);
         // They are looked at again only when there is something to open.
         if !self.capture.recording().is_empty() {
             self.keys.show_problem(ui);
         }
         self.show_notice(ui);
+
+        is_pressed
+    }
+
+    /// Draw the telegrams, the fields of the selected one, and the bar for
+    /// sending. `is_low` if other panes take a part of the height.
+    fn show_telegrams(&mut self, ui: &mut Ui, view: &mut MonitorView, is_low: bool) -> Option<Item> {
+        let size = ui.available_size();
+        let palette = Palette::from_ui(ui);
+
+        let bar = Frame::new().fill(palette.panel).inner_margin(8);
+        Panel::top("telegrams bar").frame(bar).show(ui, |ui| self.show_tools(ui, view));
+        // Only now, as the filter may be another one, and the recording empty.
         view.follow(self);
         let is_done = self.is_done && view.is_filtered;
         if !is_done && !self.capture.recording().is_empty() {
@@ -782,42 +814,15 @@ impl Monitor {
         }
 
         if self.shows_send_form {
-            let bar = Frame::new().fill(palette.panel).inner_margin(8);
             Panel::bottom("send").frame(bar).show(ui, |ui| self.show_send_bar(ui));
         }
 
-        // The page takes the width, as its tables need it. What it sends and what
-        // the device answers can be followed below it.
-        let shows_device = self.shows_device && expert_mode();
-        if shows_device {
-            let page = Frame::new().fill(palette.surface).inner_margin(8);
-            // It can neither be dragged nor grow over the telegrams, also where
-            // the window was higher the last time.
-            let most = (ui.available_height() - ROOM_FOR_TELEGRAMS).max(LEAST_DEVICE);
-            let page = Panel::top("device above the telegrams")
-                .resizable(true)
-                .default_size(size.y * 0.45)
-                .size_range(LEAST_DEVICE..=most)
-                .frame(page);
-            page.show(ui, |ui| {
-                // Its height is for the user to choose, and not what there is
-                // to show at the time.
-                ui.set_min_height(ui.available_height());
-                self.show_device(ui);
-            });
-        }
-
-        // A pane of a project may be low.
+        // What the user makes of the height is kept apart for a low pane, and
+        // never takes all of it from the list.
         let details = Frame::new().fill(palette.surface);
-        // Three parts share the height with a device, of which the list gets what
-        // is left. What the user makes of it is kept apart from the usual.
-        let panel = if shows_device {
-            let most = (ui.available_height() - ROOM_FOR_LIST).max(LEAST_FIELDS);
-
-            Panel::bottom("fields below a device").default_size(size.y * 0.25).size_range(LEAST_FIELDS..=most)
-        } else {
-            Panel::bottom("telegram").default_size((size.y * 0.4).clamp(80.0, 300.0)).min_size(LEAST_FIELDS)
-        };
+        let name = if is_low { "fields in a low pane" } else { "telegram" };
+        let most = (ui.available_height() - ROOM_FOR_LIST).max(LEAST_FIELDS);
+        let panel = Panel::bottom(name).default_size((size.y * 0.4).clamp(80.0, 300.0)).size_range(LEAST_FIELDS..=most);
         let panel = panel.resizable(true).frame(details);
         let show_fields = |ui: &mut Ui| match &mut view.shown {
             Some(shown) => shown.fields.show(ui, &mut view.layout, &self.names),
@@ -964,8 +969,9 @@ impl Monitor {
         }
     }
 
-    fn show_bar(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) {
+    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> bool {
         let palette = Palette::from_ui(ui);
+        let mut is_device_pressed = false;
         let state = self.capture.state();
 
         // A narrow pane needs several lines for it.
@@ -1010,34 +1016,14 @@ impl Monitor {
                 }
             }
 
-            let clear = Button::new(format!("{} {}", icons::DELETE, texts().monitor_clear));
-            if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
-                self.capture.clear();
-                self.start_anew();
-            }
-
-            let rows = view.filter.rows(self.capture.recording());
-            let send = Button::new(format!("{} {}", icons::SEND, texts().send)).selected(self.shows_send_form);
-            if ui.add(send).on_hover_text(texts().send_help).clicked() {
-                self.shows_send_form = !self.shows_send_form;
-                self.outcome = Outcome::Unsaid;
-            }
             if expert_mode() {
                 let device = format!("{} {}", icons::DEVICE.glyph, texts().inspect);
                 let device = ui.add(Button::new(device).selected(self.shows_device));
-                if device.on_hover_text(texts().inspect_help).clicked() {
-                    self.shows_device = !self.shows_device;
-                }
+                is_device_pressed = device.on_hover_text(texts().inspect_help).clicked();
             }
-
-            self.files.show_menu(ui, can_choose, &rows, self.is_done && view.is_filtered);
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
-            let known = Known { recording: self.capture.recording(), openings: &self.openings, names: &self.names };
-            if view.filter.show(ui, &known) {
-                view.list.restart();
-            }
 
             let state = match state {
                 _ if self.waits == Some(Wait::ToGoOn) => texts().monitor_paused,
@@ -1053,13 +1039,42 @@ impl Monitor {
             let text = RichText::new(format!("{state} · {count}")).color(palette.text_weak);
 
             // It gets longer with the recording. In a place of its own size it
-            // is on the same line from the start, and does not move the list
-            // when it no longer fits behind the filter.
+            // is on the same line from the start, and does not move the panes
+            // when it no longer fits behind the menus.
             let size = vec2(STATE_WIDTH.min(ui.max_rect().width()), ui.spacing().interact_size.y);
             ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
                 ui.set_min_width(size.x);
                 ui.add(Label::new(text).truncate());
             });
+        });
+
+        is_device_pressed
+    }
+
+    /// The bar for the telegrams in a pane.
+    fn show_tools(&mut self, ui: &mut Ui, view: &mut MonitorView) {
+        ui.horizontal_wrapped(|ui| {
+            let clear = Button::new(format!("{} {}", icons::DELETE, texts().monitor_clear));
+            if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
+                self.capture.clear();
+                self.start_anew();
+            }
+
+            let send = Button::new(format!("{} {}", icons::SEND, texts().send)).selected(self.shows_send_form);
+            if ui.add(send).on_hover_text(texts().send_help).clicked() {
+                self.shows_send_form = !self.shows_send_form;
+                self.outcome = Outcome::Unsaid;
+            }
+
+            // A file takes the place of what is recorded.
+            let can_open = !self.is_running() && self.waits.is_none();
+            let rows = view.filter.rows(self.capture.recording());
+            self.files.show_menu(ui, can_open, &rows, self.is_done && view.is_filtered);
+
+            let known = Known { recording: self.capture.recording(), openings: &self.openings, names: &self.names };
+            if view.filter.show(ui, &known) {
+                view.list.restart();
+            }
         });
     }
 
