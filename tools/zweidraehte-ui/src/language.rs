@@ -208,6 +208,8 @@ pub struct Texts {
     pub monitor_copy_text: &'static str,
     pub monitor_copy_octets: &'static str,
     pub last_value: &'static str,
+    pub monitor_own: &'static str,
+    pub monitor_own_help: &'static str,
     pub monitor_stopped: &'static str,
     pub monitor_connecting: &'static str,
     pub monitor_receiving: &'static str,

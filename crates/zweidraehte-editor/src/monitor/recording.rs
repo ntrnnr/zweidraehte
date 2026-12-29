@@ -48,11 +48,19 @@ pub struct Frame {
     /// The medium of its [`Source`], whose entry may be gone already. The raw
     /// frames of bus monitor mode cannot be read without it.
     pub medium: Option<BusMedium>,
+    /// It is from the connection of an operation of this program, and not from
+    /// the interface that is listened to. That may have it as well.
+    pub is_own: bool,
 }
 
 impl Frame {
     pub fn new(octets: impl Into<Box<[u8]>>, medium: Option<BusMedium>) -> Self {
-        Self { octets: octets.into(), medium }
+        Self { octets: octets.into(), medium, is_own: false }
+    }
+
+    /// One of an operation of this program.
+    pub fn own(octets: impl Into<Box<[u8]>>, medium: Option<BusMedium>) -> Self {
+        Self { is_own: true, ..Self::new(octets, medium) }
     }
 
     pub fn dissect(&self, dissector: Dissector<'_>) -> Dissection {

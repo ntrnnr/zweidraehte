@@ -136,6 +136,8 @@ pub const TEXTS: Texts = Texts {
     monitor_copy_text: "Als Text kopieren",
     monitor_copy_octets: "Hexadezimal kopieren",
     last_value: "Letzter Wert",
+    monitor_own: "Eigene Vorgänge",
+    monitor_own_help: "Auch aufzeichnen, was dieses Programm mit Geräten austauscht, etwa beim Programmieren. Außer im Busmonitor gibt eine Schnittstelle das nicht an andere weiter",
     monitor_stopped: "Angehalten",
     monitor_connecting: "Verbindung wird aufgebaut",
     monitor_receiving: "Empfang läuft",

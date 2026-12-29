@@ -31,7 +31,7 @@ use std::time::{Duration, SystemTime};
 use eframe::egui::{Button, CentralPanel, Context, Frame, Label, Panel, RadioButton, RichText, Ui, ViewportId};
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials};
-use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, Recording, capture_target};
+use zweidraehte_editor::monitor::{Capture, CaptureState, Event, Openings, OwnTraffic, Recording, capture_target};
 use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, takes_secure_tunnels};
@@ -138,6 +138,11 @@ impl Monitor {
         let is_opened = self.openings.follow(recording, self.keys.ring(), OPENING_LIMIT);
         let has_values = self.last_values.follow(recording, &self.openings, OPENING_LIMIT);
         self.is_done = is_opened && has_values;
+    }
+
+    /// Where the operations of a project record what they send and receive.
+    pub fn own_traffic(&self) -> OwnTraffic {
+        self.capture.own_traffic()
     }
 
     /// The project that the names are from.
@@ -358,6 +363,13 @@ impl Monitor {
                 }
             }
 
+            // This also goes on while an interface is listened to.
+            let mut records_own = self.capture.records_own();
+            let own = ui.checkbox(&mut records_own, texts().monitor_own);
+            if own.on_hover_text(texts().monitor_own_help).changed() {
+                self.capture.set_records_own(records_own);
+            }
+
             if state.is_running() {
                 let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
                 if ui.add_enabled(!matches!(state, CaptureState::Stopping), stop).clicked() {
@@ -483,7 +495,8 @@ impl MonitorView {
 /// How long the interface has been connected at `now` without delivering
 /// anything. `None` if it has, or if it is not connected.
 fn silence(recording: &Recording, now: SystemTime) -> Option<Duration> {
-    let last = recording.get(recording.len().checked_sub(1)?)?;
+    // Our own frames do not come from there.
+    let last = recording.iter().rev().find(|entry| !matches!(&entry.event, Event::Frame(frame) if frame.is_own))?;
 
     // A clock that was set back starts the wait anew.
     matches!(last.event, Event::Connected(_)).then(|| now.duration_since(last.time).unwrap_or_default())
@@ -516,6 +529,8 @@ mod tests {
         assert_eq!(silence(&mut capture), None);
         capture.record(connected());
         assert_eq!(silence(&mut capture), Some(Duration::from_secs(12)));
+        capture.record(Event::Frame(Telegram::own([0x29, 0x00], None)));
+        assert_eq!(silence(&mut capture), Some(Duration::from_secs(12)), "that did not come from there");
         capture.record(Event::Frame(Telegram::new([0x2B, 0x03, 0x03, 0x01, 0x00, 0xCC], Some(BusMedium::Tp1))));
         assert_eq!(silence(&mut capture), None);
 

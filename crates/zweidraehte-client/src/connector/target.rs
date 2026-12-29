@@ -6,7 +6,7 @@ use crate::connector::{
     DeviceManagementConnector, DeviceManagementTarget, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector,
     RoutingTarget, SecureTunnelTarget,
 };
-use crate::{BusResult, KnxBus, SecurityStore};
+use crate::{BusResult, KnxBus, KnxBusBuilder};
 
 /// A built-in bus endpoint, opened with [`KnxBus::connect`] or
 /// [`KnxBusBuilder::connect`](crate::KnxBusBuilder::connect).
@@ -32,7 +32,7 @@ pub enum BusTarget {
 
 impl BusTarget {
     /// Open this endpoint's connector and start the bus over it.
-    pub(crate) async fn open(&self, security: SecurityStore) -> BusResult<KnxBus> {
+    pub(crate) async fn open(&self, builder: KnxBusBuilder) -> BusResult<KnxBus> {
         // Logging keeps connector selection usable while a TUI owns the terminal.
         match self {
             Self::Ip(addr) => {
@@ -40,7 +40,7 @@ impl BusTarget {
 
                 let (connector, info) = IpTunnelConnector::connect(*addr).await?;
 
-                Ok(KnxBus::start(connector, info, security))
+                Ok(builder.attach(connector, info))
             }
             Self::IpSecureTunnel(target) => {
                 log::info!(
@@ -51,21 +51,21 @@ impl BusTarget {
 
                 let (connector, info) = IpSecureTunnelConnector::connect(target.clone()).await?;
 
-                Ok(KnxBus::start(connector, info, security))
+                Ok(builder.attach(connector, info))
             }
             Self::IpDeviceManagement(target) => {
                 log::info!("Connecting to the KNXnet/IP device at {} for device management...", target.server());
 
                 let (connector, info) = DeviceManagementConnector::connect(target.clone()).await?;
 
-                Ok(KnxBus::start(connector, info, security))
+                Ok(builder.attach(connector, info))
             }
             Self::IpRouting(target) => {
                 log::info!("Joining KNXnet/IP routing on {} as {}...", target.group, target.address);
 
                 let (connector, info) = IpRoutingConnector::connect(*target).await?;
 
-                Ok(KnxBus::start(connector, info, security))
+                Ok(builder.attach(connector, info))
             }
             #[cfg(feature = "usb")]
             Self::Usb(selector) => {
@@ -73,7 +73,7 @@ impl BusTarget {
 
                 let (connector, info) = super::UsbConnector::connect(selector).await?;
 
-                Ok(KnxBus::start(connector, info, security))
+                Ok(builder.attach(connector, info))
             }
         }
     }

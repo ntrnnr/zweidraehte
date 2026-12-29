@@ -23,6 +23,7 @@ use crate::interface::{
     plan_here, target_for,
 };
 use crate::keys::EditableKey;
+use crate::monitor::OwnTraffic;
 use crate::operation::{Operation, OperationId, OperationState, WorkerPoll};
 use crate::worker::{ChosenInterface, Job, JobTarget, OperationRequest, Worker, WorkerOutcome, spawn};
 use crate::{Error, ProjectEditor, Result, StatusInputs};
@@ -97,6 +98,7 @@ pub struct Session {
     readings: BTreeMap<ProjectDeviceId, Arc<DeviceReading>>,
     /// Starts the worker of an operation; a test puts itself in its place.
     start_worker: Box<dyn FnMut(Job) -> Worker>,
+    traffic: Option<OwnTraffic>,
     products: Products,
     catalog: Catalog,
 }
@@ -126,6 +128,7 @@ impl Session {
             planned: BTreeSet::new(),
             readings: BTreeMap::new(),
             start_worker: Box::new(spawn),
+            traffic: None,
             products: Products::default(),
             catalog: Catalog::default(),
         }
@@ -404,6 +407,12 @@ impl Session {
         id
     }
 
+    /// Record the traffic of all operations from now on in the capture that
+    /// `traffic` is from.
+    pub fn record_traffic(&mut self, traffic: OwnTraffic) {
+        self.traffic = Some(traffic);
+    }
+
     /// Start the operation at `index`, for which the project was saved.
     fn start(&mut self, index: usize) {
         let target = match &self.settings.interface {
@@ -425,6 +434,7 @@ impl Session {
             knowledge: self.knowledge.clone(),
             master_data: self.settings.master_data.clone(),
             security: self.settings.security.clone(),
+            traffic: self.traffic.clone(),
         });
         self.operations[index].start(worker);
     }

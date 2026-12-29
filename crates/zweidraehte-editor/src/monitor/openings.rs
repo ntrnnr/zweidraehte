@@ -15,6 +15,9 @@ use super::recording::{Event, Recording};
 #[derive(Default)]
 pub struct Openings {
     decrypter: Decrypter,
+    /// For our own frames. The interface that is listened to may deliver the
+    /// same ones, and one of the two would look like a replay of the other.
+    own_decrypter: Decrypter,
     /// One for each entry from `first` on.
     openings: VecDeque<Option<Opening>>,
     /// The number of the first entry, which goes on when others are dropped.
@@ -50,7 +53,11 @@ impl Openings {
             let Some(entry) = recording.get(index) else { return true };
 
             self.openings.push_back(match &entry.event {
-                Event::Frame(frame) => frame.open(&mut self.decrypter, keys),
+                Event::Frame(frame) => {
+                    let decrypter = if frame.is_own { &mut self.own_decrypter } else { &mut self.decrypter };
+
+                    frame.open(decrypter, keys)
+                }
                 _ => None,
             });
 
@@ -176,5 +183,24 @@ mod tests {
 
         assert_eq!(steps, count + 1, "the last one finds that there is nothing more");
         assert!(is_decrypted(&recording, &openings, count as u64 - 1));
+    }
+
+    /// A bus monitor on another interface has the frames of our own operation
+    /// as well, each a little later. Neither is a replay of the other.
+    #[test]
+    fn our_own_frames_and_captured_ones_are_opened_apart() {
+        // The request is only among the captured ones.
+        let mut captured = Recording::new(10);
+        FRAMES.iter().for_each(|frame| record(&mut captured, frame));
+        let mut last = captured.get(2).expect("it is recorded").clone();
+        if let Event::Frame(frame) = &mut last.event {
+            frame.is_own = true;
+        }
+        captured.push(last);
+
+        let mut openings = Openings::default();
+        assert!(openings.follow(&captured, &keys(), ANY_TIME));
+        assert!(is_decrypted(&captured, &openings, 2));
+        assert!(!is_decrypted(&captured, &openings, 3), "our own connection never saw the request");
     }
 }

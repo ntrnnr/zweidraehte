@@ -67,6 +67,7 @@ pub struct Line {
     pub service: Cow<'static, str>,
     value: String,
     is_secured: bool,
+    is_own: bool,
     /// How bad what it tells is; `None` for an ordinary telegram.
     severity: Option<Severity>,
 }
@@ -165,10 +166,10 @@ impl List {
                     _ => palette.text,
                 };
                 // Otherwise one that was decrypted would look like any other.
-                let service = match line.is_secured {
-                    true => format!("{} {}", icons::SECURITY, line.service),
-                    false => line.service.to_string(),
-                };
+                // The same for what this program has to do with itself.
+                let marks = [(line.is_own, icons::PROGRAM_DEVICE), (line.is_secured, icons::SECURITY)];
+                let marks = marks.into_iter().filter(|(is_shown, _)| *is_shown).map(|(_, icon)| icon);
+                let service = marks.chain([&*line.service]).collect::<Vec<_>>().join(" ");
                 let cells = [
                     (number + 1).to_string(),
                     time_of(entry),
@@ -348,6 +349,7 @@ impl Line {
             service: service.to_owned().into(),
             value,
             is_secured: false,
+            is_own: false,
             severity,
         };
 
@@ -370,6 +372,7 @@ impl Line {
                     service: summary.service,
                     value,
                     is_secured: summary.is_secured,
+                    is_own: telegram.is_own,
                     severity: worst.map(|finding| finding.kind.severity()),
                 }
             }

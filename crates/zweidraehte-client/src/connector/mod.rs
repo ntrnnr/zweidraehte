@@ -23,6 +23,7 @@ mod ip_device_management;
 mod ip_routing;
 mod ip_secure;
 mod ip_tunnel;
+mod tap;
 mod target;
 #[cfg(feature = "usb")]
 mod usb;
@@ -42,6 +43,8 @@ pub use ip_routing::{IpRoutingConnector, RoutingSecurity, RoutingTarget, SYSTEM_
 pub use ip_secure::KeyringTunnelError;
 pub use ip_secure::{IpSecureTunnelConnector, SecureCredentials, SecureError, SecureTunnelTarget};
 pub use ip_tunnel::IpTunnelConnector;
+pub use tap::Direction;
+pub(crate) use tap::{Tap, Tapped};
 pub use target::BusTarget;
 #[cfg(feature = "usb")]
 pub use usb::{UsbConnector, UsbIdentification, UsbIdentity, UsbSelector, identify_usb, is_usb_in_use};

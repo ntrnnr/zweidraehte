@@ -21,7 +21,7 @@ use zweidraehte_proto::messages::knx::ApciCode;
 use self::error::{BusError as Error, BusResult as Result};
 use crate::bus::driver::{BusCommand, BusTask, Commands, LinkCredential, SharedAddress, StopCause};
 use crate::bus::group::GroupTelegram;
-use crate::connector::{BusTarget, ConnectorInfo, KnxConnector};
+use crate::connector::{BusMedium, BusTarget, ConnectorInfo, Direction, KnxConnector, Tap, Tapped};
 mod error;
 use crate::security::{SecurityEntry, SecurityStore};
 pub use device::{DeviceConnection, MemorySpace, RestartAck, WriteCheck};
@@ -47,6 +47,7 @@ pub use segment::SegmentRegistration;
 #[must_use = "a builder opens nothing until `connect` or `attach`"]
 pub struct KnxBusBuilder {
     security: SecurityStore,
+    tap: Option<Tap>,
 }
 
 impl std::fmt::Debug for KnxBusBuilder {
@@ -63,14 +64,29 @@ impl KnxBusBuilder {
         self
     }
 
+    /// Give `tap` a copy of each cEMI message that goes over the connection, as
+    /// for a bus monitor. It is called by the task that drives the connection,
+    /// which waits for it.
+    ///
+    /// Messages are as they go to the bus: what is secured is encrypted.
+    /// A connection to a device itself shows them as if a bus was between, and
+    /// not as they are on the network.
+    pub fn with_tap(mut self, tap: impl Fn(Direction, &[u8], Option<BusMedium>) + Send + 'static) -> Self {
+        self.tap = Some(Box::new(tap));
+        self
+    }
+
     /// Open a built-in endpoint.
     pub async fn connect(self, target: &BusTarget) -> Result<KnxBus> {
-        target.open(self.security).await
+        target.open(self).await
     }
 
     /// Run the bus over an already opened custom connector.
     pub fn attach<C: KnxConnector>(self, connector: C, info: ConnectorInfo) -> KnxBus {
-        KnxBus::start(connector, info, self.security)
+        match self.tap {
+            Some(tap) => KnxBus::start(Tapped { connector, medium: info.medium, tap }, info, self.security),
+            None => KnxBus::start(connector, info, self.security),
+        }
     }
 }
 

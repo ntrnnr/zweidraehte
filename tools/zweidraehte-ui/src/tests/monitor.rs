@@ -4,7 +4,7 @@
 use std::path::Path;
 
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
-use zweidraehte_client::{BusError, CaptureMode};
+use zweidraehte_client::{BusError, CaptureMode, Direction};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::monitor::{Event, Frame, Source};
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
@@ -322,7 +322,12 @@ fn the_monitor_draws_in_both_themes() {
         type_property(&mut harness, texts().password, "secret");
         harness.key_press(Key::Enter);
         harness.run();
-        record(&mut harness, [secured_key_write(&TOOL_KEY, 1), secured_key_write(&NEXT_TOOL_KEY, 2)]);
+        let own = [0x2E, 0x00, 0xB0, 0x60, 0x11, 0xFA, 0x11, 0x64, 0x01, 0x03, 0x80];
+        record(&mut harness, [
+            secured_key_write(&TOOL_KEY, 1),
+            secured_key_write(&NEXT_TOOL_KEY, 2),
+            Event::Frame(Frame::own(own, Some(BusMedium::Tp1))),
+        ]);
         click_entry(&mut harness, "10");
         harness.get_by_label(texts().monitor_decrypted).click();
         harness.run();
@@ -892,4 +897,31 @@ fn the_group_addresses_have_their_last_value() {
     harness.get_by_role_and_label(Role::Tab, "house").click();
     harness.run();
     assert!(!row(&harness).ends_with(" Off"), "{}", row(&harness));
+}
+
+/// What an operation does is seen without listening to an interface.
+#[test]
+fn our_own_operations_are_recorded_and_marked() {
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    let traffic = harness.state_mut().monitor_mut().own_traffic();
+    // `A_Restart` to 1.1.100, and its confirmation.
+    let telegram = |code| [code, 0x00, 0xB0, 0x60, 0x11, 0xFA, 0x11, 0x64, 0x01, 0x03, 0x80];
+    let exchange = || {
+        traffic.record(Direction::Sent, &telegram(0x11), Some(BusMedium::Tp1));
+        traffic.record(Direction::Received, &telegram(0x2E), Some(BusMedium::Tp1));
+    };
+
+    exchange();
+    harness.run_steps(3);
+    harness.run();
+    let shown = rows(&harness);
+    assert_eq!(shown.len(), 1, "{shown:?}");
+    assert!(shown[0].contains(&format!("1.1.100 Actuator {} A_Restart", icons::PROGRAM_DEVICE)), "{shown:?}");
+
+    harness.get_by_label("Own operations").click();
+    harness.run();
+    exchange();
+    harness.run_steps(3);
+    harness.run();
+    assert_eq!(rows(&harness).len(), 1);
 }

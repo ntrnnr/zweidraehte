@@ -14,6 +14,11 @@
 //! not poll, such as a hidden window, costs no more memory than the limit.
 //!
 //! Nothing is sent to the bus: a [`CaptureConnection`] cannot.
+//!
+//! What an operation of this program says to a device is not among that, unless
+//! in bus monitor mode: an interface passes on only what is for its client or
+//! for a group (03/06/03, table 13). Therefore the operation puts a copy of it
+//! into the same recording, by way of [`OwnTraffic`].
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -32,11 +37,13 @@ use crate::interface::target_label;
 mod directory;
 mod key_ring;
 mod openings;
+mod own;
 mod recording;
 
 pub use directory::Directory;
 pub use key_ring::KeyRing;
 pub use openings::Openings;
+pub use own::OwnTraffic;
 pub use recording::{Entry, Event, Frame, Recording, Source};
 
 /// How many entries a capture keeps. The oldest go first.
@@ -88,6 +95,7 @@ pub struct Capture {
     recording: Recording,
     /// What the threads recorded since the last poll.
     inbox: Arc<Mutex<Recording>>,
+    records_own: Arc<AtomicBool>,
     run: Option<Run>,
     retry_pause: Duration,
 }
@@ -116,6 +124,7 @@ impl Capture {
         Self {
             recording: Recording::new(limit),
             inbox: Arc::new(Mutex::new(Recording::new(limit))),
+            records_own: Arc::new(AtomicBool::new(true)),
             run: None,
             retry_pause: RETRY_PAUSE,
         }
@@ -191,6 +200,21 @@ impl Capture {
         }
 
         state
+    }
+
+    /// What takes the traffic of this program's own operations into the
+    /// recording, whether an interface is listened to or not.
+    pub fn own_traffic(&self) -> OwnTraffic {
+        OwnTraffic { inbox: self.inbox.clone(), is_recorded: self.records_own.clone() }
+    }
+
+    pub fn records_own(&self) -> bool {
+        self.records_own.load(Ordering::Relaxed)
+    }
+
+    /// Record our own traffic from now on, or no longer.
+    pub fn set_records_own(&mut self, is_recorded: bool) {
+        self.records_own.store(is_recorded, Ordering::Relaxed);
     }
 
     /// What was recorded up to the last [`poll`](Self::poll).

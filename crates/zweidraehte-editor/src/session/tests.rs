@@ -590,3 +590,31 @@ fn a_secured_interface_is_chosen_once_its_credentials_were_entered() {
     let key = InterfaceKey::of(&hall).expect("it has an endpoint");
     assert_eq!(chosen.knowledge.credentials_of(&key).map(|credentials| credentials.user_id), Some(2));
 }
+
+/// Each operation gets the recorder, the queued ones as well.
+#[test]
+fn operations_record_what_they_send_where_the_session_says() {
+    let (_directory, mut session, _bus) = session();
+    let recorded = Rc::new(std::cell::Cell::new(0));
+    let count = Rc::clone(&recorded);
+    session.set_fixture_workers(move |job| {
+        count.set(count.get() + usize::from(job.traffic.is_some()));
+        let (messages, received) = channel();
+        let (answers, _) = unbounded_channel();
+        messages.send(WorkerMessage::Done(Err("there is no bus".into()))).expect("the worker is held");
+
+        Worker { messages: received, answers, stop: Arc::new(AtomicBool::new(false)) }
+    });
+
+    session.enqueue(ask("button", DeviceTask::Info)).expect("the project can be saved");
+    while session.poll_operations() != OperationPoll::Finished {}
+    assert_eq!(recorded.get(), 0, "nobody wants it yet");
+
+    session.record_traffic(crate::monitor::Capture::default().own_traffic());
+    session.enqueue(ask("button", DeviceTask::Info)).expect("the project can be saved");
+    session.enqueue(ask("relay", DeviceTask::Info)).expect("the project can be saved");
+    while session.running().is_some() {
+        session.poll_operations();
+    }
+    assert_eq!(recorded.get(), 2);
+}

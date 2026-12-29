@@ -134,6 +134,8 @@ pub const TEXTS: Texts = Texts {
     monitor_copy_text: "Copy as text",
     monitor_copy_octets: "Copy as hexadecimal",
     last_value: "Last value",
+    monitor_own: "Own operations",
+    monitor_own_help: "Also record what this program exchanges with devices, such as while programming. An interface does not pass that on to others, except in bus monitor mode",
     monitor_stopped: "Stopped",
     monitor_connecting: "Connecting",
     monitor_receiving: "Receiving",

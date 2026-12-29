@@ -3,7 +3,7 @@
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Instant;
 
-use zweidraehte_client::{BusMedium, IndividualAddress, SecuredServices};
+use zweidraehte_client::{BusMedium, Direction, IndividualAddress, KnxBus, SecuredServices};
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder, DisconnectResponseBuilder,
@@ -337,4 +337,58 @@ fn an_interface_is_listened_to_through_what_it_offers() {
     assert!(capture_target(&offering(false, Some(group), false, true), Some(&credentials)).is_none());
 
     assert!(capture_target(&offering(false, None, false, false), None).is_none());
+}
+
+/// What an operation says to a device is not passed on to a second connection,
+/// so it is recorded where it is said.
+#[test]
+fn the_traffic_of_our_own_connection_is_recorded_without_a_capture() {
+    let (target, serving) = serve(vec![Answer::Stay(vec![TELEGRAM.to_vec()])]);
+    let mut capture = capture(10);
+    let traffic = capture.own_traffic();
+
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
+    runtime.block_on(async {
+        let tap = move |direction, cemi: &[u8], medium| traffic.record(direction, cemi, medium);
+        let bus = KnxBus::builder().with_tap(tap).connect(&target).await.expect("the server takes it");
+
+        let deadline = Instant::now() + PATIENCE;
+        while !capture.poll() {
+            assert!(Instant::now() < deadline, "nothing was recorded");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        bus.disconnect().await.expect("the server confirms it");
+    });
+    serving.join().expect("the server saw what it expected");
+
+    let entry = capture.recording().get(0).expect("it is recorded");
+    let Event::Frame(frame) = &entry.event else { panic!("it is a frame") };
+    assert_eq!(*frame, Frame::own(TELEGRAM, Some(BusMedium::Tp1)));
+    assert!(matches!(capture.state(), CaptureState::Stopped));
+}
+
+#[test]
+fn a_request_is_recorded_once_and_only_if_that_is_wanted() {
+    let mut capture = capture(10);
+    let traffic = capture.own_traffic();
+    let exchange = || {
+        for (direction, code) in [
+            (Direction::Sent, 0x11),
+            (Direction::Received, 0x2E),
+            (Direction::Received, 0x29),
+            // Reading a property of the interface has an answer of its own.
+            (Direction::Sent, 0xFC),
+            (Direction::Received, 0xFB),
+        ] {
+            traffic.record(direction, &[code, 0x00], None);
+        }
+    };
+
+    exchange();
+    capture.poll();
+    assert_eq!(described(&capture), ["frame 2E", "frame 29", "frame FC", "frame FB"]);
+
+    capture.set_records_own(false);
+    exchange();
+    assert!(!capture.poll());
 }

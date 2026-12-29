@@ -183,7 +183,9 @@ impl App {
 
         self.recent.remember(RecentProject { devices: editor.project().devices.len(), path });
         let settings = SessionSettings { vocabulary: self.vocabulary.clone(), ..SessionSettings::default() };
-        self.projects.push(Workspace::new(Session::new(editor, settings)));
+        let mut session = Session::new(editor, settings);
+        session.record_traffic(self.monitor.own_traffic());
+        self.projects.push(Workspace::new(session));
         self.page = Page::Project(self.projects.len() - 1);
     }
 

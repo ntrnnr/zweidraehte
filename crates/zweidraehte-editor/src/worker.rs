@@ -35,6 +35,7 @@ use crate::interface::usb::UsbIdentities;
 use crate::interface::{
     Credentials, InterfaceSearch, PinnedInterface, RoutingSelection, SearchPlan, search, target_for,
 };
+use crate::monitor::OwnTraffic;
 
 mod direct;
 mod interface;
@@ -503,6 +504,8 @@ pub struct Job {
     pub knowledge: InterfaceKnowledge,
     pub master_data: Option<PathBuf>,
     pub security: SecurityArgs,
+    /// Where to record what goes over the bus.
+    pub traffic: Option<OwnTraffic>,
 }
 
 /// One connection of a job, and the devices it reaches.
@@ -661,8 +664,10 @@ impl Job {
         Ok(routes)
     }
 
-    /// Run `programming` over `routes`.
+    /// Run `programming` over `routes`. The connections before this only try
+    /// whether there is a way, and are not recorded.
     async fn execute(
+        &self,
         programming: ProjectProgramming,
         routes: Vec<Route>,
         progress: &mut WorkerProgress<'_>,
@@ -670,8 +675,13 @@ impl Job {
         stage(progress.tx, "Connecting to the bus");
 
         let legs = routes.into_iter().map(|route| (route.target, route.devices)).collect();
-        let connect = |target: BusTarget, security| async move {
-            KnxBus::builder().with_security(security).connect(&target).await
+        let connect = |target: BusTarget, security| {
+            let mut builder = KnxBus::builder().with_security(security);
+            if let Some(traffic) = self.traffic.clone() {
+                builder = builder.with_tap(move |direction, cemi, medium| traffic.record(direction, cemi, medium));
+            }
+
+            async move { builder.connect(&target).await }
         };
 
         programming.execute_over(legs, connect, progress).await
@@ -831,7 +841,7 @@ async fn run_task(
 
     let routes = job.routes(&programming, tx, control).await?;
     let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: None, interface: false };
-    let execution = Job::execute(programming, routes, &mut progress).await;
+    let execution = job.execute(programming, routes, &mut progress).await;
 
     let summary = match &execution {
         Ok(report) => device_task_summary(task, device, report),
@@ -1010,7 +1020,7 @@ async fn program(
     // loads its device without a wait.
     let interface = matches!(routes[..], [Route { target: BusTarget::Usb(_), .. }]);
     let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: assignment_serial, interface };
-    let execution = Job::execute(programming, routes, &mut progress).await;
+    let execution = job.execute(programming, routes, &mut progress).await;
     let completed = execution
         .as_ref()
         .map(|report| report.devices.iter().map(|device| device.id.to_string()).collect::<Vec<_>>().join(", "))
@@ -1113,7 +1123,7 @@ async fn unload(
 
     let routes = job.routes(&programming, tx, control).await?;
     let mut progress = WorkerProgress { tx, control: Some(control), stop, serial_number: None, interface: false };
-    let execution = Job::execute(programming, routes, &mut progress).await;
+    let execution = job.execute(programming, routes, &mut progress).await;
 
     Ok(WorkerOutcome {
         summary: format!("Unloaded {} from {device}", scope.label().to_lowercase()),
@@ -1388,6 +1398,7 @@ mod tests {
             knowledge,
             master_data: None,
             security: SecurityArgs::default(),
+            traffic: None,
         };
         let (tx, _messages) = channel();
         let open =
