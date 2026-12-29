@@ -333,6 +333,8 @@ pub struct Texts {
     pub inspect_add: &'static str,
     pub inspect_add_help: &'static str,
     pub inspect_by_number: &'static str,
+    /// For an object that a scan has not got to the end of.
+    pub inspect_not_all: &'static str,
     pub inspect_of_object: fn(u16) -> String,
     pub inspect_undescribed: &'static str,
     pub inspect_read_all: &'static str,

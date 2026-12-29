@@ -2629,6 +2629,31 @@ fn a_device_of_the_project_is_looked_into_which_starts_the_monitor() {
     harness.get_by_label("00FA01020304");
 }
 
+/// They are not strays that the device does not list: nobody asked it yet.
+#[test]
+fn what_the_overview_read_is_under_its_object_before_a_scan() {
+    let mut harness = device_page();
+    press_tab(&mut harness, "Overview");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    press_tab(&mut harness, "Properties");
+    assert_eq!(device_rows(&harness, Role::Row, texts().inspect_by_number), 0);
+    assert!(device_rows(&harness, Role::Row, texts().inspect_not_all) > 1, "each object says so");
+
+    fold_object(&mut harness, 0);
+    assert_eq!(device_rows(&harness, Role::Row, "PID_SERIAL_NUMBER"), 1);
+    assert_eq!(device_rows(&harness, Role::Row, "Obj. 0"), 0, "that can be seen");
+
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_until(&mut harness, |harness| device_rows(harness, Role::Row, texts().inspect_not_all) == 0);
+    wait_for_device(&mut harness);
+    if device_rows(&harness, Role::Row, "PID_SERIAL_NUMBER") == 0 {
+        fold_object(&mut harness, 0);
+    }
+    assert_eq!(device_rows(&harness, Role::Row, "PID_SERIAL_NUMBER"), 1, "it is not there twice");
+    assert_eq!(device_rows(&harness, Role::Row, texts().inspect_by_number), 0);
+}
+
 #[test]
 fn the_tables_of_a_device_are_found_and_marked_in_its_memory() {
     let find = format!("{} Find tables", icons::SEARCH);
@@ -2761,6 +2786,9 @@ fn the_page_for_a_device_can_be_drawn() {
     harness.get_all_by_label("Parameters").last().expect("the list is open").click();
     harness.run_steps(3);
     save_picture(&mut harness, "device-overview");
+    press_tab(&mut harness, "Properties");
+    fold_object(&mut harness, 0);
+    save_picture(&mut harness, "device-before-a-scan");
     press_tab(&mut harness, "Search");
     press_button(&mut harness, &format!("{} Scan addresses", icons::SEARCH));
     wait_for_device(&mut harness);

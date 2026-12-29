@@ -694,7 +694,10 @@ impl DevicePage {
         let known = self.known.get(&device);
         let is_scanned = known.is_some_and(Snapshot::is_scanned);
         let name = match known {
-            Some(known) if !is_scanned && !known.objects.is_empty() => texts().inspect_scan_on,
+            // The overview finds the objects, but nothing of what they list.
+            Some(known) if !is_scanned && known.objects.iter().any(|object| !object.properties.is_empty()) => {
+                texts().inspect_scan_on
+            }
             _ => texts().inspect_scan,
         };
         if ui.add_enabled(can_ask, Button::new(format!("{} {name}", icons::SEARCH))).clicked() {
@@ -834,16 +837,25 @@ impl DevicePage {
                 object: object.index,
                 object_type: object.object_type.value().copied(),
                 index: Some(index),
+                is_apart: false,
+                property,
+            }));
+            rows.extend(found_early(known, object).into_iter().map(|property| ListRow::Property {
+                object: object.index,
+                object_type: object.object_type.value().copied(),
+                index: None,
+                is_apart: false,
                 property,
             }));
         }
-        if known.unlisted().next().is_some() {
+        if apart(known).next().is_some() {
             rows.push(ListRow::ByNumber);
         }
-        rows.extend(known.unlisted().map(|(object, property)| ListRow::Property {
+        rows.extend(apart(known).map(|(object, property)| ListRow::Property {
             object,
             object_type: known.object(object).and_then(|object| object.object_type.value()).copied(),
             index: None,
+            is_apart: true,
             property,
         }));
 
@@ -960,8 +972,12 @@ impl DevicePage {
         // to the row. A heading stands for all of its section.
         let modifiers = ui.input(|input| input.modifiers);
         let section: Vec<Place> = match &rows[clicked] {
-            ListRow::Object(object) => object.properties.iter().map(|it| (object.index, it.id())).collect(),
-            ListRow::ByNumber => known.unlisted().map(|(object, property)| (object, property.id())).collect(),
+            ListRow::Object(object) => {
+                let properties = object.properties.iter().chain(found_early(known, object));
+
+                properties.map(|it| (object.index, it.id())).collect()
+            }
+            ListRow::ByNumber => apart(known).map(|(object, property)| (object, property.id())).collect(),
             ListRow::Property { object, property, .. } => {
                 let place = (*object, property.id());
                 let start = self.anchor.and_then(|anchor| rows.iter().position(|row| row.place() == Some(anchor)));
@@ -1543,13 +1559,15 @@ type Place = (u16, u16);
 /// A row of the list of properties.
 enum ListRow<'a> {
     Object(&'a Object),
-    /// The heading of those that no object lists.
+    /// The heading of those that are not under their object.
     ByNumber,
     Property {
         object: u16,
         object_type: Option<InterfaceObjectType>,
         /// Its place in the object, if the object lists it.
         index: Option<usize>,
+        /// It is not under its object, and has to say which one that is.
+        is_apart: bool,
         property: &'a Property,
     },
 }
@@ -1572,9 +1590,42 @@ impl ListRow<'_> {
 
                 cells
             }
-            Self::Property { object, object_type, index, property } => cells_of(object, object_type, index, property),
+            Self::Property { object, object_type, index, is_apart, property } => {
+                // The place is not known before the object lists it.
+                let place = match index {
+                    Some(index) => index.to_string(),
+                    None if is_apart => (texts().inspect_of_object)(object),
+                    None => String::new(),
+                };
+
+                cells_of(place, object_type, property)
+            }
         }
     }
+}
+
+/// Whether `property` can be shown under `object`, which does not list it (yet).
+/// Once the object was scanned to its end, it is known not to belong there.
+fn is_found_early(object: &Object, property: &Property) -> bool {
+    property.is_described && !object.has_all_properties
+}
+
+/// The properties of `object` that are known before a scan got to them, such as
+/// those of the overview.
+fn found_early<'a>(known: &'a Snapshot, object: &Object) -> Vec<&'a Property> {
+    let of_object =
+        known.unlisted().filter(|(index, property)| *index == object.index && is_found_early(object, property));
+    let mut properties: Vec<_> = of_object.map(|(_, property)| property).collect();
+    properties.sort_by_key(|property| property.id());
+
+    properties
+}
+
+/// The properties that are under no object.
+fn apart(known: &Snapshot) -> impl Iterator<Item = (u16, &Property)> {
+    known
+        .unlisted()
+        .filter(|(index, property)| known.object(*index).is_none_or(|object| !is_found_early(object, property)))
 }
 
 fn heading(object: &Object) -> Cells {
@@ -1587,11 +1638,15 @@ fn heading(object: &Object) -> Cells {
         }
         other => cells[2] = state_of(other),
     }
+    // Else it looks as if there was nothing more.
+    if !object.has_all_properties {
+        cells[3] = texts().inspect_not_all.to_owned();
+    }
 
     cells
 }
 
-fn cells_of(object: u16, object_type: Option<InterfaceObjectType>, index: Option<usize>, property: &Property) -> Cells {
+fn cells_of(place: String, object_type: Option<InterfaceObjectType>, property: &Property) -> Cells {
     let PropertyDescription { property_id, pdt, max_elements, writable, read_level, write_level } =
         property.description;
     let (raw, meaning) = match &property.value {
@@ -1611,8 +1666,7 @@ fn cells_of(object: u16, object_type: Option<InterfaceObjectType>, index: Option
     let described = |text: String| if property.is_described { text } else { String::new() };
 
     [
-        // Without an index of its own it has that of its object.
-        index.map_or_else(|| (texts().inspect_of_object)(object), |index| index.to_string()),
+        place,
         property_id.to_string(),
         pid::name(object_type, property_id).unwrap_or_default().to_owned(),
         match property.data_type().name() {
