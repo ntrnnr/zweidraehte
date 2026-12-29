@@ -1209,7 +1209,7 @@ fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names<'_>) -> Strin
         RowContent::OwnAddress(_) => texts().own_address.to_owned(),
         RowContent::GroupAddress(address) => format!("{address} {}", names.net(address)),
         RowContent::Association { connection, object, unused, .. } if !unused => {
-            format!("{} → {object} {}", address(connection), names.object(object))
+            format!("{} {} {object} {}", address(connection), icons::FORWARD, names.object(object))
         }
         RowContent::Association { object, .. } => format!("{} {object}", texts().unused),
         RowContent::Object { number, .. } | RowContent::ObjectSecurity { number, .. } => {

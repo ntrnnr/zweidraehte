@@ -1336,6 +1336,25 @@ fn a_parameter_is_shown_with_its_octets() {
     harness.get_by_label("Last download: 00h");
 }
 
+/// What stands between the two has to be in the fonts.
+#[test]
+fn an_association_is_shown_with_its_octets() {
+    let project = house(0);
+    let mut plan = dimmer_plan();
+    let association = RowContent::Association { connection: 1, object: 0, sending: true, unused: false };
+    plan.parts[0].tables.push(PlacedTable {
+        kind: TableKind::Associations,
+        range: ImageRange::new(ResourceLocation::standard_memory(0x4010), 3),
+        pointers: Vec::new(),
+        rows: vec![PlacedRow { offset: 1, length: 2, content: association }],
+    });
+
+    let harness = planned_dimmer(&project, "Memory", plan);
+    let text = format!("Association table: 1/0/1 {} 0", icons::FORWARD);
+    let labels = harness.query_all_by_role(Role::Row).filter_map(|row| row.accesskit_node().label());
+    assert_eq!(labels.filter(|label| label.contains(&text)).count(), 1);
+}
+
 /// The memory tab was not opened before, and has to find the plan itself.
 #[test]
 fn a_row_of_a_table_and_a_step_lead_to_their_octets() {
