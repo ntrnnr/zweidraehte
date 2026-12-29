@@ -516,6 +516,7 @@ impl KnxBus {
 // (the detached `JoinHandle` lets it run to completion).
 
 pub(crate) mod access;
+mod by_hand;
 #[cfg(feature = "download")]
 mod couplers;
 mod device;

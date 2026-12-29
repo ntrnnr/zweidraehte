@@ -74,8 +74,11 @@ impl RfMultiFrames {
 /// Convert an internal-format KNX message to a cEMI frame carrying
 /// `additional_info`, the cEMI additional information fields in order.
 pub fn internal_to_cemi_with(internal: &[u8], msg_code: CemiMessageCode, additional_info: &[u8]) -> Vec<u8> {
-    let mut cemi = internal_to_cemi(internal, msg_code);
+    with_additional_info(internal_to_cemi(internal, msg_code), additional_info)
+}
 
+/// Give a cEMI frame that has no additional information yet some.
+pub(crate) fn with_additional_info(mut cemi: Vec<u8>, additional_info: &[u8]) -> Vec<u8> {
     // The plain frame says it has none: message code, length 0, then the
     // frame itself.
     cemi[1] = u8::try_from(additional_info.len()).expect("the additional information fits its length octet");

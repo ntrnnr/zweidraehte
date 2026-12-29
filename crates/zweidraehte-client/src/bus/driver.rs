@@ -27,6 +27,7 @@ use zweidraehte_proto::messages::knx::{
 use zweidraehte_proto::transport::{BasicConnection, ConnectionState, TlAction, TlEvent, TlStyle, process_event};
 use zweidraehte_proto::{dpt::InterfaceObjectType, pid};
 
+use crate::bus::by_hand::{HeldConnections, connected_device};
 use crate::bus::frames;
 use crate::bus::group::GroupTelegram;
 use crate::bus::management::{self, ExtendedProperty, RESPONSE_TIMEOUT, ResponseMatcher};
@@ -120,6 +121,9 @@ pub(crate) enum BusCommand {
     /// Send a frame and resolve as soon as the interface accepted it
     /// (group writes/reads, NM broadcasts without replies).
     SendOnly { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
+    /// Send a cEMI message as the caller put it together. Not sent if nobody
+    /// waits for it any more.
+    SendFrame { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
     /// Protect and send serial-addressed commissioning data as the
     /// (ordinary or system) broadcast the frame is. `key` must be the
     /// credential a preceding sync with the device of `serial` proved
@@ -495,6 +499,8 @@ pub(crate) struct BusTask<C: KnxConnector> {
     /// RF Multi transmit format for subsequent frames. Other interfaces leave this
     /// unset.
     rf_multi: Option<frames::RfMultiFrames>,
+    /// Connections that are not ours to answer in.
+    held: HeldConnections,
 }
 
 impl<C: KnxConnector> BusTask<C> {
@@ -528,6 +534,7 @@ impl<C: KnxConnector> BusTask<C> {
             tl_sync: None,
             unacknowledged_accepted: Vec::new(),
             rf_multi: None,
+            held: HeldConnections::default(),
         }
     }
 
@@ -643,6 +650,13 @@ impl<C: KnxConnector> BusTask<C> {
 
                 let result = self.send_internal(&frame).await;
                 let _ = tx.send(result);
+            }
+
+            BusCommand::SendFrame { frame, tx } => {
+                if !tx.is_closed() {
+                    let result = self.send_by_hand(frame).await;
+                    let _ = tx.send(result);
+                }
             }
 
             BusCommand::SecureBroadcast { frame, serial, key, tx } => {
@@ -768,7 +782,9 @@ impl<C: KnxConnector> BusTask<C> {
             },
 
             BusCommand::TlOpen { dest, force_sync, under, tx } => {
-                if self.tl.state != ConnectionState::Closed {
+                // A device has one connection to us at most. A `T_Connect` does
+                // not start the sequence numbers of an open one again.
+                if self.tl.state != ConnectionState::Closed || self.held.has(dest) {
                     let _ = tx.send(Err(Error::ConnectionBusy));
 
                     return Ok(());
@@ -1308,6 +1324,12 @@ impl<C: KnxConnector> BusTask<C> {
             }
 
             DestinationAddress::Individual(dest) if dest == self.info.assigned_address => {
+                if let Some((_, control)) = connected_device(internal)
+                    && self.held.received(source, control, TL_CONNECTION_TIMEOUT)
+                {
+                    return Ok(());
+                }
+
                 match msg.get_tpci() {
                     Some(Tpci::Disconnect) => {
                         let result =
@@ -2285,6 +2307,54 @@ impl<C: KnxConnector> BusTask<C> {
     // ========================================================================
     // Sending
     // ========================================================================
+
+    /// Send a message that is not from one of our own builders, and change as
+    /// little of it as possible.
+    async fn send_by_hand(&mut self, mut cemi: Vec<u8>) -> Result<()> {
+        match cemi.first().map(|&code| CemiMessageCode::from(code)) {
+            Some(CemiMessageCode::LDataReq) => {}
+            // It has no confirmation (03/06/03 §4.1.7.5).
+            Some(CemiMessageCode::MResetReq) if self.info.local.is_some() => {
+                return self.connector.send_cemi(&cemi).await;
+            }
+            Some(CemiMessageCode::MResetReq) => {
+                return Err(Error::Unsupported("the interface offers no local device management"));
+            }
+            _ => return Err(Error::Unsupported("not a request for the bus or the interface")),
+        }
+
+        let internal = frames::cemi_to_internal(&cemi).map_err(|_| Error::Parse("incomplete L_Data.req"))?;
+        let connected = connected_device(&internal);
+
+        if let Some((device, _)) = connected
+            && self.tl.state != ConnectionState::Closed
+            && self.tl.remote_addr == device
+        {
+            return Err(Error::ConnectionInUse(device));
+        }
+
+        // Behind the message code, the additional information with its length,
+        // and both control octets.
+        let source = 4 + usize::from(cemi[1]);
+        if cemi[source..source + 2] == [0, 0] {
+            cemi[source..source + 2].copy_from_slice(self.info.assigned_address.as_bytes());
+        }
+
+        // Whoever fills in additional information decides how it is sent.
+        if let Some(kind) = self.rf_multi
+            && cemi[1] == 0
+        {
+            cemi = frames::with_additional_info(cemi, &kind.additional_info());
+        }
+
+        self.connector.send_cemi(&cemi).await?;
+
+        if let Some((device, control)) = connected {
+            self.held.sent(device, control, TL_CONNECTION_TIMEOUT);
+        }
+
+        Ok(())
+    }
 
     /// Convert an internal-format frame to cEMI and send it, stamping the
     /// connector's assigned address as the source — API-layer builders use

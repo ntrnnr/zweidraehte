@@ -55,6 +55,11 @@ pub enum BusError {
     #[error("a transport connection is already open (one at a time)")]
     ConnectionBusy,
 
+    /// A telegram of the transport layer that was put together by hand would
+    /// disturb the connection a procedure has.
+    #[error("a connection to {0} is open, which this telegram would disturb")]
+    ConnectionInUse(IndividualAddress),
+
     #[error("another request is already in flight")]
     RequestInFlight,
 

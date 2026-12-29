@@ -148,7 +148,7 @@ impl KnxBus {
         self.write_local_property(DEVICE_OBJECT, 1, PID_RF_DOMAIN_ADDRESS, 1, 1, &domain).await
     }
 
-    async fn local_request(&self, frame: Vec<u8>) -> BusResult<Vec<u8>> {
+    pub(super) async fn local_request(&self, frame: Vec<u8>) -> BusResult<Vec<u8>> {
         driver::request(&self.cmd_tx, |tx| BusCommand::Local { frame, tx }).await?
     }
 }
@@ -224,6 +224,8 @@ mod tests {
             let mut bytes = cemi;
 
             let Ok(request) = bytes.parse::<CemiLocalMgmt<_>>() else {
+                let _ = self.sent.send(cemi.to_vec());
+
                 return Ok(());
             };
 
@@ -304,6 +306,24 @@ mod tests {
         let cemi = frames.recv().await.expect("the group write");
         let internal = frames::cemi_to_internal(&cemi).expect("an L_Data frame");
         assert_eq!(&internal[offsets::MSG_SOURCE_ADDR..offsets::MSG_SOURCE_ADDR + 2], &[0x12, 0x07]);
+    }
+
+    #[tokio::test]
+    async fn requests_by_hand_reach_the_interface() {
+        let (bus, mut frames) = interface(Some(LocalAccess::new(Some([0; 6]), true)));
+
+        // The bus notices the new address, whoever writes it.
+        let write = LocalProperty { object_type: 0, instance: 1, property_id: PID_DEVICE_ADDR, start: 1, count: 1 };
+        bus.send_frame(&write.frame(CemiMessageCode::MPropWriteReq, &[0x07])).await.expect("a confirmed write");
+        assert_eq!(bus.assigned_address(), IndividualAddress::new(1, 1, 7));
+
+        // A refusal is an answer too, and is seen as one by the tap.
+        let missing = LocalProperty { object_type: 0, instance: 1, property_id: 200, start: 1, count: 1 };
+        bus.send_frame(&missing.frame(CemiMessageCode::MPropReadReq, &[])).await.expect("a confirmation");
+
+        let reset = [u8::from(CemiMessageCode::MResetReq)];
+        bus.send_frame(&reset).await.expect("the interface takes it");
+        assert_eq!(frames.recv().await.expect("the reset"), reset);
     }
 
     #[tokio::test]

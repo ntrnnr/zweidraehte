@@ -2841,3 +2841,230 @@ async fn connectionless_tool_key_write_needs_a_secure_session() {
 
     assert!(matches!(error, Error::SecurityMissingKey), "got {error:?}");
 }
+
+// ============================================================================
+// Telegrams put together by hand
+// ============================================================================
+
+/// A control telegram of the transport layer, or one with data, from the client
+/// to `device`.
+fn by_hand(device: IndividualAddress, control: Tpci) -> Vec<u8> {
+    let nobody = IndividualAddress([0, 0]);
+    let telegram = match control {
+        Tpci::DataConnected(_) | Tpci::DataIndividual => frames::build_individual_frame(
+            nobody,
+            device,
+            control,
+            ApciCode::DeviceDescriptorRead,
+            APCI_ONLY_MSG_LEN,
+            |_| {},
+        ),
+        _ => frames::build_transport_frame(nobody, device, control),
+    };
+
+    frames::internal_to_cemi(&telegram, CemiMessageCode::LDataReq)
+}
+
+fn control_of(telegram: &[u8]) -> Option<Tpci> {
+    KnxMessageBuffer::from_buffer(telegram).get_tpci()
+}
+
+/// Nothing goes out in the next second, which is less than any timeout.
+async fn assert_silent(mock: &mut MockBus) {
+    let sent = tokio::time::timeout(Duration::from_secs(1), mock.from_client.recv()).await;
+    assert!(sent.is_err(), "the bus sent {sent:02X?}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_telegram_by_hand_is_sent_as_it_is() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    // Alarm priority, hop count 3 and additional information, to a group
+    // address with a key: none of it is changed.
+    bus.set_group_key(secured_ga(), GROUP_KEY).await.expect("the key is registered");
+    let [high, low] = secured_ga().0;
+    let telegram = [0x11, 0x04, 0x03, 0x02, 0xAA, 0xBB, 0xB8, 0xB0, 0x11, 0x05, high, low, 0x01, 0x00, 0x81];
+    bus.send_frame(&telegram).await.expect("the interface takes it");
+    assert_eq!(mock.from_client.recv().await.expect("a telegram"), telegram);
+
+    // Only the source is filled in where there is none.
+    let mut without_source = telegram;
+    without_source[8..10].fill(0);
+    bus.send_frame(&without_source).await.expect("the interface takes it");
+    let sent = mock.from_client.recv().await.expect("a telegram");
+    assert_eq!(sent[8..10], client_ia().0);
+    assert_eq!((&sent[..8], &sent[10..]), (&telegram[..8], &telegram[10..]));
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_rf_multi_interface_is_told_how_to_send_a_telegram_by_hand() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    bus.set_rf_multi_frames(Some(crate::bus::RfMultiFrames::Slow)).await.expect("the bus runs");
+
+    bus.send_frame(&by_hand(device_ia(), Tpci::Connect)).await.expect("the interface takes it");
+    let sent = mock.from_client.recv().await.expect("a telegram");
+    assert_eq!(sent[1..8], [6, 0x08, 4, 8, 0xFF, 0, 7]);
+    frames::cemi_to_internal(&sent).expect("it is still complete");
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_is_no_request_is_not_sent() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let mut indication = by_hand(device_ia(), Tpci::Connect);
+    indication[0] = CemiMessageCode::LDataInd.into();
+    let complete = by_hand(device_ia(), Tpci::Connect);
+
+    assert!(matches!(bus.send_frame(&indication).await, Err(Error::Unsupported(_))));
+    assert!(matches!(bus.send_frame(&[]).await, Err(Error::Unsupported(_))));
+    assert!(matches!(bus.send_frame(&complete[..complete.len() - 1]).await, Err(Error::Parse(_))));
+    // An interface without local device management.
+    assert!(matches!(bus.send_frame(&[0xF1]).await, Err(Error::Unsupported(_))));
+    assert!(matches!(bus.send_frame(&[0xFC, 0, 0, 1, 57, 0x10, 1]).await, Err(Error::Unsupported(_))));
+
+    assert_silent(&mut mock).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_connection_of_a_tool_is_not_disturbed_by_hand() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let device = tokio::spawn(async move {
+        let connect = mock.recv().await;
+        mock.confirm(&connect);
+        mock
+    });
+    let connection = bus.connect_device(device_ia()).await.expect("the connection opens");
+    let mut mock = device.await.expect("mock completes");
+
+    for control in [Tpci::Connect, Tpci::Disconnect, Tpci::Ack(0), Tpci::Nack(0), Tpci::DataConnected(0)] {
+        let refused = bus.send_frame(&by_hand(device_ia(), control)).await;
+        assert!(matches!(refused, Err(Error::ConnectionInUse(device)) if device == device_ia()), "{control:?}");
+    }
+
+    // Without a connection, and to other devices, everything passes.
+    let other = IndividualAddress::new(1, 1, 43);
+    for (device, control) in [(device_ia(), Tpci::DataIndividual), (other, Tpci::Connect), (other, Tpci::Ack(0))] {
+        bus.send_frame(&by_hand(device, control)).await.expect("the interface takes it");
+        assert_eq!(control_of(&mock.recv().await), Some(control));
+    }
+
+    drop(connection);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_bus_leaves_a_connection_by_hand_alone() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    // The bus refuses a device that connects.
+    let connect = frames::build_transport_frame(device_ia(), client_ia(), Tpci::Connect);
+    mock.indicate(&connect);
+    assert_eq!(control_of(&mock.recv().await), Some(Tpci::Disconnect));
+
+    // But not one that the user has a connection with.
+    bus.send_frame(&by_hand(device_ia(), Tpci::Connect)).await.expect("the interface takes it");
+    mock.recv().await;
+    mock.indicate(&connect);
+    assert_silent(&mut mock).await;
+
+    // Nor does it answer its data while it connects to another device.
+    let bus = Arc::new(bus);
+    let opening = tokio::spawn({
+        let bus = Arc::clone(&bus);
+        async move { bus.connect_device(IndividualAddress::new(1, 1, 43)).await.map(drop) }
+    });
+    let request = mock.recv().await;
+    assert_eq!(control_of(&request), Some(Tpci::Connect));
+    let data = frames::build_individual_frame(
+        device_ia(),
+        client_ia(),
+        Tpci::DataConnected(0),
+        ApciCode::DeviceDescriptorRead,
+        APCI_ONLY_MSG_LEN,
+        |_| {},
+    );
+    mock.indicate(&data);
+    assert_silent(&mut mock).await;
+    mock.confirm(&request);
+    opening.await.expect("the task ends").expect("the other device is connected");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_tool_waits_for_a_connection_by_hand_to_end() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+    let connect = by_hand(device_ia(), Tpci::Connect);
+
+    let is_busy = async || match tokio::time::timeout(Duration::from_millis(10), bus.connect_device(device_ia())).await
+    {
+        Ok(Err(Error::ConnectionBusy)) => true,
+        // Nobody answers, so it is still connecting.
+        Err(_) => false,
+        Ok(other) => panic!("neither busy nor connecting: {:?}", other.map(drop)),
+    };
+
+    bus.send_frame(&connect).await.expect("the interface takes it");
+    assert!(is_busy().await);
+
+    // Each telegram of the connection keeps it for 6 s more.
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    bus.send_frame(&by_hand(device_ia(), Tpci::Ack(0))).await.expect("the interface takes it");
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    bus_ack(&mock, 0);
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(is_busy().await);
+
+    // Then the device has closed it, if it was there at all.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(!is_busy().await);
+
+    while mock.from_client.try_recv().is_ok() {}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_connection_by_hand_ends_when_one_side_disconnects() {
+    for is_by_device in [false, true] {
+        let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+        bus.send_frame(&by_hand(device_ia(), Tpci::Connect)).await.expect("the interface takes it");
+        mock.recv().await;
+
+        if is_by_device {
+            mock.indicate(&frames::build_transport_frame(device_ia(), client_ia(), Tpci::Disconnect));
+            // The bus has to have read it.
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        } else {
+            bus.send_frame(&by_hand(device_ia(), Tpci::Disconnect)).await.expect("the interface takes it");
+            mock.recv().await;
+        }
+
+        let device = tokio::spawn(async move {
+            let connect = mock.recv().await;
+            mock.confirm(&connect);
+            mock
+        });
+        bus.connect_device(device_ia()).await.expect("the tool can connect");
+        device.await.expect("mock completes");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_telegram_that_nobody_waits_for_is_not_sent() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    // A scan is under way, which nothing can go between.
+    let scan = async {
+        bus.network_management()
+            .read_programming_mode_devices(Duration::from_secs(3), crate::BroadcastForm::Ordinary)
+            .await
+    };
+    let telegram = by_hand(device_ia(), Tpci::DataIndividual);
+    let cancelled = async {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let sending = tokio::time::timeout(Duration::from_secs(1), bus.send_frame(&telegram)).await;
+        assert!(sending.is_err(), "it waits for the scan");
+    };
+    let (scanned, ()) = tokio::join!(scan, cancelled);
+    scanned.expect("the scan ends");
+
+    mock.recv().await;
+    assert_silent(&mut mock).await;
+}
