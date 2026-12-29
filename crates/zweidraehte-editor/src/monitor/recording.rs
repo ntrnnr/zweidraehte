@@ -127,6 +127,10 @@ impl Recording {
         self.entries.iter()
     }
 
+    pub(super) fn limit(&self) -> usize {
+        self.limit
+    }
+
     pub(super) fn push(&mut self, entry: Entry) {
         if self.entries.len() == self.limit {
             self.entries.pop_front();

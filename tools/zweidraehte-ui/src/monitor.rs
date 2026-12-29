@@ -17,6 +17,7 @@
 //! TODO: A tab that can be dragged out into a window.
 
 mod fields;
+mod files;
 mod filter;
 mod keys;
 mod last_values;
@@ -40,6 +41,7 @@ use crate::language::texts;
 use crate::navigation::Item;
 use crate::theme::Palette;
 use fields::Fields;
+use files::MonitorFiles;
 use filter::Filter;
 use keys::MonitorKeys;
 use last_values::LastValues;
@@ -70,6 +72,7 @@ pub struct Monitor {
 
     names: Names,
     keys: MonitorKeys,
+    files: MonitorFiles,
     capture: Capture,
     /// It was stopped for an operation, and goes on after that.
     is_paused: bool,
@@ -117,6 +120,9 @@ impl Monitor {
     /// Take what was recorded. This is called with every frame of the window.
     pub fn poll(&mut self) {
         self.capture.poll();
+        if self.files.take(&mut self.capture) {
+            self.start_anew();
+        }
 
         let was_drawn = std::mem::take(&mut self.was_drawn);
         self.is_in_sight.store(was_drawn, Ordering::Relaxed);
@@ -155,6 +161,18 @@ impl Monitor {
     #[cfg(test)]
     pub fn add_keyring(&mut self, file: &Path) {
         self.keys.ask_for_password(file.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn open(&mut self, file: &Path) {
+        if self.files.open(&mut self.capture, file) {
+            self.start_anew();
+        }
+    }
+
+    #[cfg(test)]
+    pub fn save(&mut self, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
+        self.files.save(&self.capture, file.to_owned(), format);
     }
 
     /// What was last sent to `group`, in the terms of the project that is in
@@ -298,6 +316,7 @@ impl Monitor {
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.panel).inner_margin(8);
         Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, view, interfaces));
+        self.files.show_outcome(ui);
         // They are looked at again only when there is something to open.
         if !self.capture.recording().is_empty() {
             self.keys.show_problem(ui);
@@ -442,10 +461,10 @@ impl Monitor {
             let clear = Button::new(format!("{} {}", icons::DELETE, texts().monitor_clear));
             if ui.add_enabled(!self.capture.recording().is_empty(), clear).clicked() {
                 self.capture.clear();
-                self.openings.restart();
-                self.last_values.clear();
-                self.clears += 1;
+                self.start_anew();
             }
+
+            self.files.show_menu(ui, can_choose, !self.capture.recording().is_empty());
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
@@ -465,6 +484,13 @@ impl Monitor {
             let count = (texts().monitor_count)(recording.len(), recording.dropped());
             ui.add(Label::new(RichText::new(format!("{state} · {count}")).color(palette.text_weak)).extend());
         });
+    }
+
+    /// The recording has other entries under the same numbers.
+    fn start_anew(&mut self) {
+        self.openings.restart();
+        self.last_values.clear();
+        self.clears += 1;
     }
 
     /// What is to be known before a start, or about how the last one went.

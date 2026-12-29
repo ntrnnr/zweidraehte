@@ -20,6 +20,7 @@
 //! for a group (03/06/03, table 13). Therefore the operation puts a copy of it
 //! into the same recording, by way of [`OwnTraffic`].
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -35,12 +36,14 @@ use zweidraehte_client::{
 use crate::interface::target_label;
 
 mod directory;
+mod files;
 mod key_ring;
 mod openings;
 mod own;
 mod recording;
 
 pub use directory::Directory;
+pub use files::{CaptureFileError, CaptureFormat};
 pub use key_ring::KeyRing;
 pub use openings::Openings;
 pub use own::OwnTraffic;
@@ -251,6 +254,17 @@ impl Capture {
     #[cfg(any(test, feature = "test-fixtures"))]
     pub fn record(&self, event: Event) {
         lock(&self.inbox).push(Entry { time: SystemTime::UNIX_EPOCH, event });
+    }
+
+    /// Replace what was recorded by the telegram log in `file`. Returns how many
+    /// of its telegrams are in a format that cannot be read. A log that is too
+    /// long loses its beginning, as a recording does.
+    pub fn open(&mut self, file: &Path) -> Result<usize, CaptureFileError> {
+        let opened = files::open(file, self.recording.limit())?;
+        lock(&self.inbox).clear();
+        self.recording = opened.recording;
+
+        Ok(opened.skipped)
     }
 
     /// Forget what was recorded. A capture that runs goes on.

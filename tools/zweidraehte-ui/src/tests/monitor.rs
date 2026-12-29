@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, Direction};
 use zweidraehte_editor::keys::EditableKey;
-use zweidraehte_editor::monitor::{Event, Frame, Source};
+use zweidraehte_editor::monitor::{CaptureFormat, Event, Frame, Source};
 use zweidraehte_editor::worker::{ProgrammingOperation, WorkerMessage};
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
 use zweidraehte_proto::crypto::ccm;
@@ -928,6 +928,75 @@ fn our_own_operations_are_recorded_and_marked() {
     harness.run_steps(3);
     harness.run();
     assert_eq!(rows(&harness).len(), 1);
+}
+
+// ================================================================================
+// Files
+// ================================================================================
+
+#[test]
+fn a_saved_recording_is_opened_in_place_of_another_and_without_what_was_decrypted() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = directory.path().join("house.xml");
+
+    let (_project, mut harness) = monitor_with_house(Theme::Light);
+    let keys = tempfile::tempdir().expect("a temporary directory can be made");
+    harness.state_mut().monitor_mut().add_keyring(&keyring(&keys));
+    harness.run();
+    type_property(&mut harness, texts().password, "secret");
+    harness.key_press(Key::Enter);
+    harness.run();
+    let mut source = Source::new("Line", CaptureMode::Telegrams);
+    source.medium = Some(BusMedium::Tp1);
+    record(&mut harness, [Event::Connected(source), switch(1), secured_key_write(&TOOL_KEY, 1)]);
+    assert!(rows(&harness).iter().any(|row| row.contains("Key_Write")), "it is decrypted");
+    let shown = rows(&harness);
+    harness.state_mut().monitor_mut().save(&file, CaptureFormat::Log);
+
+    let log = fs::read_to_string(&file).expect("it was saved");
+    assert!(log.contains("2900BCE011050A03010081") && !log.contains(&ACCESS_KEY.replace(' ', "")));
+
+    record(&mut harness, [switch(0)]);
+    assert_ne!(rows(&harness), shown);
+    harness.state_mut().monitor_mut().open(&file);
+    harness.run();
+    assert_eq!(rows(&harness), shown, "it is decrypted again");
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_file_menu_draws_in_both_languages() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+
+    for (language, name) in [(Language::English, "english"), (Language::German, "german")] {
+        let mut harness = monitor(Theme::Light, [switch(1)]);
+        set_language(language);
+        harness.state_mut().monitor_mut().open(Path::new("/nowhere/house.xml"));
+        harness.run();
+        harness.get_by_label_contains(texts().monitor_file).click();
+        harness.run();
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-file-{name}.png"))).expect("the directory can be written to");
+        set_language(Language::English);
+    }
+}
+
+#[test]
+fn a_file_that_is_no_recording_leaves_the_one_there_is() {
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = directory.path().join("other.xml");
+    fs::write(&file, "<project/>").expect("the directory can be written to");
+
+    let mut harness = monitor(Theme::Light, [switch(1)]);
+    let shown = rows(&harness);
+    harness.state_mut().monitor_mut().open(&file);
+    harness.run();
+    harness.get_by_label_contains("The recording was not opened: This is not a KNX telegram log");
+    assert_eq!(rows(&harness), shown);
+
+    harness.get_by_label("OK").click();
+    harness.run();
+    assert!(harness.query_by_label_contains("The recording was not opened").is_none());
 }
 
 // ================================================================================
