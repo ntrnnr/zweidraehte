@@ -10097,6 +10097,7 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "csv",
  "eframe",
  "egui-phosphor",
  "egui_extras",

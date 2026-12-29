@@ -2377,8 +2377,17 @@ fn the_page_for_the_keys_lists_all_that_a_keyring_file_has() {
     // The file has the last number that was seen.
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 00FA12345678 •••••••••••• 4712"), 1);
 
+    let list = directory.path().join("list.csv");
+    let written = |harness: &mut Harness<'_, App>| {
+        harness.state_mut().monitor_mut().save_keys(&list);
+
+        fs::read_to_string(&list).expect("it was written")
+    };
+
     press_tab(&mut harness, texts().group_addresses);
     assert_eq!(device_rows(&harness, Role::Row, "1/2/3 Yes ••••••••••••"), 1);
+    let group_key = "CD".repeat(16);
+    assert_eq!(written(&mut harness), format!("Address,Name,Secured,Key,State\n1/2/3,,Yes,{group_key},\n"));
 
     // Nothing says a password but the button that shows it.
     press_tab(&mut harness, texts().ip_security);
@@ -2386,6 +2395,7 @@ fn the_page_for_the_keys_lists_all_that_a_keyring_file_has() {
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Commissioning password ••••••••••••"), 1);
     press_button(&mut harness, &format!("{} {}", icons::REVEAL, texts().monitor_show_keys));
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Commissioning password a password"), 1);
+    assert!(written(&mut harness).contains("\n1.1.100,,Commissioning password,a password\n"));
 }
 
 /// The project does it, but stays where it is.
@@ -2414,16 +2424,56 @@ fn the_keys_of_a_project_are_exported_and_imported_from_their_page() {
 #[test]
 fn the_keys_of_a_project_with_unsaved_edits_are_not_exported() {
     let (_project, mut harness) = monitor_with_two_keys();
-    let export = format!("{} Export", icons::EXPORT);
     harness.state_mut().editor_mut().set_language(Some("de-DE")).expect("the language can be set");
     harness.run_steps(3);
-    press_button(&mut harness, &export);
+    open_export_menu(&mut harness);
+    press_button(&mut harness, texts().keyring);
     harness.get_by_label("The project must be saved first.");
 
     // Without a project there is nothing to export.
     let mut harness = monitor(Theme::Light, []);
     open_page(&mut harness, Page::Keyring);
-    assert!(is_disabled(&harness, &export));
+    open_export_menu(&mut harness);
+    assert!(is_disabled(&harness, texts().keyring));
+    assert!(is_disabled(&harness, texts().keyring_as_csv), "there is no key either");
+}
+
+fn open_export_menu(harness: &mut Harness<'_, App>) {
+    press_button(harness, &format!("{} Export  {}", icons::EXPORT, icons::COLLAPSE));
+}
+
+/// Each row has to stand for itself in a spreadsheet, also one of a replaced
+/// key.
+#[test]
+fn the_list_of_keys_is_written_for_a_spreadsheet() {
+    let (project, mut harness) = monitor_with_two_keys();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().replace_key(&key, &"33".repeat(16)).expect("the key can be stored");
+    harness.run_steps(5);
+    open_export_menu(&mut harness);
+    assert!(!is_disabled(&harness, texts().keyring_as_csv));
+
+    let file = project.path.with_file_name("keys.csv");
+    harness.state_mut().monitor_mut().save_keys(&file);
+    harness.run_steps(3);
+    harness.get_by_label_contains("Keys exported to");
+
+    let written = fs::read_to_string(&file).expect("it was written");
+    let [button, new, old] = ["22", "33", "11"].map(|octet| octet.repeat(16));
+    let expected = format!(
+        "Address,Name,Serial number,Tool key,FDSK,Next number,State\n\
+         1.1.9,Hall button,,{button},,,\n\
+         1.1.100,Actuator,,{new},,,\n\
+         1.1.100,Actuator,,{old},,,replaced\n"
+    );
+    assert_eq!(written, expected);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let mode = fs::metadata(&file).expect("it is there").permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "nobody else reads it");
+    }
 }
 
 /// The old key is needed for a device that was not programmed since.
@@ -2817,6 +2867,8 @@ fn the_page_for_a_device_can_be_drawn() {
     click_property(&mut harness, "1.1.100 Actuator");
     assert!(!is_disabled(&harness, &format!("{} Synchronize selected", icons::RELOAD)));
     save_picture(&mut harness, "keyring");
+    open_export_menu(&mut harness);
+    save_picture(&mut harness, "keyring-export");
 }
 
 fn save_picture(harness: &mut Harness<'_, App>, name: &str) {

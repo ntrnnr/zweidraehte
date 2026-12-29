@@ -11,16 +11,19 @@ use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{Align, Button, Frame, Label, Layout, Margin, Panel, RichText, Sense, Ui, WidgetInfo, accesskit};
 use egui_extras::{Column as TableColumn, TableBuilder};
+use rfd::AsyncFileDialog;
 use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::{KeyKind, KnownKey};
-use zweidraehte_editor::Session;
+use zweidraehte_editor::keyring::write_secrets;
 use zweidraehte_editor::monitor::{
     InspectedDevice, IpCredentialKind, ListedDevice, SequenceBehind, StoredSequences, SynchronizedSequences,
 };
+use zweidraehte_editor::{Session, error_message};
 
 use super::device::DevicePage;
 use super::protection::Protection;
 use super::synchronization::Outcome;
+use crate::files::FilePicker;
 use crate::home::project_name;
 use crate::icons;
 use crate::language::texts;
@@ -50,6 +53,9 @@ pub struct KeyringPage {
     numbers: Numbers,
     /// What came of the last import or export.
     message: Option<Message>,
+    /// What goes to the file that is being chosen. The list can be another one
+    /// by the time that it has a name.
+    exports: FilePicker<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -158,6 +164,29 @@ impl KeyringPage {
     /// Take the sequence numbers from `project`, if there are other ones.
     pub fn know(&mut self, project: Option<&Session>) {
         self.numbers.follow(project);
+    }
+
+    /// Write a list to the file that was chosen for it, also after the page was
+    /// closed.
+    pub fn poll(&mut self) {
+        if let Some((contents, files)) = self.exports.take()
+            && let Some(file) = files.into_iter().next()
+        {
+            self.save(&contents, &file);
+        }
+    }
+
+    fn save(&mut self, contents: &[u8], file: &Path) {
+        self.message = Some(match write_secrets(file, contents) {
+            Ok(()) => Message::Notice((texts().exported_to)(&file.display().to_string())),
+            Err(error) => Message::Problem(error_message(&error)),
+        });
+    }
+
+    /// Write the list to `file`, as if that had been chosen.
+    #[cfg(test)]
+    pub fn save_list(&mut self, protection: Protection<'_>, file: &Path) {
+        self.save(&self.list(protection), file);
     }
 
     pub fn tell(&mut self, message: Message) {
@@ -271,16 +300,26 @@ impl KeyringPage {
         }
 
         let name = project.map(project_name).unwrap_or_default();
-        for (does, icon, text, help) in [
-            (KeyringUse::Import, icons::IMPORT, texts().import, (texts().keyring_import_help)(&name)),
-            (KeyringUse::Export, icons::EXPORT, texts().export, (texts().keyring_export_help)(&name)),
-        ] {
-            let button = ui.add_enabled(project.is_some(), Button::new(format!("{icon} {text}")));
-            let button = button.on_hover_text(help).on_disabled_hover_text(texts().keyring_needs_project);
-            if button.clicked() {
-                action = Some(KeyringAction::Exchange(does));
-            }
+        let import = Button::new(format!("{} {}", icons::IMPORT, texts().import));
+        let import = ui.add_enabled(project.is_some(), import).on_hover_text((texts().keyring_import_help)(&name));
+        if import.on_disabled_hover_text(texts().keyring_needs_project).clicked() {
+            action = Some(KeyringAction::Exchange(KeyringUse::Import));
         }
+
+        let label = format!("{} {}  {}", icons::EXPORT, texts().export, icons::COLLAPSE);
+        ui.menu_button(label, |ui| {
+            let keyring = ui.add_enabled(project.is_some(), Button::new(texts().keyring));
+            let keyring = keyring.on_hover_text((texts().keyring_export_help)(&name));
+            if keyring.on_disabled_hover_text(texts().keyring_needs_project).clicked() {
+                action = Some(KeyringAction::Exchange(KeyringUse::Export));
+            }
+
+            let list = ui.add_enabled(self.has_list(protection), Button::new(texts().keyring_as_csv));
+            if list.on_hover_text(texts().keyring_as_csv_help).clicked() {
+                self.ask_for_name(ui, protection);
+            }
+        });
+
         let (icon, name) = if self.shows_keys {
             (icons::HIDE, texts().monitor_hide_keys)
         } else {
@@ -333,25 +372,113 @@ impl KeyringPage {
         action
     }
 
+    fn has_list(&self, protection: Protection<'_>) -> bool {
+        match self.tab {
+            Tab::Devices => protection.keys.devices().into_iter().next().is_some(),
+            Tab::Groups => protection.keys.groups().next().is_some(),
+            Tab::Ip => !protection.keys.ip_credentials().is_empty(),
+        }
+    }
+
+    fn ask_for_name(&mut self, ui: &Ui, protection: Protection<'_>) {
+        let name = match self.tab {
+            Tab::Devices => texts().devices,
+            Tab::Groups => texts().group_addresses,
+            Tab::Ip => texts().ip_security,
+        };
+        let dialog = AsyncFileDialog::new()
+            .set_title(texts().keyring_as_csv)
+            .add_filter("CSV", &["csv"])
+            .set_file_name(format!("{name}.csv"))
+            .save_file();
+
+        self.exports.show(ui.ctx(), self.list(protection), dialog);
+    }
+
+    /// The list that is shown, for a spreadsheet. The keys are in it, hidden or
+    /// not. Other than on screen each row says what it is for, so that they can
+    /// be sorted. What came of synchronizing is left out.
+    fn list(&self, protection: Protection<'_>) -> Vec<u8> {
+        let mut records = Vec::new();
+        let state = |is_replaced| if is_replaced { texts().key_replaced } else { "" }.to_owned();
+        let name_of = |device| protection.names.device_name(device).unwrap_or_default().to_string();
+        let digits = |key: Option<&KnownKey<'_>>| key.map(|key| hexadecimal(key.key)).unwrap_or_default();
+
+        match self.tab {
+            Tab::Devices => {
+                let titles = texts().keyring_devices;
+                records.push(owned(&[&titles[..titles.len() - 1], &[texts().key_state]].concat()));
+
+                for device in protection.keys.devices() {
+                    let next = self.numbers.of(&device).map(|next| next.to_string()).unwrap_or_default();
+
+                    for [tool_key, fdsk] in key_rows(&device) {
+                        records.push(vec![
+                            device.address.map(|address| address.to_string()).unwrap_or_default(),
+                            device.address.map(name_of).unwrap_or_default(),
+                            device.serial.map(|serial| hexadecimal(&serial)).unwrap_or_default(),
+                            digits(tool_key),
+                            digits(fdsk),
+                            next.clone(),
+                            state(is_replaced([tool_key, fdsk])),
+                        ]);
+                    }
+                }
+            }
+            Tab::Groups => {
+                records.push(owned(&[&texts().keyring_groups[..], &[texts().key_state]].concat()));
+
+                for group in protection.keys.groups() {
+                    let name = protection.names.group_name(group.address).unwrap_or_default().to_string();
+                    let is_secured = if group.is_secured { texts().yes } else { texts().no };
+                    // One without a key is in the list, too.
+                    let keys: Vec<_> =
+                        if group.keys.is_empty() { vec![None] } else { group.keys.iter().map(Some).collect() };
+
+                    records.extend(keys.into_iter().map(|key| {
+                        let is_replaced = key.is_some_and(|key| key.name.is_replaced);
+
+                        vec![
+                            group.address.to_string(),
+                            name.clone(),
+                            is_secured.to_owned(),
+                            digits(key),
+                            state(is_replaced),
+                        ]
+                    }));
+                }
+            }
+            Tab::Ip => {
+                records.push(owned(&texts().keyring_ip));
+
+                records.extend(protection.keys.ip_credentials().iter().map(|credential| {
+                    vec![
+                        credential.device.map(|device| device.to_string()).unwrap_or_default(),
+                        credential.device.map(name_of).unwrap_or_default(),
+                        kind_of(credential.kind),
+                        credential.text.as_str().unwrap_or_default().to_owned(),
+                    ]
+                }));
+            }
+        }
+
+        let mut writer = csv::Writer::from_writer(Vec::new());
+        for record in records {
+            writer.write_record(record).expect("the records are of one length, and memory takes them");
+        }
+
+        writer.into_inner().expect("memory takes it")
+    }
+
     fn devices(&self, protection: Protection<'_>, asker: &DevicePage) -> Vec<Row> {
         let mut rows = Vec::new();
 
         for device in protection.keys.devices() {
             let is_selected = device.address.is_some_and(|address| self.selected.contains(&address));
             let is_asked = device.address.is_some() && device.address == asker.synchronizing();
-            let mut tool_keys = device.keys.iter().filter(|key| key.name.kind == KeyKind::ToolKey);
-            let mut fdsks = device.keys.iter().filter(|key| key.name.kind == KeyKind::Fdsk);
-            let mut is_first = true;
 
-            // The present keys, and a row for each that was replaced or that
-            // another file says.
-            loop {
-                let (tool_key, fdsk) = (tool_keys.next(), fdsks.next());
-                if !is_first && tool_key.is_none() && fdsk.is_none() {
-                    break;
-                }
-
-                let keys = [tool_key, fdsk];
+            for (index, keys) in key_rows(&device).into_iter().enumerate() {
+                let is_first = index == 0;
                 let mut cells = if is_first {
                     let address = device.address.map(|address| address.to_string()).unwrap_or_default();
                     let name = device.address.and_then(|address| protection.names.device_name(address));
@@ -359,8 +486,7 @@ impl KeyringPage {
 
                     vec![Cell::plain(address), Cell::plain(name.unwrap_or_default()), Cell::plain(serial)]
                 } else {
-                    let is_replaced = keys.iter().flatten().all(|key| key.name.is_replaced);
-                    let note = if is_replaced { texts().key_replaced } else { "" };
+                    let note = if is_replaced(keys) { texts().key_replaced } else { "" };
 
                     vec![Cell::default(), Cell { text: note.to_owned(), look: Look::Weak }, Cell::default()]
                 };
@@ -377,7 +503,6 @@ impl KeyringPage {
                     is_selected,
                     secrets: keys.into_iter().flatten().map(named).collect(),
                 });
-                is_first = false;
             }
         }
 
@@ -495,6 +620,30 @@ impl Cell {
     }
 }
 
+/// The tool key and the FDSK of `device`, first the present ones, and then each
+/// that was replaced or that another file says. There is always a first row.
+fn key_rows<'a>(device: &'a ListedDevice<'_>) -> Vec<[Option<&'a KnownKey<'a>>; 2]> {
+    let of_kind = |kind| device.keys.iter().filter(move |key| key.name.kind == kind);
+    let (mut tool_keys, mut fdsks) = (of_kind(KeyKind::ToolKey), of_kind(KeyKind::Fdsk));
+
+    let mut rows = vec![[tool_keys.next(), fdsks.next()]];
+    loop {
+        let row = [tool_keys.next(), fdsks.next()];
+        if row.iter().all(Option::is_none) {
+            return rows;
+        }
+        rows.push(row);
+    }
+}
+
+fn is_replaced(keys: [Option<&KnownKey<'_>>; 2]) -> bool {
+    keys.iter().any(Option::is_some) && keys.iter().flatten().all(|key| key.name.is_replaced)
+}
+
+fn owned(titles: &[&str]) -> Vec<String> {
+    titles.iter().map(|title| (*title).to_owned()).collect()
+}
+
 fn hexadecimal(octets: &[u8]) -> String {
     octets.iter().map(|octet| format!("{octet:02X}")).collect()
 }
@@ -570,15 +719,19 @@ fn groups(protection: Protection<'_>) -> Vec<Row> {
     rows
 }
 
+fn kind_of(kind: IpCredentialKind) -> String {
+    match kind {
+        IpCredentialKind::BackboneKey => texts().backbone_key.to_owned(),
+        IpCredentialKind::AuthenticationCode => texts().authentication_code.to_owned(),
+        IpCredentialKind::ManagementPassword => texts().management_password.to_owned(),
+        IpCredentialKind::TunnelPassword { user, tunnel } => (texts().tunnel_password)(user, tunnel),
+        _ => String::new(),
+    }
+}
+
 fn credentials(protection: Protection<'_>) -> Vec<Row> {
     let row = |credential: &zweidraehte_editor::monitor::IpCredential| {
-        let kind = match credential.kind {
-            IpCredentialKind::BackboneKey => texts().backbone_key.to_owned(),
-            IpCredentialKind::AuthenticationCode => texts().authentication_code.to_owned(),
-            IpCredentialKind::ManagementPassword => texts().management_password.to_owned(),
-            IpCredentialKind::TunnelPassword { user, tunnel } => (texts().tunnel_password)(user, tunnel),
-            _ => String::new(),
-        };
+        let kind = kind_of(credential.kind);
         let name = credential.device.and_then(|device| protection.names.device_name(device));
         let secret = credential.text.as_str().unwrap_or_default().to_owned();
 

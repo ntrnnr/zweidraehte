@@ -50,12 +50,22 @@ impl ProjectEditor {
         let export = KeyringExport::new(name, created_by, time::OffsetDateTime::now_utc());
         let keyring = build_project_keyring(store.authored(), state, keys, export)?.to_xml(password)?;
 
-        write_private(file, keyring.as_bytes()).map_err(|source| Error::Write { path: file.to_owned(), source })
+        write_secrets(file, keyring.as_bytes())
     }
 
     fn check_is_saved(&self) -> Result<()> {
         if self.has_unsaved_edits() { Err(Error::UnsavedEdits) } else { Ok(()) }
     }
+}
+
+/// Write `contents`, which have keys or passwords in them, to a `file` that only
+/// its owner may read. A file that is there is replaced.
+///
+/// # Errors
+///
+/// The file cannot be written. One that was there is as it was.
+pub fn write_secrets(file: &Path, contents: &[u8]) -> Result<()> {
+    write_private(file, contents).map_err(|source| Error::Write { path: file.to_owned(), source })
 }
 
 /// Write a file that only its owner may read. It is complete before it takes

@@ -262,6 +262,7 @@ impl Monitor {
         if let Some(wanted) = self.device.go_on() {
             self.ask_device(wanted);
         }
+        self.keyring.poll();
         if self.files.take(&mut self.capture) {
             self.start_anew();
         }
@@ -315,6 +316,13 @@ impl Monitor {
     #[cfg(test)]
     pub fn add_keyring(&mut self, file: &Path) {
         self.keys.ask_for_password(file.to_owned());
+    }
+
+    #[cfg(test)]
+    pub fn save_keys(&mut self, file: &Path) {
+        let protection = Protection { names: &self.names, keys: self.keys.ring() };
+
+        self.keyring.save_list(protection, file);
     }
 
     #[cfg(test)]

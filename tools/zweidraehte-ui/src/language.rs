@@ -407,6 +407,10 @@ pub struct Texts {
     pub keyring_import_help: fn(&str) -> String,
     pub keyring_export_help: fn(&str) -> String,
     pub keyring_needs_project: &'static str,
+    pub keyring_as_csv: &'static str,
+    pub keyring_as_csv_help: &'static str,
+    /// The column that has [`key_replaced`](Self::key_replaced) in it.
+    pub key_state: &'static str,
     pub our_next_number: fn(u64) -> String,
     /// The number before and after.
     pub ours_raised: fn(&str) -> String,
