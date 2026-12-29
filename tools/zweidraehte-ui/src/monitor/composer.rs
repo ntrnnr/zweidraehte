@@ -386,7 +386,7 @@ impl Composer {
 
 const ANY_LENGTH: Lengths = Lengths::Between(1, LONGEST_MESSAGE);
 
-fn read_octets(text: &str) -> Result<Vec<u8>, String> {
+pub(super) fn read_octets(text: &str) -> Result<Vec<u8>, String> {
     if text.trim().is_empty() {
         return Err(String::new());
     }
@@ -642,7 +642,7 @@ impl Composer {
     }
 }
 
-fn text_field(ui: &mut Ui, name: &str, id: &str, text: &mut String, hint: &str, width: f32) -> Response {
+pub(super) fn text_field(ui: &mut Ui, name: &str, id: &str, text: &mut String, hint: &str, width: f32) -> Response {
     let label = ui.label(name).id;
 
     TextEdit::singleline(text).id_salt(id).hint_text(hint).desired_width(width).ui(ui).labelled_by(label)

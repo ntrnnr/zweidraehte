@@ -5,7 +5,11 @@ use std::time::Instant;
 
 use zweidraehte_client::{BusMedium, Direction, GroupAddress, IndividualAddress, KnxBus, SecuredServices};
 use zweidraehte_dissect::{Dissector, Keys, Value};
+use zweidraehte_download::access::Credential;
+use zweidraehte_inspect::{MemoryService, Reading};
 use zweidraehte_project::ProjectStore;
+use zweidraehte_proto::crypto::ccm;
+use zweidraehte_proto::messages::apdu::secure::{self, SyncReqRef};
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder, DisconnectResponseBuilder,
@@ -46,6 +50,125 @@ enum Answer {
     /// Confirm as many telegrams of the client as there are items, each
     /// followed by the answer of a device if there is one. Then stay.
     Confirm(Vec<Option<Vec<u8>>>),
+    /// Confirm all telegrams, and have a [`SmallDevice`] on the bus.
+    Converse(SmallDevice),
+}
+
+/// A device that holds a connection, and has nothing but a device object with
+/// its type.
+#[derive(Default)]
+struct SmallDevice {
+    next: u8,
+    /// It takes a connection, and says nothing.
+    is_mute: bool,
+    /// It has Data Secure, and answers a synchronisation under its tool key.
+    secured: Option<SecuredDevice>,
+}
+
+/// What a [`SmallDevice`] with Data Secure knows.
+struct SecuredDevice {
+    key: [u8; 16],
+    serial: [u8; 6],
+    /// The sequence number of what it sends next.
+    sends: u64,
+    /// The lowest one that it takes from us.
+    takes: u64,
+}
+
+impl SecuredDevice {
+    /// The S-A_Sync_Res to a cEMI message with an S-A_Sync_Req (03/03/07
+    /// §5.3.2), as its `numbered` telegram on the connection.
+    fn synchronize(&self, telegram: &[u8], numbered: u8) -> Vec<u8> {
+        // The parts of the frame are in another order than in cEMI.
+        let request = [&telegram[2..3], &telegram[4..8], &telegram[3..4], &telegram[9..]].concat();
+        let request = SyncReqRef::parse(&request).expect("an S-A_Sync_Req");
+        assert_eq!(request.knx_serial_number(), self.serial);
+        let mut challenge: [u8; 6] = request.challenge().try_into().expect("a challenge has 6 octets");
+        ccm::verify_and_decrypt_sync_req(
+            &self.key,
+            &request.ccm_context(),
+            request.scf_byte(),
+            &self.serial,
+            &mut challenge,
+            &request.mac(),
+        )
+        .expect("it is secured with the tool key");
+
+        const TOOL_KEY_SYNC_RESPONSE: u8 = 0x93;
+        let random = [0xAA; 6];
+        let (ours, theirs) = (request.src(), u16::from_be_bytes([telegram[6], telegram[7]]));
+        // 48 bits each.
+        let mut numbers = [&self.sends.to_be_bytes()[2..], &self.takes.to_be_bytes()[2..]].concat();
+        let mac = ccm::encrypt_and_mac_sync_res(
+            &self.key,
+            &random,
+            theirs,
+            ours,
+            0,
+            u16::from_be_bytes([numbered | 0x03, 0xF1]),
+            TOOL_KEY_SYNC_RESPONSE,
+            &mut numbers,
+        );
+
+        let mut response = [0; secure::sync::FRAME_LEN];
+        let end = secure::build_sync_response(
+            &mut response,
+            0x30,
+            theirs,
+            ours,
+            0x60,
+            numbered,
+            TOOL_KEY_SYNC_RESPONSE,
+            &std::array::from_fn(|at| challenge[at] ^ random[at]),
+            numbers[..6].try_into().expect("6 octets"),
+            numbers[6..].try_into().expect("6 octets"),
+        );
+        response[end..].copy_from_slice(&mac);
+
+        let length = response.len() as u8 - 7;
+        [&[0x29, 0, response[0], response[5]], &response[1..5], &[length], &response[6..]].concat()
+    }
+}
+
+impl SmallDevice {
+    /// What it says to a cEMI message with a standard frame.
+    fn answer(&mut self, telegram: &[u8]) -> Vec<Vec<u8>> {
+        let send = |tpdu: &[u8]| {
+            let head = [0x29, 0x00, 0xB0, 0x60, telegram[6], telegram[7], 0x11, 0xFA, tpdu.len() as u8 - 1];
+
+            [&head[..], tpdu].concat()
+        };
+
+        let (control, data) = (telegram[9], telegram.get(11..).unwrap_or_default());
+        if control == 0x80 {
+            self.next = 0;
+        }
+        if self.is_mute || control & 0xC0 != 0x40 {
+            return Vec::new();
+        }
+
+        let apci = u16::from(control & 0x03) << 8 | u16::from(telegram[10]);
+        if let (0x3F1, Some(secured)) = (apci, &self.secured) {
+            let response = secured.synchronize(telegram, 0x40 | self.next << 2);
+            self.next = (self.next + 1) % 16;
+
+            return vec![send(&[0xC2 | control & 0x3C]), response];
+        }
+        let (response, data): (u16, Vec<u8>) = match (apci, data) {
+            (0x300, _) => (0x340, vec![0x07, 0xB0]),
+            (0x3D5, [0, 1, 0x10, 1]) => (0x3D6, vec![0, 1, 0x10, 1, 0, 0]),
+            (0x3D5, [object, property, _, start]) => (0x3D6, vec![*object, *property, 0, *start]),
+            (0x3D8, [0, 0, 0]) => (0x3D9, vec![0, 1, 0, 0x04, 0, 1, 0x30]),
+            (0x3D8, [object, property, index]) => (0x3D9, vec![*object, *property, *index, 0, 0, 0, 0]),
+            _ => return vec![send(&[0x81])],
+        };
+
+        let [high, low] = response.to_be_bytes();
+        let numbered = 0x40 | self.next << 2 | high;
+        self.next = (self.next + 1) % 16;
+
+        vec![send(&[0xC2 | control & 0x3C]), send(&[&[numbered, low], &data[..]].concat())]
+    }
 }
 
 fn octets(packet: &impl SerializablePacket) -> Vec<u8> {
@@ -78,6 +201,7 @@ fn serve(answers: Vec<Answer>) -> (BusTarget, JoinHandle<Vec<TunnelingLayer>>) {
                 socket.send_to(&packet, client).expect("the client is on this machine");
             };
             let ignores = matches!(answer, Answer::Ignore);
+            let mut device = None;
             let (frames, confirmed, stays) = match answer {
                 Answer::Refuse(status) => {
                     send(octets(&ConnectResponseBuilder::new(0, status, here, None)));
@@ -87,6 +211,10 @@ fn serve(answers: Vec<Answer>) -> (BusTarget, JoinHandle<Vec<TunnelingLayer>>) {
                 Answer::Vanish(frames) => (frames, Vec::new(), false),
                 Answer::Stay(frames) => (frames, Vec::new(), true),
                 Answer::Confirm(answers) => (Vec::new(), answers, true),
+                Answer::Converse(small) => {
+                    device = Some(small);
+                    (Vec::new(), Vec::new(), true)
+                }
             };
 
             let crd = CRD::Tunnel(TunnelingCRD::new(IndividualAddress::new(1, 1, 250)));
@@ -130,6 +258,34 @@ fn serve(answers: Vec<Answer>) -> (BusTarget, JoinHandle<Vec<TunnelingLayer>>) {
                     wait_for(&socket, KNXnetIPServiceType::TunnelingAck);
                     answered += 1;
                 }
+            }
+
+            // Everything until the client ends the tunnel, which is confirmed
+            // below.
+            while let Some(device) = &mut device {
+                let mut datagram = [0; 512];
+                let (length, _) = socket.recv_from(&mut datagram).expect("the client goes on");
+                let datagram = &datagram[..length];
+                match u16::from_be_bytes([datagram[2], datagram[3]]) {
+                    0x0209 => {
+                        send(octets(&DisconnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError)));
+                        break;
+                    }
+                    0x0420 => {}
+                    _ => continue,
+                }
+
+                let telegram = &datagram[10..];
+                send(octets(&TunnelingAckBuilder::new(CHANNEL, datagram[8], ConnectionStatus::NoError)));
+                let mut confirmation = telegram.to_vec();
+                confirmation[0] = CemiMessageCode::LDataCon.into();
+                for frame in [confirmation].into_iter().chain(device.answer(telegram)) {
+                    send(octets(&TunnelingRequestBuilder::with_payload(CHANNEL, answered, &frame)));
+                    answered = answered.wrapping_add(1);
+                }
+            }
+            if device.is_some() {
+                continue;
             }
 
             if stays {
@@ -630,6 +786,137 @@ fn a_telegram_does_not_outlive_its_connection() {
     capture.send(request(GroupCommand::Read)).expect("the interface is connected");
     poll_until(&mut capture, &notified, |capture| !telegrams(capture).is_empty());
     assert_eq!(telegrams(&capture)[0].1[8..], [0x01, 0x00, 0x00], "it is the read");
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+// ================================================================================
+// Looking into a device
+// ================================================================================
+
+fn inspected() -> InspectedDevice {
+    InspectedDevice { address: IndividualAddress::new(1, 1, 5), credential: Credential::Plain }
+}
+
+#[test]
+fn a_device_is_looked_into_over_the_connection_that_is_listened_to() {
+    let (target, serving) = serve(vec![Answer::Converse(SmallDevice::default())]);
+    let mut capture = capture(200);
+    assert_eq!(capture.inspect(inspected(), InspectionRequest::Scan, None), Err(SendRefusal::NotConnected));
+
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+    capture.inspect(inspected(), InspectionRequest::Scan, None).expect("the interface is connected");
+    assert_eq!(capture.inspect(inspected(), InspectionRequest::Scan, None), Err(SendRefusal::Busy));
+
+    poll_until(&mut capture, &notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+    let inspection = capture.inspection();
+    assert_eq!(inspection.state, InspectionState::Done);
+    let snapshot = inspection.snapshot.expect("the device was there");
+    assert!(snapshot.is_scanned());
+    let read = InspectionRequest::ReadProperties(vec![(0, 1)]);
+    capture.inspect(inspected(), read, Some(snapshot)).expect("the scan is through");
+    poll_until(&mut capture, &notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+    let snapshot = capture.inspection().snapshot.expect("the device was there");
+    assert_eq!(snapshot.mask_version, 0x07B0);
+    assert_eq!(snapshot.objects.len(), 1);
+    let property = snapshot.property(0, 1).expect("it was found");
+    assert_eq!((property.description.read_level, property.description.write_level), (3, 0));
+    assert_eq!(property.value.value().expect("it was read").octets, [0, 0]);
+
+    // The questions are recorded like all other telegrams, and the answers.
+    let recorded = telegrams(&capture);
+    assert!(recorded.iter().any(|(is_own, octets)| *is_own && octets.ends_with(&[0xD8, 0, 0, 0])));
+    assert!(recorded.iter().any(|(is_own, octets)| !is_own && octets.ends_with(&[0, 1, 0, 0x04, 0, 1, 0x30])));
+
+    // What is known stays, also if the device does not know a service.
+    let service = MemoryService::Memory;
+    let request = InspectionRequest::ReadMemory { service, address: 0x4000, length: 1 };
+    capture.inspect(inspected(), request, Some(snapshot.clone())).expect("the last one is through");
+    poll_until(&mut capture, &notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+    let after = capture.inspection().snapshot.expect("the device was there");
+    assert_eq!(after.objects, snapshot.objects);
+    assert!(matches!(after.memory.octet(service, 0x4000), Reading::Failed(_)));
+
+    drop(capture);
+    assert_eq!(serving.join().expect("the server ran"), [TunnelingLayer::LinkLayer]);
+}
+
+/// Nobody is left who would end it otherwise, and the next one could never start.
+#[test]
+fn an_inspection_ends_with_its_connection() {
+    let (target, serving) = serve(vec![Answer::Converse(SmallDevice { is_mute: true, ..SmallDevice::default() })]);
+    let mut capture = capture(20);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+
+    capture.inspect(inspected(), InspectionRequest::Scan, None).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| telegrams(capture).len() == 2);
+    assert_eq!(capture.inspection().state, InspectionState::UnderWay);
+
+    capture.stop();
+    poll_until(&mut capture, &notified, |capture| !capture.state().is_running());
+    assert!(matches!(capture.inspection().state, InspectionState::Failed(_)));
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+/// A backup of the project, or another program that talked to the device, leaves
+/// the project with lower numbers than the device has.
+#[test]
+fn the_numbers_of_the_project_are_raised_to_those_of_a_device() {
+    const KEY: [u8; 16] = [0x5A; 16];
+    const SERIAL: [u8; 6] = [0x00, 0xFA, 1, 2, 3, 4];
+    let device = |sends, takes| {
+        let secured = Some(SecuredDevice { key: KEY, serial: SERIAL, sends, takes });
+
+        Answer::Converse(SmallDevice { secured, ..SmallDevice::default() })
+    };
+    let ask = |capture: &mut Capture, notified: &Receiver<()>, credential: Credential, accepted| {
+        poll_until(capture, notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+        let device = InspectedDevice { credential, ..inspected() };
+        let request = InspectionRequest::Synchronize { accepted };
+        capture.inspect(device, request, None).expect("the interface is connected");
+        poll_until(capture, notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+
+        capture.inspection()
+    };
+    let secured = || Credential::secure(KEY, Some(SERIAL));
+
+    let (_directory, editor) = bench();
+    let (target, serving) = serve(vec![device(7_000_000, 9_000_000), device(500, 600)]);
+    let mut capture = capture(200);
+    capture.set_project(Some(editor.path()));
+    let notified = start(&mut capture, target.clone(), CaptureMode::Telegrams);
+
+    let inspection = ask(&mut capture, &notified, Credential::Plain, None);
+    assert!(matches!(inspection.state, InspectionState::Failed(_)), "there is nothing to synchronise");
+
+    let inspection = ask(&mut capture, &notified, secured(), None);
+    assert_eq!(inspection.state, InspectionState::Done);
+    let numbers = inspection.sequences.expect("they were compared");
+    let theirs = numbers.device.expect("the serial number is known");
+    assert!(numbers.ours.0 < 9_000_000 && numbers.ours.1 >= 9_000_000, "{numbers:?}");
+    assert!(theirs.0 < 7_000_000 && theirs.1 >= 7_000_000, "{numbers:?}");
+
+    // The project has them, and not only the connection.
+    let stored = ProjectSequences::default();
+    stored.set_project(Some(editor.path()));
+    assert_eq!((stored.load_client_seq(), stored.load_device_seq(&SERIAL)), (numbers.ours.1, theirs.1));
+
+    // The next connection has a device that begins anew, as after a repair.
+    // That may as well be a replay, so it takes the word of the user.
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    let inspection = ask(&mut capture, &notified, secured(), None);
+    assert!(matches!(inspection.state, InspectionState::Failed(_)));
+    let behind = inspection.behind.expect("this is why");
+    assert_eq!(behind, SequenceBehind { serial: SERIAL, reported: 500 });
+
+    let inspection = ask(&mut capture, &notified, secured(), Some(behind));
+    assert_eq!(inspection.state, InspectionState::Done);
+    let after = inspection.sequences.expect("they were compared");
+    assert!(after.ours.1 >= numbers.ours.1 && after.device.is_some_and(|(_, after)| after >= theirs.1), "{after:?}");
+
     drop(capture);
     serving.join().expect("the server ran");
 }

@@ -25,6 +25,7 @@ zweidraehte-dissect = { version = "0.1.0", path = "../../crates/zweidraehte-diss
 zweidraehte-download = { version = "0.1.0", path = "../../crates/zweidraehte-download" }
 zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-editor" }
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["master-data-download"] }
+zweidraehte-inspect = { version = "0.1.0", path = "../../crates/zweidraehte-inspect" }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
 zweidraehte-util = { version = "0.1.0", path = "../../crates/zweidraehte-util", default-features = false, features = ["secrets"] }

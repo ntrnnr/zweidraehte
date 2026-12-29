@@ -13,6 +13,8 @@
 //! +--------------------------------------------------+
 //! ```
 //!
+//! In the expert mode a device can be looked into, on a page above the list.
+//!
 //! It has a tab of its own, which needs no project, and is one of the views
 //! that a pane of a project can show.
 //!
@@ -20,6 +22,7 @@
 
 mod columns;
 mod composer;
+mod device;
 mod fields;
 mod files;
 mod filter;
@@ -55,6 +58,7 @@ use crate::navigation::Item;
 use crate::settings::expert_mode;
 use crate::theme::Palette;
 use composer::{Composer, Kind};
+use device::{DevicePage, Wanted};
 use fields::Fields;
 use files::MonitorFiles;
 use filter::Filter;
@@ -79,6 +83,13 @@ const HIDDEN_POLL: Duration = Duration::from_secs(1);
 /// How long opening telegrams may hold up a frame of the window. Only a long
 /// recording that is gone through again takes several.
 const OPENING_LIMIT: Duration = Duration::from_millis(5);
+
+/// The least heights that the parts of the page have while it shows a device.
+const LEAST_DEVICE: f32 = 160.0;
+const LEAST_FIELDS: f32 = 60.0;
+/// The header of the list and a few telegrams.
+const ROOM_FOR_LIST: f32 = 110.0;
+const ROOM_FOR_TELEGRAMS: f32 = ROOM_FOR_LIST + 2.0 * LEAST_FIELDS;
 
 /// The one recording there is, and what is recorded.
 ///
@@ -108,6 +119,9 @@ pub struct Monitor {
     /// What the bar has in the expert mode for all other telegrams.
     composer: Composer,
     shows_send_form: bool,
+    /// Looks into a device in the expert mode, and whether it is shown.
+    device: DevicePage,
+    shows_device: bool,
     /// The dialog for a group address of a project.
     access: Option<GroupAccess>,
     /// What is sent once the interface is connected, which was started for it.
@@ -199,7 +213,12 @@ struct Shown {
 impl Monitor {
     /// Take what was recorded. This is called with every frame of the window.
     pub fn poll(&mut self) {
-        self.capture.poll();
+        if self.capture.poll() {
+            self.device.take(self.capture.inspection());
+        }
+        if let Some(wanted) = self.device.go_on() {
+            self.ask_device(wanted);
+        }
         if self.files.take(&mut self.capture) {
             self.start_anew();
         }
@@ -217,7 +236,8 @@ impl Monitor {
 
         // Without telegrams to open or to send there is no reason to read any
         // keys.
-        if self.capture.recording().is_empty() && !self.shows_send_form && self.access.is_none() {
+        let is_needed = self.shows_send_form || self.shows_device || self.access.is_some();
+        if self.capture.recording().is_empty() && !is_needed {
             return;
         }
         if self.keys.update(project) {
@@ -514,13 +534,7 @@ impl Monitor {
     }
 
     fn refuse(&mut self, refusal: SendRefusal) {
-        let reason = match refusal {
-            SendRefusal::ListensOnly if self.mode() == CaptureMode::BusMonitor => texts().send_in_bus_monitor,
-            SendRefusal::ListensOnly => texts().send_over_routing,
-            _ => texts().send_not_connected,
-        };
-
-        self.outcome = Outcome::Refused(reason.to_owned());
+        self.outcome = Outcome::Refused(refusal_text(refusal, self.mode()).to_owned());
     }
 
     /// Say what became of the last telegram, in the words of `ui`.
@@ -576,6 +590,27 @@ impl Monitor {
             if let Some(request) = self.composer.show(ui, protection, can_send) {
                 self.send(request, ui.ctx());
             }
+        }
+    }
+
+    fn show_device(&mut self, ui: &mut Ui) {
+        let is_connected =
+            matches!(self.capture.state(), CaptureState::Receiving) && self.mode() == CaptureMode::Telegrams;
+        let protection = Protection { names: &self.names, keys: self.keys.ring() };
+
+        if let Some(wanted) = self.device.show(ui, protection, is_connected) {
+            self.ask_device(wanted);
+        }
+    }
+
+    fn ask_device(&mut self, wanted: Wanted) {
+        match wanted {
+            Wanted::Ask { device, request, known } => {
+                if let Err(refusal) = self.capture.inspect(device, request, known) {
+                    self.device.refuse(refusal_text(refusal, self.mode()).to_owned());
+                }
+            }
+            Wanted::Stop => self.capture.stop_inspection(),
         }
     }
 
@@ -691,18 +726,48 @@ impl Monitor {
             Panel::bottom("send").frame(bar).show(ui, |ui| self.show_send_bar(ui));
         }
 
+        // The page takes the width, as its tables need it. What it sends and what
+        // the device answers can be followed below it.
+        let shows_device = self.shows_device && expert_mode();
+        if shows_device {
+            let page = Frame::new().fill(palette.surface).inner_margin(8);
+            // It can neither be dragged nor grow over the telegrams, also where
+            // the window was higher the last time.
+            let most = (ui.available_height() - ROOM_FOR_TELEGRAMS).max(LEAST_DEVICE);
+            let page = Panel::top("device above the telegrams")
+                .resizable(true)
+                .default_size(size.y * 0.45)
+                .size_range(LEAST_DEVICE..=most)
+                .frame(page);
+            page.show(ui, |ui| {
+                // Its height is for the user to choose, and not what there is
+                // to show at the time.
+                ui.set_min_height(ui.available_height());
+                self.show_device(ui);
+            });
+        }
+
         // A pane of a project may be low.
         let details = Frame::new().fill(palette.surface);
-        let height = (size.y * 0.4).clamp(80.0, 300.0);
-        let below = Panel::bottom("telegram").resizable(true).default_size(height).min_size(60.0).frame(details);
-        let wanted = below.show(ui, |ui| match &mut view.shown {
+        // Three parts share the height with a device, of which the list gets what
+        // is left. What the user makes of it is kept apart from the usual.
+        let panel = if shows_device {
+            let most = (ui.available_height() - ROOM_FOR_LIST).max(LEAST_FIELDS);
+
+            Panel::bottom("fields below a device").default_size(size.y * 0.25).size_range(LEAST_FIELDS..=most)
+        } else {
+            Panel::bottom("telegram").default_size((size.y * 0.4).clamp(80.0, 300.0)).min_size(LEAST_FIELDS)
+        };
+        let panel = panel.resizable(true).frame(details);
+        let show_fields = |ui: &mut Ui| match &mut view.shown {
             Some(shown) => shown.fields.show(ui, &mut view.layout, &self.names),
             None => {
                 ui.centered_and_justified(|ui| ui.weak(texts().monitor_select));
                 None
             }
-        });
-        if let Some(expression) = wanted.inner.or(self.composer.take_wanted()) {
+        };
+        let wanted = panel.show(ui, show_fields).inner;
+        if let Some(expression) = wanted.or(self.composer.take_wanted()) {
             view.filter.narrow(&expression);
             view.list.restart();
             ui.ctx().request_repaint();
@@ -897,6 +962,13 @@ impl Monitor {
                 self.shows_send_form = !self.shows_send_form;
                 self.outcome = Outcome::Unsaid;
             }
+            if expert_mode() {
+                let device = format!("{} {}", icons::DEVICE.glyph, texts().inspect);
+                let device = ui.add(Button::new(device).selected(self.shows_device));
+                if device.on_hover_text(texts().inspect_help).clicked() {
+                    self.shows_device = !self.shows_device;
+                }
+            }
 
             self.files.show_menu(ui, can_choose, &rows, self.is_done && view.is_filtered);
 
@@ -1018,6 +1090,15 @@ impl MonitorView {
         {
             self.shown = Some(fields);
         }
+    }
+}
+
+fn refusal_text(refusal: SendRefusal, mode: CaptureMode) -> &'static str {
+    match refusal {
+        SendRefusal::ListensOnly if mode == CaptureMode::BusMonitor => texts().send_in_bus_monitor,
+        SendRefusal::ListensOnly => texts().send_over_routing,
+        SendRefusal::Busy => texts().inspect_busy,
+        _ => texts().send_not_connected,
     }
 }
 

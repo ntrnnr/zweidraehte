@@ -23,7 +23,9 @@
 //! for a group (03/06/03, table 13). Therefore the operation puts a copy of it
 //! into the same recording, by way of [`OwnTraffic`].
 
+use std::future::Future;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -31,20 +33,26 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, watch};
+#[cfg(any(test, feature = "test-fixtures"))]
 use zweidraehte_client::security::SeqNumberStore;
 use zweidraehte_client::{
     BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, Direction, FoundInterface,
     IndividualAddress, InterfaceAccess, KnxBus, RoutingTarget, SecureCredentials, SecureTunnelTarget, SecurityStore,
 };
+use zweidraehte_inspect::Snapshot;
+#[cfg(any(test, feature = "test-fixtures"))]
+use zweidraehte_inspect::fixture::{Assumed, families};
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 
 use crate::interface::target_label;
 use clock::InterfaceClock;
+use inspection::{Job, Shared as SharedInspection, inspect};
 use sequences::ProjectSequences;
 
 mod clock;
 mod directory;
 mod files;
+mod inspection;
 mod key_ring;
 mod openings;
 mod own;
@@ -54,6 +62,9 @@ mod sequences;
 
 pub use directory::Directory;
 pub use files::{CaptureFileError, CaptureFormat};
+pub use inspection::{
+    InspectedDevice, Inspection, InspectionRequest, InspectionState, SequenceBehind, SynchronizedSequences,
+};
 pub use key_ring::KeyRing;
 pub use openings::Openings;
 pub use own::OwnTraffic;
@@ -111,9 +122,12 @@ pub struct Capture {
     inbox: Arc<Mutex<Recording>>,
     records_own: Arc<AtomicBool>,
     sequences: ProjectSequences,
+    /// Outlives a run, as what was read is still to be seen then.
+    inspection: SharedInspection,
     run: Option<Run>,
     retry_pause: Duration,
     /// Open no interface, and look as if one was.
+    #[cfg(any(test, feature = "test-fixtures"))]
     stands_in: bool,
 }
 
@@ -124,12 +138,18 @@ struct Run {
     state: Arc<Mutex<CaptureState>>,
     /// Set with every change of `state`, until the front end polls.
     has_changed: Arc<AtomicBool>,
-    /// The telegrams to send. `None` where the connection can only listen.
-    requests: Option<mpsc::UnboundedSender<SendRequest>>,
+    /// What to do over the connection. `None` where it can only listen.
+    requests: Option<mpsc::UnboundedSender<Request>>,
     sending: Arc<Mutex<Sending>>,
     /// Closed once the thread is through; nothing is ever sent.
     finished: Receiver<()>,
     thread: JoinHandle<()>,
+}
+
+/// What the thread is asked to do besides listening.
+enum Request {
+    Send(SendRequest),
+    Inspect(Job),
 }
 
 impl Default for Capture {
@@ -146,8 +166,10 @@ impl Capture {
             inbox: Arc::new(Mutex::new(Recording::new(limit))),
             records_own: Arc::new(AtomicBool::new(true)),
             sequences: ProjectSequences::default(),
+            inspection: SharedInspection::default(),
             run: None,
             retry_pause: RETRY_PAUSE,
+            #[cfg(any(test, feature = "test-fixtures"))]
             stands_in: false,
         }
     }
@@ -192,10 +214,12 @@ impl Capture {
             requested,
             sending: Arc::clone(&sending),
             sequences: self.sequences.clone(),
+            inspection: self.inspection.clone(),
             retry_pause: self.retry_pause,
             is_known,
             notify,
         };
+        #[cfg(any(test, feature = "test-fixtures"))]
         let stands_in = self.stands_in;
         let thread = std::thread::spawn(move || {
             // A thread that panicked has dropped its connection already.
@@ -203,11 +227,11 @@ impl Capture {
                 let _ = previous.join();
             }
 
+            #[cfg(any(test, feature = "test-fixtures"))]
             if stands_in {
-                listener.stand_in(finishing);
-            } else {
-                listener.run(finishing);
+                return listener.stand_in(finishing);
             }
+            listener.run(finishing);
         });
 
         let requests = is_sender.then_some(requests);
@@ -237,7 +261,48 @@ impl Capture {
 
         *lock(&run.sending) = Sending::UnderWay;
 
-        requests.send(request.into()).map_err(|_| SendRefusal::NotConnected)
+        requests.send(Request::Send(request.into())).map_err(|_| SendRefusal::NotConnected)
+    }
+
+    /// Ask `device` for something over the connection that is listened to, and
+    /// add the answer to what is `known` of it. [`inspection`](Self::inspection)
+    /// tells how it goes. The telegrams are recorded like all others.
+    ///
+    /// # Errors
+    ///
+    /// Nothing was sent, and nothing will be. There is one request at a time.
+    pub fn inspect(
+        &mut self,
+        device: InspectedDevice,
+        request: InspectionRequest,
+        known: Option<Snapshot>,
+    ) -> Result<(), SendRefusal> {
+        let run = self.run.as_ref().ok_or(SendRefusal::NotConnected)?;
+        if !matches!(self.state(), CaptureState::Receiving) {
+            return Err(SendRefusal::NotConnected);
+        }
+        let requests = run.requests.as_ref().ok_or(SendRefusal::ListensOnly)?;
+        if self.inspection.is_under_way() {
+            return Err(SendRefusal::Busy);
+        }
+
+        self.inspection.begin(known);
+        requests.send(Request::Inspect(Job { device, request })).map_err(|_| {
+            self.inspection.abandon("the interface is not connected");
+
+            SendRefusal::NotConnected
+        })
+    }
+
+    /// End a scan or a longer reading after the present service. A write is not
+    /// interrupted.
+    pub fn stop_inspection(&mut self) {
+        self.inspection.stop();
+    }
+
+    /// What became of the last [`inspect`](Self::inspect).
+    pub fn inspection(&self) -> Inspection {
+        self.inspection.get()
     }
 
     /// Take the sequence numbers of secured telegrams from the project in
@@ -395,9 +460,10 @@ struct Listener<N> {
     state: Arc<Mutex<CaptureState>>,
     has_changed: Arc<AtomicBool>,
     inbox: Arc<Mutex<Recording>>,
-    requested: mpsc::UnboundedReceiver<SendRequest>,
+    requested: mpsc::UnboundedReceiver<Request>,
     sending: Arc<Mutex<Sending>>,
     sequences: ProjectSequences,
+    inspection: SharedInspection,
     retry_pause: Duration,
     /// It had a connection to this interface before.
     is_known: bool,
@@ -413,6 +479,8 @@ impl<N: Fn()> Listener<N> {
             Err(error) => Err(error.into()),
         };
 
+        // One that was requested just before the end was never looked at.
+        self.inspection.abandon("the monitor was stopped");
         self.set_state(match result {
             Ok(()) => CaptureState::Stopped,
             Err(error) => CaptureState::Failed(Arc::new(error)),
@@ -420,12 +488,24 @@ impl<N: Fn()> Listener<N> {
     }
 
     /// Be connected until told to stop, without an interface.
+    #[cfg(any(test, feature = "test-fixtures"))]
     fn stand_in(mut self, _finishing: Sender<()>) {
         self.set_state(CaptureState::Receiving);
 
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no driver is needed");
         runtime.block_on(async {
+            let mut device = assumed_device();
+
             while let Some(request) = self.next_request().await {
+                let request = match request {
+                    Request::Send(request) => request,
+                    Request::Inspect(job) => {
+                        let (progress, _progressing) = mpsc::unbounded_channel();
+                        inspection::perform(&mut device, job, &self.inspection, &self.sequences, &progress).await;
+                        self.note_change();
+                        continue;
+                    }
+                };
                 if let SendRequest::Secured { .. } = request
                     && let Err(error) = self.sequences.reserve_client_seq(1)
                 {
@@ -483,10 +563,10 @@ impl<N: Fn()> Listener<N> {
         Ok(())
     }
 
-    /// The next telegram to send, or `None` once this was told to stop.
+    /// The next thing to do, or `None` once this was told to stop.
     ///
     /// Cancel-safe: dropping the future loses nothing.
-    async fn next_request(&mut self) -> Option<SendRequest> {
+    async fn next_request(&mut self) -> Option<Request> {
         tokio::select! {
             // An error as well: the sender is gone with the `Capture`.
             _ = self.stopped.wait_for(|stopped| *stopped) => None,
@@ -522,8 +602,22 @@ impl<N: Fn()> Listener<N> {
         self.record(Event::Connected(self.source.clone()));
         self.set_state(CaptureState::Receiving);
 
+        // It goes on beside the listening, which records its telegrams.
+        let (progress, mut progressing) = mpsc::unbounded_channel();
+        let mut inspecting: Option<Pin<Box<dyn Future<Output = ()> + '_>>> = None;
+
         loop {
             let request = tokio::select! {
+                () = async { inspecting.as_mut().expect("checked by the condition").await }, if inspecting.is_some() => {
+                    inspecting = None;
+                    self.note_change();
+                    continue;
+                }
+                // There is always a sender left, the one above.
+                Some(()) = progressing.recv() => {
+                    self.note_change();
+                    continue;
+                }
                 request = self.next_request() => request,
                 passed = passing.recv() => {
                     let Some(passed) = passed else { break };
@@ -531,8 +625,25 @@ impl<N: Fn()> Listener<N> {
                     continue;
                 }
             };
-            let Some(request) = request else {
-                return bus.disconnect().await.map_err(Ended::NotClosed);
+            let request = match request {
+                Some(Request::Send(request)) => request,
+                Some(Request::Inspect(job)) => {
+                    inspecting = Some(Box::pin(inspect(
+                        &bus,
+                        job,
+                        self.inspection.clone(),
+                        self.sequences.clone(),
+                        progress.clone(),
+                    )));
+                    continue;
+                }
+                None => {
+                    // The bus ends its connection to the device as well.
+                    drop(inspecting);
+                    self.inspection.abandon("the monitor was stopped");
+
+                    return bus.disconnect().await.map_err(Ended::NotClosed);
+                }
             };
 
             let outcome = request.send_over(&bus).await;
@@ -540,10 +651,15 @@ impl<N: Fn()> Listener<N> {
         }
 
         // The tap is gone with the connection.
+        drop(inspecting);
+        self.inspection.abandon("the connection to the interface was lost");
         let error = bus.disconnect().await.err().unwrap_or(BusError::Disconnected);
         // What was requested meanwhile must not go out once it is back.
-        while self.requested.try_recv().is_ok() {
-            self.set_sending(Sending::Failed(Arc::new(BusError::Disconnected)));
+        while let Ok(request) = self.requested.try_recv() {
+            match request {
+                Request::Send(_) => self.set_sending(Sending::Failed(Arc::new(BusError::Disconnected))),
+                Request::Inspect(_) => self.inspection.abandon("the connection to the interface was lost"),
+            }
         }
 
         Err(Ended::Lost(error))
@@ -620,6 +736,10 @@ impl<N: Fn()> Listener<N> {
 
     fn set_sending(&self, new: Sending) {
         *lock(&self.sending) = new;
+        self.note_change();
+    }
+
+    fn note_change(&self) {
         self.has_changed.store(true, Ordering::Relaxed);
         (self.notify)();
     }
@@ -637,6 +757,17 @@ impl<N: Fn()> Listener<N> {
         }
         (self.notify)();
     }
+}
+
+/// What a [stand-in](Capture::stand_in) has on its bus: a System B device with
+/// a little memory.
+#[cfg(any(test, feature = "test-fixtures"))]
+fn assumed_device() -> Assumed {
+    let is_system_b = |device: &Assumed| device.descriptor == 0x07B0;
+    let mut device = families().into_iter().find(is_system_b).expect("the family is among them");
+    device.memory = (0x4000..0x4100).map(|address| (address, address as u8)).collect();
+
+    device
 }
 
 /// An open connection, by what it can do.

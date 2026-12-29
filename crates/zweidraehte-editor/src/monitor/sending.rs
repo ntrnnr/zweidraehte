@@ -57,6 +57,9 @@ pub enum SendRefusal {
     /// TODO: Routing with an address that the user chooses.
     #[error("the connection can only listen")]
     ListensOnly,
+    /// A device is being asked for something else.
+    #[error("the last request to a device is not through")]
+    Busy,
 }
 
 /// What became of the last telegram.
@@ -108,6 +111,7 @@ impl SendRequest {
     /// [stand-in](super::Capture::stand_in): that a telegram was sent, and
     /// nothing to a message for itself. A secured one is recorded without its
     /// security.
+    #[cfg(any(test, feature = "test-fixtures"))]
     pub(super) fn confirmation(&self) -> Option<Vec<u8>> {
         /// Behind the message code, an empty additional information and the
         /// control octets.

@@ -1,0 +1,325 @@
+//! Looking into a device over the connection that is listened to.
+
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use tokio::sync::mpsc;
+use zweidraehte_client::{BusDeviceManagement, IndividualAddress, KnxBus};
+use zweidraehte_download::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement};
+use zweidraehte_inspect::{Inspector, MemoryService, ScanEnd, Snapshot};
+
+use super::lock;
+use super::sequences::ProjectSequences;
+
+/// How often a scan shows how far it is. All that was read is copied for that.
+const SHOW_INTERVAL: Duration = Duration::from_millis(200);
+
+/// What [`Capture::inspect`](super::Capture::inspect) asks of a device.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InspectionRequest {
+    /// List the objects and properties, without their values. Goes on where an earlier
+    /// scan ended.
+    Scan,
+    /// Look for a property by its number, which a scan need not have found.
+    FindProperty {
+        object: u16,
+        property: u16,
+    },
+    /// Read the values of several properties, each by the index of its object
+    /// and its number.
+    ReadProperties(Vec<(u16, u16)>),
+    /// The property is read again afterwards.
+    WriteProperty {
+        object: u16,
+        property: u16,
+        start: u16,
+        count: u16,
+        data: Vec<u8>,
+    },
+    /// The answer is in [`Inspection::answer`].
+    CallFunction {
+        object: u16,
+        property: u16,
+        data: Vec<u8>,
+        /// Read the state instead of giving a command.
+        is_read: bool,
+    },
+    ReadMemory {
+        service: MemoryService,
+        address: u32,
+        length: usize,
+    },
+    /// The octets are read back afterwards.
+    WriteMemory {
+        service: MemoryService,
+        address: u32,
+        data: Vec<u8>,
+    },
+    /// Bring the stored sequence numbers to those of the device, by what a
+    /// secured connection starts with (S-A_Sync, 03/03/07 §5.3.2). The result is
+    /// in [`Inspection::sequences`]. Stored numbers are only ever raised, as
+    /// other devices may know the higher ones.
+    Synchronize {
+        /// Take the device at a lower number than it had before, until the
+        /// connection to the interface ends. This is for a user who was asked
+        /// because of [`Inspection::behind`]: recorded telegrams of the device
+        /// from that number on are taken once more.
+        accepted: Option<SequenceBehind>,
+    },
+}
+
+/// A device that goes on with a number below one that it has already used. All
+/// it says counts as a replay until that is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SequenceBehind {
+    pub serial: [u8; 6],
+    pub reported: u64,
+}
+
+/// The stored sequence numbers before a synchronisation and after it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SynchronizedSequences {
+    /// The next one for what we send.
+    pub ours: (u64, u64),
+    /// The next one that is taken from the device. `None` if the project does
+    /// not know its serial number.
+    pub device: Option<(u64, u64)>,
+}
+
+/// The device to look into, and how to get into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InspectedDevice {
+    pub address: IndividualAddress,
+    /// A secured connection takes sequence numbers from the project, see
+    /// [`Capture::set_project`](super::Capture::set_project).
+    pub credential: Credential,
+}
+
+/// What became of the last request to a device, and all that is known of it.
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
+pub struct Inspection {
+    pub state: InspectionState,
+    /// `None` until the device was connected to for the first time.
+    pub snapshot: Option<Snapshot>,
+    /// What a function property returned, with the return code in front.
+    pub answer: Option<Vec<u8>>,
+    /// The result of [`InspectionRequest::Synchronize`].
+    pub sequences: Option<SynchronizedSequences>,
+    /// The request failed because of this. The user can accept it with
+    /// [`InspectionRequest::Synchronize`].
+    pub behind: Option<SequenceBehind>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum InspectionState {
+    #[default]
+    Idle,
+    UnderWay,
+    Done,
+    /// By [`Capture::stop_inspection`](super::Capture::stop_inspection). What was
+    /// read until then is there.
+    Stopped,
+    /// With the reason. What was read until then is there.
+    Failed(String),
+}
+
+/// The part of an [`Inspection`] that the thread and its owner share.
+#[derive(Clone, Default)]
+pub(super) struct Shared {
+    inspection: Arc<Mutex<Inspection>>,
+    is_stopping: Arc<AtomicBool>,
+}
+
+/// A request on its way to the thread.
+pub(super) struct Job {
+    pub device: InspectedDevice,
+    pub request: InspectionRequest,
+}
+
+impl Shared {
+    pub(super) fn get(&self) -> Inspection {
+        lock(&self.inspection).clone()
+    }
+
+    pub(super) fn is_under_way(&self) -> bool {
+        lock(&self.inspection).state == InspectionState::UnderWay
+    }
+
+    pub(super) fn begin(&self, known: Option<Snapshot>) {
+        self.is_stopping.store(false, Ordering::Relaxed);
+        *lock(&self.inspection) =
+            Inspection { state: InspectionState::UnderWay, snapshot: known, ..Inspection::default() };
+    }
+
+    pub(super) fn stop(&self) {
+        self.is_stopping.store(true, Ordering::Relaxed);
+    }
+
+    /// The connection is gone, and with it whoever would have ended this.
+    pub(super) fn abandon(&self, reason: &str) {
+        let mut inspection = lock(&self.inspection);
+
+        if inspection.state == InspectionState::UnderWay {
+            inspection.state = InspectionState::Failed(reason.to_owned());
+        }
+    }
+
+    fn show(&self, snapshot: &Snapshot) {
+        lock(&self.inspection).snapshot = Some(snapshot.clone());
+    }
+
+    /// Whether to go on, asked after each step. Shows what there is now and then.
+    fn follow(
+        &self,
+        snapshot: &Snapshot,
+        shown: &mut Instant,
+        progress: &mpsc::UnboundedSender<()>,
+    ) -> ControlFlow<()> {
+        if self.is_stopping.load(Ordering::Relaxed) {
+            return ControlFlow::Break(());
+        }
+
+        if shown.elapsed() >= SHOW_INTERVAL {
+            *shown = Instant::now();
+            self.show(snapshot);
+            // The receiver outlives this.
+            let _ = progress.send(());
+        }
+
+        ControlFlow::Continue(())
+    }
+}
+
+/// Do `job` over `bus`. Each has a connection of its own to the device, so that
+/// none is held while the user looks at the answer, and others can get in.
+pub(super) async fn inspect(
+    bus: &KnxBus,
+    job: Job,
+    shared: Shared,
+    sequences: ProjectSequences,
+    progress: mpsc::UnboundedSender<()>,
+) {
+    if let InspectionRequest::Synchronize { accepted: Some(SequenceBehind { serial, reported }) } = job.request
+        && let Err(error) = bus.accept_device_sequence(serial, reported).await
+    {
+        shared.abandon(&error.to_string());
+        return;
+    }
+
+    let mut device = BusDeviceManagement::new(bus, job.device.address);
+
+    perform(&mut device, job, &shared, &sequences, &progress).await;
+
+    if let Err(error) = device.close().await {
+        log::debug!("The connection to the inspected device was not closed: {error}");
+    }
+}
+
+pub(super) async fn perform<D: DeviceManagement>(
+    device: &mut D,
+    job: Job,
+    shared: &Shared,
+    sequences: &ProjectSequences,
+    progress: &mpsc::UnboundedSender<()>,
+) {
+    let outcome = fulfil(device, job, shared, sequences, progress).await;
+
+    let mut inspection = lock(&shared.inspection);
+    inspection.state = match outcome {
+        Ok(ScanEnd::Complete) => InspectionState::Done,
+        Ok(ScanEnd::Stopped) => InspectionState::Stopped,
+        Ok(ScanEnd::Lost(error)) | Err(error) => {
+            if let AccessErrorKind::SequenceNumberBehind { serial, reported } = error.kind {
+                inspection.behind = Some(SequenceBehind { serial, reported });
+            }
+
+            InspectionState::Failed(error.message)
+        }
+        Ok(other) => InspectionState::Failed(format!("{other:?}")),
+    };
+}
+
+async fn fulfil<D: DeviceManagement>(
+    device: &mut D,
+    Job { device: InspectedDevice { credential, .. }, request }: Job,
+    shared: &Shared,
+    sequences: &ProjectSequences,
+    progress: &mpsc::UnboundedSender<()>,
+) -> AccessResult<ScanEnd> {
+    let serial = match &credential {
+        Credential::Secure { serial, .. } => *serial,
+        Credential::Plain => None,
+    };
+    let stored = || {
+        sequences.next(serial.as_ref()).map_err(|error| AccessError::new(AccessErrorKind::Failed, error.to_string()))
+    };
+
+    // Opening the connection is what synchronises them, so look at them first.
+    // Without a project there is nothing to raise, and no need to ask.
+    let mut before = (0, None);
+    if matches!(request, InspectionRequest::Synchronize { .. }) {
+        if !credential.is_secure() {
+            return Err(AccessError::new(AccessErrorKind::Failed, "only a secured connection has sequence numbers"));
+        }
+        before = stored()?;
+    }
+
+    let mut inspector = Inspector::open(device, credential).await?;
+
+    // Another mask is another device at the same address. What is known of the
+    // one before does not count for it.
+    let mask_version = inspector.facts().descriptor;
+    let known = lock(&shared.inspection).snapshot.take().filter(|known| known.mask_version == mask_version);
+    let mut snapshot = known.unwrap_or_else(|| Snapshot::new(mask_version));
+
+    let mut shown = Instant::now();
+    let follow = |snapshot: &Snapshot| shared.follow(snapshot, &mut shown, progress);
+
+    let end = match request {
+        InspectionRequest::Synchronize { .. } => {
+            let after = stored()?;
+            lock(&shared.inspection).sequences =
+                Some(SynchronizedSequences { ours: (before.0, after.0), device: before.1.zip(after.1) });
+
+            Ok(ScanEnd::Complete)
+        }
+        InspectionRequest::Scan => Ok(inspector.scan(&mut snapshot, follow).await),
+        InspectionRequest::FindProperty { object, property } => {
+            inspector.find_property(&mut snapshot, object, property).await.map(|()| ScanEnd::Complete)
+        }
+        InspectionRequest::ReadProperties(properties) => {
+            inspector.read_properties(&mut snapshot, &properties, follow).await
+        }
+        InspectionRequest::WriteProperty { object, property, start, count, data } => inspector
+            .write_property(&mut snapshot, object, property, start, count, &data)
+            .await
+            .map(|()| ScanEnd::Complete),
+        InspectionRequest::CallFunction { object, property, data, is_read } => {
+            inspector.call_function(object, property, &data, is_read).await.map(|answer| {
+                lock(&shared.inspection).answer = Some(answer);
+
+                ScanEnd::Complete
+            })
+        }
+        InspectionRequest::ReadMemory { service, address, length } => {
+            inspector.read_memory(&mut snapshot, service, address, length, follow).await
+        }
+        InspectionRequest::WriteMemory { service, address, data } => {
+            inspector.write_memory(&mut snapshot, service, address, &data).await.map(|()| ScanEnd::Complete)
+        }
+    };
+
+    // Also after a failure: what was read before it is still true.
+    shared.show(&snapshot);
+    if let Err(error) = inspector.close().await {
+        log::debug!("The device did not confirm the end of the connection: {error}");
+    }
+
+    end
+}

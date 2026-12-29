@@ -1873,3 +1873,405 @@ fn the_forms_for_sending_draw_in_both_languages() {
     harness.run_steps(5);
     save(&mut harness, "send-secured-service");
 }
+
+// ================================================================================
+// Looking into a device
+// ================================================================================
+
+/// The page for a device, with the address of the one that the stand-in has.
+fn device_page<'a>() -> Harness<'a, App> {
+    let mut harness = expert_monitor([]);
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    enter(&mut harness, "Device address", "1.1.5");
+
+    harness
+}
+
+fn wait_for_device(harness: &mut Harness<'_, App>) {
+    wait_until(harness, |harness| harness.query_by_label("Done").is_some());
+    // A table has its rows in place only after it was drawn once.
+    harness.run_steps(3);
+}
+
+/// How many rows, of the table or of the octets, have `text`.
+fn device_rows(harness: &Harness<'_, App>, role: Role, text: &str) -> usize {
+    let has_text = |label: String| label.contains(text);
+
+    harness.query_all_by_role(role).filter(|row| row.accesskit_node().label().is_some_and(has_text)).count()
+}
+
+/// Show the properties of the object at `index`, or put them away.
+fn fold_object(harness: &mut Harness<'_, App>, index: usize) {
+    let [open, closed] = [icons::COLLAPSE, icons::EXPAND].map(|icon| format!("{icon} {index}"));
+    let button = harness.query_by_label(&closed).or_else(|| harness.query_by_label(&open));
+    button.expect("the object is in sight").click();
+    harness.run_steps(3);
+}
+
+fn click_property(harness: &mut Harness<'_, App>, text: &str) {
+    let has_text = |label: String| label.contains(text);
+    let mut rows = harness.query_all_by_role(Role::Row);
+    let row = rows.find(|row| row.accesskit_node().label().is_some_and(has_text)).unwrap_or_else(|| {
+        let labels = harness.query_all_by_role(Role::Row).filter_map(|row| row.accesskit_node().label());
+
+        panic!("{text} is not among {:#?}", labels.collect::<Vec<_>>())
+    });
+    row.click();
+    drop(rows);
+    harness.run_steps(3);
+}
+
+/// Replace the value of the selected property, whose field has the focus.
+fn type_value(harness: &mut Harness<'_, App>, text: &str) {
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text(text.into()));
+    harness.run_steps(3);
+}
+
+fn is_disabled(harness: &Harness<'_, App>, button: &str) -> bool {
+    harness.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled()
+}
+
+#[test]
+fn the_properties_of_a_device_are_scanned_read_and_written_in_one_place() {
+    let mut harness = device_page();
+    harness.get_by_label("A scan lists all properties of the device.");
+    assert!(is_disabled(&harness, "Read all"));
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_for_device(&mut harness);
+    harness.get_by_label("Mask 07B0");
+    let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::Row, text);
+    assert_eq!(rows(&harness, "0 0 Device"), 1);
+    assert_eq!(rows(&harness, "PID_"), 0, "the objects are closed");
+    fold_object(&mut harness, 0);
+    assert_eq!(rows(&harness, "1 11 PID_SERIAL_NUMBER 22 PDT_GENERIC_06"), 1);
+    fold_object(&mut harness, 0);
+    assert_eq!(rows(&harness, "PID_SERIAL_NUMBER"), 0);
+
+    // The values are read when they are asked for.
+    fold_object(&mut harness, 1);
+    assert_eq!(rows(&harness, "Loaded"), 0);
+    press_button(&mut harness, "Read all");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "1 1 01 Loaded"), 1, "the octets and what they mean");
+
+    // The first table has two group addresses.
+    click_property(&mut harness, "PID_TABLE");
+    assert!(is_disabled(&harness, "Write"), "there is nothing to write");
+
+    // Half an element is no value.
+    type_value(&mut harness, "0A 03 0A");
+    harness.get_by_label("Each element has 2 octets");
+    assert!(is_disabled(&harness, "Write"));
+    type_value(&mut harness, "0A 03");
+    harness.get_by_label("The elements that are missing here stay in the device");
+    assert!(is_disabled(&harness, "Write"));
+
+    // Only the element that is another one is written, and a new one.
+    type_value(&mut harness, "0A 03 0B 01 0B 02");
+    harness.get_by_label("0A 04");
+    harness.get_by_label("0B 01 0B 02");
+    press_button(&mut harness, "Write");
+    wait_for_device(&mut harness);
+    wait_until(&mut harness, |harness| rows(harness, "0A 03 0B 01 0B 02 2563, 2817, 2818") == 1);
+    assert!(is_disabled(&harness, "Write"), "it is written");
+}
+
+#[test]
+fn a_function_property_is_called() {
+    let mut harness = device_page();
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_for_device(&mut harness);
+
+    fold_object(&mut harness, 5);
+    click_property(&mut harness, "PID_SECURITY_MODE");
+    type_value(&mut harness, "00 00");
+    press_button(&mut harness, "Read state");
+    wait_until(&mut harness, |harness| {
+        harness.query_by_label("Answer, with the return code in front: 00 01 00 00").is_some()
+    });
+}
+
+#[test]
+fn the_telegrams_and_their_fields_are_in_sight_below_a_device() {
+    let mut harness = expert_monitor([secured_key_write(&TOOL_KEY, 1), key_write_on_rf()]);
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    harness.run_steps(3);
+    click_entry(&mut harness, "1");
+
+    let device = harness.get_by_role_and_label(Role::TextInput, "Device address").rect();
+    let entries: Vec<_> = harness.query_all_by_role(Role::Row).map(|row| row.rect()).collect();
+    let fields = field(&harness, "Link layer").rect();
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|entry| device.bottom() < entry.top() && entry.bottom() < fields.top()));
+
+    // Nor can they be pushed out: drag the lower edge of the device down to the
+    // end of the window. It is above the header of the list.
+    let header = harness.get_by_role_and_label(Role::ColumnHeader, "Service").rect();
+    let edge = egui::pos2(header.center().x, header.top() - 2.0);
+    let far_down = egui::pos2(edge.x, 5000.0);
+    harness.drag_at(edge);
+    harness.run_steps(2);
+    harness.hover_at(far_down);
+    harness.run_steps(3);
+    harness.drop_at(far_down);
+    harness.run_steps(3);
+    let moved = harness.get_by_role_and_label(Role::ColumnHeader, "Service").rect();
+    assert!(moved.top() > header.top() + 50.0, "the edge was dragged");
+    assert_eq!(harness.query_all_by_role(Role::Row).count(), 2);
+    assert!(field(&harness, "Link layer").rect().top() < harness.ctx.content_rect().bottom());
+
+    // The height is kept, and can be more than all there is where the window is
+    // lower the next time.
+    let window = harness.ctx.content_rect().size();
+    harness.set_size(egui::vec2(window.x, window.y - 250.0));
+    harness.run_steps(3);
+    let bottom = harness.ctx.content_rect().bottom();
+    assert!(harness.query_all_by_role(Role::Row).any(|row| row.rect().bottom() < bottom));
+    assert!(harness.query_by_label_contains("Link layer").is_some_and(|it| it.rect().bottom() < bottom));
+}
+
+/// It need not be in the list, and there need not be one.
+#[test]
+fn a_property_is_added_by_its_number_and_called() {
+    let mut harness = device_page();
+    enter(&mut harness, "Object", "0");
+    enter(&mut harness, "ID", "242");
+    press_button(&mut harness, &format!("{} Add", icons::ADD));
+    wait_for_device(&mut harness);
+    assert_eq!(device_rows(&harness, Role::Row, "Obj. 0 242"), 1);
+    harness.get_by_label("The device does not describe this property. It can be a value or a function");
+
+    // It has the focus.
+    harness.event(egui::Event::Text("00".into()));
+    harness.run_steps(3);
+    assert!(!is_disabled(&harness, "Write"));
+    press_button(&mut harness, "Call");
+    wait_until(&mut harness, |harness| {
+        harness.query_by_label("Answer, with the return code in front: 00 00 00").is_some()
+    });
+
+    // The other ones come with a scan, and this one stays.
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_for_device(&mut harness);
+    // Adding one opens its object, where it would be if it was listed.
+    assert_eq!(device_rows(&harness, Role::Row, "PID_SERIAL_NUMBER"), 1);
+    fold_object(&mut harness, 0);
+    assert_eq!(device_rows(&harness, Role::Row, "Obj. 0 242"), 1);
+
+    // One far down the list is scrolled to.
+    for object in (1..5).rev() {
+        fold_object(&mut harness, object);
+    }
+    enter(&mut harness, "ID", "0");
+    press_button(&mut harness, &format!("{} Add", icons::ADD));
+    wait_for_device(&mut harness);
+    // The click into the field was in the middle of the number.
+    assert_eq!(device_rows(&harness, Role::Row, "Obj. 0 2402"), 1);
+}
+
+#[test]
+fn several_properties_or_a_whole_object_are_read_at_once() {
+    let mut harness = device_page();
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_for_device(&mut harness);
+    fold_object(&mut harness, 0);
+    fold_object(&mut harness, 1);
+    let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::Row, text);
+    let click = |harness: &mut Harness<'_, App>, text: &str, modifiers: Modifiers| {
+        let has_text = |label: String| label.contains(text);
+        let mut found = harness.query_all_by_role(Role::Row);
+        let row = found.find(|row| row.accesskit_node().label().is_some_and(has_text)).expect("it is in sight");
+        row.click_modifiers(modifiers);
+        drop(found);
+        harness.run_steps(3);
+    };
+
+    // The first object has 1, 11 and 14, and Shift takes what is between.
+    click(&mut harness, "0 1 PID_OBJECT_TYPE", Modifiers::NONE);
+    click(&mut harness, "PID_DEVICE_CONTROL", Modifiers::SHIFT);
+    click(&mut harness, "PID_OBJECT_TYPE", Modifiers::COMMAND);
+    assert!(is_disabled(&harness, "Write"), "only one can be changed at a time");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "3 2 1 1 00 FA 01 02 03 04"), 1);
+    assert_eq!(rows(&harness, "PID_OBJECT_TYPE 4 PDT_UNSIGNED_INT 3 2 1 1"), 0, "it was taken out again");
+    assert_eq!(rows(&harness, "Loaded"), 0);
+
+    click(&mut harness, "1 1 AddressTable", Modifiers::NONE);
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "Loaded"), 1);
+    assert_eq!(rows(&harness, "0A 03 0A 04"), 1);
+    assert_eq!(rows(&harness, "00 00 Device"), 0, "the other object is not read");
+}
+
+/// Ask for the octets from `start` to `end`. The first one can be typed over then.
+fn read_octets(harness: &mut Harness<'_, App>, start: &str, end: &str) {
+    enter(harness, "From address (hexadecimal)", start);
+    enter(harness, "to", end);
+    press_button(harness, "Read");
+    wait_for_device(harness);
+}
+
+#[test]
+fn octets_of_the_memory_are_typed_over_and_only_those_are_written() {
+    let mut harness = device_page();
+    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.run_steps(3);
+    read_octets(&mut harness, "4000", "402F");
+    let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::ListItem, text);
+    assert_eq!(rows(&harness, "4020 20 21 22"), 1);
+    assert_eq!(rows(&harness, "4030"), 0, "the last address is the end");
+    assert!(is_disabled(&harness, "Write"));
+
+    // The third octet stays, although it is typed again.
+    harness.event(egui::Event::Text("EEFF02".into()));
+    harness.key_press(Key::ArrowDown);
+    harness.event(egui::Event::Text("AA".into()));
+    harness.run_steps(3);
+    assert_eq!(rows(&harness, "4000 EE FF 02 03"), 1);
+    assert_eq!(rows(&harness, "4010 10 11 12 AA"), 1);
+    for text in ["00 01", "EE FF", "13", "AA"] {
+        harness.get_by_label(text);
+    }
+
+    press_button(&mut harness, "Write");
+    wait_until(&mut harness, |harness| harness.query_by_label("AA").is_none());
+    wait_for_device(&mut harness);
+    assert!(is_disabled(&harness, "Write"), "all is written");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "4000 EE FF 02 03"), 1);
+    assert_eq!(rows(&harness, "4010 10 11 12 AA"), 1);
+
+    // What was typed can be taken back.
+    harness.key_press(Key::ArrowUp);
+    harness.key_press(Key::Home);
+    harness.event(egui::Event::Text("77".into()));
+    harness.run_steps(3);
+    assert_eq!(rows(&harness, "4000 77 FF"), 1);
+    press_button(&mut harness, "Discard changes");
+    harness.run_steps(3);
+    assert_eq!(rows(&harness, "4000 EE FF"), 1);
+
+    // The same octets with another service, which has to be asked for them.
+    harness.get_by_role_and_label(Role::ComboBox, "Service").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("A_UserMemory").last().expect("the list is open").click();
+    harness.run_steps(3);
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "4000 EE FF 02 03"), 1);
+}
+
+/// The memory of the device begins at 4000h.
+#[test]
+fn octets_that_the_device_does_not_give_are_dashes_and_cannot_be_changed() {
+    let mut harness = device_page();
+    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.run_steps(3);
+    read_octets(&mut harness, "3FFA", "4009");
+    let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::ListItem, text);
+    assert_eq!(rows(&harness, "3FFA -- -- -- -- -- -- 00 01 02 03 04 05 06 07 08 09"), 1);
+    harness.get_by_label_contains("Some of it was not read");
+
+    harness.event(egui::Event::Text("12".into()));
+    harness.run_steps(3);
+    assert_eq!(rows(&harness, "3FFA -- -- -- -- -- -- 00 01"), 1);
+    assert!(is_disabled(&harness, "Write"));
+}
+
+#[test]
+fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
+    let synchronize = format!("{} Synchronize sequence numbers", icons::RELOAD);
+
+    // Nothing is known of this one's keys, so it has no numbers.
+    let harness = device_page();
+    assert!(harness.query_by_label(&synchronize).is_none());
+
+    // A keyring file has a key, and nowhere to keep numbers.
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = keyring(&directory);
+    let mut harness = expert_monitor([]);
+    open_keyring(&mut harness, &file, "secret");
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    enter(&mut harness, "Device address", "1.1.100");
+    harness.get_by_label_contains("take the sequence numbers of a project");
+    assert!(harness.get_by_role_and_label(Role::Button, &synchronize).accesskit_node().is_disabled());
+
+    let (project, mut harness) = monitor_with_keys();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().replace_key(&key, &"11".repeat(16)).expect("the key can be stored");
+    set_expert_mode(true);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    enter(&mut harness, "Device address", "1.1.100");
+    press_button(&mut harness, &synchronize);
+    wait_for_device(&mut harness);
+    harness.get_by_label("Our next number:");
+    harness.get_by_label(&next_number(&project).to_string());
+}
+
+/// A write to a device is not for everybody, and nothing asks a device without
+/// a connection.
+#[test]
+fn the_page_for_a_device_needs_the_expert_mode_and_a_connection() {
+    let harness = monitor(Theme::Light, []);
+    let button = format!("{} Device", icons::DEVICE.glyph);
+    assert!(harness.query_by_role_and_label(Role::Button, &button).is_none());
+
+    let mut harness = monitor(Theme::Light, []);
+    set_expert_mode(true);
+    harness.run_steps(3);
+    press_button(&mut harness, &button);
+    enter(&mut harness, "Device address", "1.1.5");
+    harness.get_by_label("Start the monitor for telegrams to ask a device");
+    let scan = format!("{} Scan", icons::SEARCH);
+    let scan = harness.get_by_role_and_label(Role::Button, &scan);
+    assert!(scan.accesskit_node().is_disabled());
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_page_for_a_device_can_be_drawn() {
+    let mut harness = expert_monitor((1..9).map(|sequence| secured_key_write(&TOOL_KEY, sequence)));
+    click_entry(&mut harness, "3");
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    enter(&mut harness, "Device address", "1.1.5");
+    press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
+    wait_for_device(&mut harness);
+    press_button(&mut harness, "Read all");
+    wait_for_device(&mut harness);
+    fold_object(&mut harness, 0);
+    fold_object(&mut harness, 1);
+    click_property(&mut harness, "PID_TABLE");
+    type_value(&mut harness, "0A 03 0B 01");
+    save_picture(&mut harness, "device-properties");
+    enter(&mut harness, "Object", "0");
+    enter(&mut harness, "ID", "242");
+    press_button(&mut harness, &format!("{} Add", icons::ADD));
+    wait_for_device(&mut harness);
+    harness.event(egui::Event::Text("00".into()));
+    harness.run_steps(3);
+    press_button(&mut harness, "Call");
+    wait_for_device(&mut harness);
+    save_picture(&mut harness, "device-by-number");
+
+    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.run_steps(3);
+    read_octets(&mut harness, "3FF0", "4060");
+    harness.key_press(Key::ArrowDown);
+    harness.event(egui::Event::Text("EEFF".into()));
+    harness.run_steps(3);
+    save_picture(&mut harness, "device-memory");
+}
+
+fn save_picture(harness: &mut Harness<'_, App>, name: &str) {
+    let picture = harness.render().expect("the adapter draws");
+
+    if let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) {
+        picture.save(directory.join(format!("{name}.png"))).expect("the directory can be written to");
+    }
+}

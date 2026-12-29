@@ -6,6 +6,7 @@ use std::time::SystemTime;
 
 use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{KeyKind, KeyName, KeyOwner, Keys, KnownKey};
+use zweidraehte_download::access::Credential;
 use zweidraehte_ets_files::keyring::Keyring;
 use zweidraehte_project::{
     KeyId, KeyKind as StoredKind, KeyMaterialSource, KeyRecord, KeyScope, KeyStoreError, NetSecurityPolicy,
@@ -200,6 +201,23 @@ impl KeyRing {
 
     pub fn is_empty(&self) -> bool {
         self.devices.is_empty() && self.groups.values().all(|group| group.keys.is_empty())
+    }
+
+    /// What the connection to the device at `address` can be secured with, the
+    /// key that it should have now first.
+    ///
+    /// Whether it has to be secured at all, only the device can tell: one that
+    /// is not in security mode has a key as well.
+    pub fn credentials(&self, address: IndividualAddress) -> Vec<(KeyName, Credential)> {
+        let devices = self.devices.iter().filter(|device| device.address == Some(address));
+
+        devices
+            .flat_map(|device| {
+                let credential = |key: &NamedKey| Credential::Secure { key: key.key.clone(), serial: device.serial };
+
+                device.keys.iter().map(move |key| (key.name, credential(key)))
+            })
+            .collect()
     }
 
     fn add_device(&mut self, device: DeviceKeys) {
@@ -399,6 +417,8 @@ mod tests {
         assert_eq!(first_octets(both.of_group(LIGHTS)), [1, 7]);
         assert_eq!(first_octets(both.of_device(BUTTON)), [5, 6]);
         assert_eq!(first_octets(both.of_serial_number(SERIAL)), [5, 6]);
+        let credentials = both.credentials(BUTTON).into_iter().map(|(_, credential)| credential);
+        assert_eq!(credentials.collect::<Vec<_>>(), [5, 6].map(|octet| Credential::secure([octet; 16], Some(SERIAL))));
     }
 
     /// A load that ends makes the project forget the key it replaced, and the

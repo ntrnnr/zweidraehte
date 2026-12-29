@@ -54,6 +54,9 @@ pub struct Hex<'a> {
     pub cursor: Option<usize>,
     /// Which octets are different on the other side, one entry for each.
     pub differing: &'a [bool],
+    /// Stands for an octet that is not written, if it is not to be two faint
+    /// dots.
+    pub gap: Option<&'static str>,
 }
 
 impl Hex<'_> {
@@ -142,7 +145,7 @@ impl Hex<'_> {
     /// Two digits, or dots for what is not written or not to be seen.
     fn text(&self, offset: usize) -> String {
         if !self.is_written(offset) {
-            "··".into()
+            self.gap.unwrap_or("··").into()
         } else if self.is_hidden(offset) {
             "••".into()
         } else {
@@ -160,6 +163,7 @@ impl Hex<'_> {
 
         let is_written = self.is_written(offset);
         let colour = match owner {
+            _ if !is_written && self.gap.is_some() => palette.text_weak,
             _ if !is_written => palette.border,
             Owner::Unknown | Owner::Program => palette.text,
             owner => palette.tint(owner.tint()),

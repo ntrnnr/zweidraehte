@@ -40,6 +40,12 @@ impl ProjectSequences {
         operation(&mut session.sequence_store())
     }
 
+    /// The next number for what we send, and the next one that is taken from the
+    /// device with `serial`, to show them.
+    pub(super) fn next(&self, serial: Option<&[u8; 6]>) -> std::io::Result<(u64, Option<u64>)> {
+        self.with(|store| Ok((store.load_client_seq(), serial.map(|serial| store.load_device_seq(serial)))))
+    }
+
     /// What is only looked at. Nothing is accepted or sent because of it, as
     /// the reservation that follows fails as well.
     fn look(&self, operation: impl FnOnce(&ProjectSeqStore) -> u64) -> u64 {

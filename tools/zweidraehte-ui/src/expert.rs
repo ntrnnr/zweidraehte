@@ -496,6 +496,7 @@ impl PlanView {
                 marked: self.marked.clone(),
                 cursor: self.cursor,
                 differing,
+                gap: None,
             };
             let clicked = ui.push_id(self.segment, |ui| hex.show(ui, self.reveal.take())).inner;
 
