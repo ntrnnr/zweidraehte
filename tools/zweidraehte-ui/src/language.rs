@@ -403,6 +403,10 @@ pub struct Texts {
     pub key_replaced: &'static str,
     pub key_missing: &'static str,
     pub keyring_empty: &'static str,
+    /// These take the name of the project.
+    pub keyring_import_help: fn(&str) -> String,
+    pub keyring_export_help: fn(&str) -> String,
+    pub keyring_needs_project: &'static str,
     pub our_next_number: fn(u64) -> String,
     /// The number before and after.
     pub ours_raised: fn(&str) -> String,

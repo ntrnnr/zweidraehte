@@ -60,8 +60,10 @@ use crate::dialog::{self, Choice, Heading};
 use crate::icons;
 use crate::language::texts;
 use crate::navigation::Item;
+use crate::secrets::KeyringUse;
 use crate::settings::expert_mode;
 use crate::theme::Palette;
+use crate::workspace::Message;
 use composer::{Composer, Kind};
 use device::{DevicePage, Wanted};
 use fields::Fields;
@@ -131,6 +133,8 @@ pub struct Monitor {
     shows_keyring: bool,
     /// The page for the device leads there.
     wants_keyring: bool,
+    /// Only the project can do this.
+    keyring_use: Option<KeyringUse>,
     /// The devices that something was written to from that page, until
     /// [`take_changed`](Self::take_changed).
     changed: Vec<IndividualAddress>,
@@ -515,6 +519,15 @@ impl Monitor {
         std::mem::take(&mut self.wants_keyring).then_some(Page::Keyring)
     }
 
+    /// What to do with the keys of the project, once after it was asked for.
+    pub fn take_keyring_use(&mut self) -> Option<KeyringUse> {
+        self.keyring_use.take()
+    }
+
+    pub fn tell_of_keyring(&mut self, message: Message) {
+        self.keyring.tell(message);
+    }
+
     /// The devices that were written to by hand since the last call. What was
     /// read from them before is not what they hold now.
     ///
@@ -690,9 +703,14 @@ impl Monitor {
         let is_connected = self.can_ask_devices();
         let protection = Protection { names: &self.names, keys: self.keys.ring() };
 
-        let wanted = match self.keyring.show(ui, protection, &self.device, is_connected) {
+        let project = self.names.source();
+        let wanted = match self.keyring.show(ui, protection, project, &self.device, is_connected) {
             Some(KeyringAction::Synchronize { devices, accepted }) => self.device.synchronize(devices, accepted),
             Some(KeyringAction::Stop) => Some(self.device.stop()),
+            Some(KeyringAction::Exchange(does)) => {
+                self.keyring_use = Some(does);
+                None
+            }
             Some(KeyringAction::OpenFile) => {
                 self.keys.pick_file(ui.ctx());
                 None

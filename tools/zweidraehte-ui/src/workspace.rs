@@ -435,7 +435,8 @@ enum Side {
     Operations,
 }
 
-enum Message {
+/// What came of something that the user asked for.
+pub enum Message {
     Notice(String),
     Problem(String),
 }
@@ -603,11 +604,8 @@ impl Workspace {
     fn refresh(&mut self, ui: &Ui) {
         self.look_for_outside_edits(ui);
         // Another question may have come up while the file was chosen.
-        if self.dialog.is_none()
-            && let Some((does, files)) = self.keyrings.take()
-            && let Some(file) = files.into_iter().next()
-        {
-            self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
+        if self.dialog.is_none() {
+            self.take_keyring_file();
         }
         // Nobody waits for them once the dialog is closed.
         if let Some(((), files)) = self.certificate_images.take()
@@ -997,7 +995,11 @@ impl Workspace {
                 let question = removal_question(&self.session, item, &key);
                 self.dialog = question.map(|question| Dialog::RemoveKey { key, question });
             }
-            Request::Keyring(does) => self.pick_keyring(ui, does),
+            Request::Keyring(does) => {
+                if let Some(problem) = self.pick_keyring(ui, does) {
+                    self.message = Some(problem);
+                }
+            }
             Request::AddCertificates => match CertificateForm::new(&self.session) {
                 Ok(form) => self.dialog = Some(Dialog::Certificates(form)),
                 Err(problem) => self.message = Some(Message::Problem(problem)),
@@ -1025,12 +1027,12 @@ impl Workspace {
         self.certificate_images.show_for_several(ui.ctx(), (), dialog);
     }
 
-    /// Ask which file to read the keys from, or to write them to.
-    fn pick_keyring(&mut self, ui: &Ui, does: KeyringUse) {
+    /// Ask which file to read the keys from, or to write them to. Returns why
+    /// that is not possible now.
+    pub fn pick_keyring(&mut self, ui: &Ui, does: KeyringUse) -> Option<Message> {
         // The keys belong to the project as it is on disk.
         if self.session.editor().has_unsaved_edits() {
-            self.message = Some(Message::Problem(texts().save_before_keyring.to_owned()));
-            return;
+            return Some(Message::Problem(texts().save_before_keyring.to_owned()));
         }
 
         let dialog = AsyncFileDialog::new().add_filter(texts().keyring, &["knxkeys"]);
@@ -1043,6 +1045,53 @@ impl Workspace {
                 let name = format!("{}.knxkeys", project_name(self.session.editor().path()));
                 let dialog = dialog.set_title(texts().export_keyring).set_file_name(name).save_file();
                 self.keyrings.show(ui.ctx(), does, dialog);
+            }
+        }
+
+        None
+    }
+
+    fn take_keyring_file(&mut self) {
+        if let Some((does, files)) = self.keyrings.take()
+            && let Some(file) = files.into_iter().next()
+        {
+            self.dialog = Some(Dialog::Keyring(KeyringForm::new(file, does)));
+        }
+    }
+
+    /// Go on with the import or export of a keyring while the project itself is
+    /// not on screen. Returns what came of it.
+    pub fn exchange_keyring(&mut self, ui: &Ui) -> Option<Message> {
+        if self.dialog.is_none() {
+            self.take_keyring_file();
+        }
+
+        // Another dialog waits until the project is in front again.
+        match self.dialog.take() {
+            Some(Dialog::Keyring(form)) => self.show_keyring_form(ui, form),
+            other => {
+                self.dialog = other;
+                None
+            }
+        }
+    }
+
+    /// Returns what came of it, once it is done.
+    fn show_keyring_form(&mut self, ui: &Ui, mut form: KeyringForm) -> Option<Message> {
+        let done = match form.show(ui) {
+            Some(true) => form.apply(&mut self.session),
+            Some(false) => return None,
+            None => None,
+        };
+
+        match done {
+            Some(done) => {
+                self.keys_changed();
+                Some(Message::Notice(done))
+            }
+            None => {
+                self.dialog = Some(Dialog::Keyring(form));
+                None
             }
         }
     }
@@ -1295,17 +1344,11 @@ impl Workspace {
                 None => self.dialog = Some(Dialog::RenewGroupKeys { nets, question }),
             },
 
-            Some(Dialog::Keyring(mut form)) => match form.show(ui) {
-                Some(true) => match form.apply(&mut self.session) {
-                    Some(done) => {
-                        self.keys_changed();
-                        self.message = Some(Message::Notice(done));
-                    }
-                    None => self.dialog = Some(Dialog::Keyring(form)),
-                },
-                Some(false) => {}
-                None => self.dialog = Some(Dialog::Keyring(form)),
-            },
+            Some(Dialog::Keyring(form)) => {
+                if let Some(done) = self.show_keyring_form(ui, form) {
+                    self.message = Some(done);
+                }
+            }
 
             Some(Dialog::Certificates(mut form)) => {
                 match form.show(ui, &self.session) {

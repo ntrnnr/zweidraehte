@@ -563,6 +563,7 @@ impl App {
                     self.page = Page::Project(index);
                     ui.ctx().request_repaint();
                 }
+                self.exchange_keyring(ui, project);
             }
 
             // Each project has scroll positions and pane sizes of its own.
@@ -579,6 +580,27 @@ impl App {
             }
         }
         self.monitor.show_dialog(ui, &mut self.interfaces);
+    }
+
+    /// Import or export the keys of a project from the page for the keys. The
+    /// project does it, as it does from its own page. `shown` is the one whose
+    /// keys are there.
+    fn exchange_keyring(&mut self, ui: &Ui, shown: Option<usize>) {
+        if let Some(does) = self.monitor.take_keyring_use()
+            && let Some(index) = shown
+            && let Some(problem) = self.projects[index].pick_keyring(ui, does)
+        {
+            self.monitor.tell_of_keyring(problem);
+        }
+
+        // One dialog at a time. The names may be from another project by the
+        // time that the file is chosen.
+        if !self.monitor.has_dialog()
+            && let Some(done) = self.projects.iter_mut().find_map(|project| project.exchange_keyring(ui))
+        {
+            self.monitor.tell_of_keyring(done);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_problem(&mut self, ui: &mut Ui) {

@@ -2347,6 +2347,44 @@ fn the_page_for_the_keys_lists_all_that_a_keyring_file_has() {
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Commissioning password a password"), 1);
 }
 
+/// The project does it, but stays where it is.
+#[test]
+fn the_keys_of_a_project_are_exported_and_imported_from_their_page() {
+    let (project, mut harness) = monitor_with_two_keys();
+    let file = project.path.with_file_name("house.knxkeys");
+
+    harness.state_mut().workspace_mut().choose_keyring(KeyringUse::Export, file.clone());
+    harness.run_steps(3);
+    type_property(&mut harness, "Password", "secret");
+    press_button(&mut harness, "Export");
+    harness.get_by_label_contains("Keys exported to");
+    assert!(file.exists());
+
+    harness.state_mut().workspace_mut().choose_keyring(KeyringUse::Import, file);
+    harness.run_steps(3);
+    type_property(&mut harness, "Password", "secret");
+    harness.key_press(Key::Enter);
+    harness.run_steps(3);
+    harness.get_by_label_contains("Keyring imported");
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Actuator"), 1, "the page is still there");
+}
+
+/// The keys go with the project as it is on disk.
+#[test]
+fn the_keys_of_a_project_with_unsaved_edits_are_not_exported() {
+    let (_project, mut harness) = monitor_with_two_keys();
+    let export = format!("{} Export", icons::EXPORT);
+    harness.state_mut().editor_mut().set_language(Some("de-DE")).expect("the language can be set");
+    harness.run_steps(3);
+    press_button(&mut harness, &export);
+    harness.get_by_label("The project must be saved first.");
+
+    // Without a project there is nothing to export.
+    let mut harness = monitor(Theme::Light, []);
+    press_button(&mut harness, &keyring_button());
+    assert!(is_disabled(&harness, &export));
+}
+
 /// The old key is needed for a device that was not programmed since.
 #[test]
 fn a_replaced_key_has_a_row_of_its_own() {

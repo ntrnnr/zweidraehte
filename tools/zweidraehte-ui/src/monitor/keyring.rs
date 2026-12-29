@@ -6,7 +6,7 @@
 //! TODO: The access keys of a project, which are no keys of Data Secure.
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
 use eframe::egui::{Align, Button, Frame, Label, Layout, Margin, Panel, RichText, Sense, Ui, WidgetInfo, accesskit};
@@ -21,10 +21,13 @@ use zweidraehte_editor::monitor::{
 use super::device::DevicePage;
 use super::protection::Protection;
 use super::synchronization::Outcome;
+use crate::home::project_name;
 use crate::icons;
 use crate::language::texts;
+use crate::secrets::KeyringUse;
 use crate::theme::Palette;
-use crate::widgets::tab_button;
+use crate::widgets::{message_bar, tab_button};
+use crate::workspace::Message;
 
 const ROW_HEIGHT: f32 = 24.0;
 /// Room for 32 digits.
@@ -45,6 +48,8 @@ pub struct KeyringPage {
     shows_keys: bool,
     selected: BTreeSet<IndividualAddress>,
     numbers: Numbers,
+    /// What came of the last import or export.
+    message: Option<Message>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -77,7 +82,10 @@ pub enum KeyringAction {
         accepted: Option<SequenceBehind>,
     },
     Stop,
+    /// Look into a file, without a project taking anything from it.
     OpenFile,
+    /// Have the project import keys, or export its own.
+    Exchange(KeyringUse),
 }
 
 #[derive(Default)]
@@ -152,6 +160,10 @@ impl KeyringPage {
         self.numbers.follow(project);
     }
 
+    pub fn tell(&mut self, message: Message) {
+        self.message = Some(message);
+    }
+
     /// Draw the tabs of the page, which are in the head of its pane.
     pub fn show_tabs(&mut self, ui: &mut Ui) {
         for (tab, icon, name) in [
@@ -165,11 +177,13 @@ impl KeyringPage {
         }
     }
 
-    /// Draw the page below its tabs. `asker` is who asks devices.
+    /// Draw the page below its tabs. `project` is where the keys are from,
+    /// except those of opened files. `asker` is who asks devices.
     pub fn show(
         &mut self,
         ui: &mut Ui,
         protection: Protection<'_>,
+        project: Option<&Path>,
         asker: &DevicePage,
         is_connected: bool,
     ) -> Option<KeyringAction> {
@@ -182,9 +196,19 @@ impl KeyringPage {
         let tools = toolbar.show(ui, |ui| {
             ui.set_width(ui.available_width());
 
-            ui.horizontal_wrapped(|ui| self.show_tools(ui, protection, asker, is_connected)).inner
+            ui.horizontal_wrapped(|ui| self.show_tools(ui, protection, project, asker, is_connected)).inner
         });
         let mut action = tools.inner;
+
+        let message = self.message.as_ref().map(|message| match message {
+            Message::Problem(text) => (icons::PROBLEM, palette.error, text),
+            Message::Notice(text) => (icons::INFORMATION, palette.text, text),
+        });
+        if let Some((icon, colour, text)) = message
+            && message_bar(ui, "keyring message", icon, colour, text)
+        {
+            self.message = None;
+        }
 
         let can_ask = is_connected && asker.is_free() && protection.has_numbers();
         if self.tab == Tab::Devices
@@ -239,6 +263,7 @@ impl KeyringPage {
         &mut self,
         ui: &mut Ui,
         protection: Protection<'_>,
+        project: Option<&Path>,
         asker: &DevicePage,
         is_connected: bool,
     ) -> Option<KeyringAction> {
@@ -246,6 +271,18 @@ impl KeyringPage {
 
         if ui.button(format!("{} {}", icons::OPEN, texts().monitor_keys_open)).clicked() {
             action = Some(KeyringAction::OpenFile);
+        }
+
+        let name = project.map(project_name).unwrap_or_default();
+        for (does, icon, text, help) in [
+            (KeyringUse::Import, icons::IMPORT, texts().import, (texts().keyring_import_help)(&name)),
+            (KeyringUse::Export, icons::EXPORT, texts().export, (texts().keyring_export_help)(&name)),
+        ] {
+            let button = ui.add_enabled(project.is_some(), Button::new(format!("{icon} {text}")));
+            let button = button.on_hover_text(help).on_disabled_hover_text(texts().keyring_needs_project);
+            if button.clicked() {
+                action = Some(KeyringAction::Exchange(does));
+            }
         }
         let (icon, name) = if self.shows_keys {
             (icons::HIDE, texts().monitor_hide_keys)

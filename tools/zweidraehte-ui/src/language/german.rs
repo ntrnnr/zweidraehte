@@ -338,6 +338,11 @@ pub const TEXTS: Texts = Texts {
     key_replaced: "ersetzt",
     key_missing: "keiner",
     keyring_empty: "Solche Schlüssel sind nicht bekannt. Sie kommen aus einem Projekt oder aus einer Schlüsselbund-Datei.",
+    keyring_import_help: |project| {
+        format!("Übernimmt die Schlüssel aus einer Schlüsselbund-Datei in das Projekt {project}")
+    },
+    keyring_export_help: |project| format!("Schreibt die Schlüssel des Projekts {project} in eine Schlüsselbund-Datei"),
+    keyring_needs_project: "Dafür muss ein Projekt geöffnet sein",
     our_next_number: |number| format!("Unsere nächste Nummer: {number}"),
     ours_raised: |raised| format!("unsere: {raised}"),
     synchronize_with: |key| format!("Abgleichen mit: {key}"),
