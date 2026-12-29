@@ -498,8 +498,8 @@ impl App {
                 project.forget_readings(address);
             }
         }
-        if self.monitor.take_wanted() {
-            self.monitor_panes.show_device();
+        if let Some(page) = self.monitor.take_wanted() {
+            self.monitor_panes.open(page);
             self.page = Page::Monitor;
         }
 

@@ -1,7 +1,7 @@
 //! Looks into a device, beside the telegrams that this makes.
 //!
 //! ```text
-//! / Search \/ Overview \/ Properties \/ Memory \/ Security \
+//! / Search \/ Overview \/ Properties \/ Memory \
 //! | address | security                       |
 //! | Scan  Read  Write                        |
 //! +------------------------------------------+
@@ -31,7 +31,7 @@ use zweidraehte_download::AddressSpace;
 use zweidraehte_download::access::{Credential, PropertyDescription};
 use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent};
 use zweidraehte_editor::monitor::{
-    InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SearchRequest,
+    InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SearchRequest, SequenceBehind,
 };
 use zweidraehte_inspect::{Findings, MemoryService, Object, Property, Reading, Snapshot};
 use zweidraehte_proto::dpt::InterfaceObjectType;
@@ -42,7 +42,7 @@ use super::composer::{read_octets, text_field};
 use super::names::Names;
 use super::protection::Protection;
 use super::search::SearchPanel;
-use super::security::{Choice, SecurityPanel};
+use super::synchronization::{Outcome, Synchronization};
 use crate::columns::MIN_WIDTH;
 use crate::expert::{connected, flag_text, table_label};
 use crate::hex::{Hex, IN_A_ROW, Owner};
@@ -101,11 +101,11 @@ pub struct DevicePage {
     tab: Tab,
 
     search: SearchPanel,
-    secured: SecurityPanel,
     /// The last request was a search.
     is_searching: bool,
     /// The last request was for sequence numbers.
     is_synchronizing: bool,
+    opens_keyring: bool,
     /// The device to look into once the search has ended.
     opens_next: Option<IndividualAddress>,
 
@@ -115,8 +115,8 @@ pub struct DevicePage {
     state: InspectionState,
     answer: Option<Vec<u8>>,
     restart_time: Option<Duration>,
-    /// The synchronisation of all devices of the project, until something else
-    /// is asked.
+    synchronization: Synchronization,
+    /// The synchronisation of several devices, until something else is asked.
     round: Option<Round>,
     /// The master reset that is being filled in.
     reset: Option<Reset>,
@@ -180,8 +180,6 @@ enum Tab {
     #[default]
     Properties,
     Memory,
-    /// Only where devices have keys.
-    Security,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -193,9 +191,18 @@ struct Area {
 
 /// What the page wants from the monitor.
 pub enum Wanted {
-    Ask { device: InspectedDevice, request: InspectionRequest, known: Option<Snapshot> },
-    Search { request: SearchRequest, known: Findings },
+    Ask {
+        device: InspectedDevice,
+        request: InspectionRequest,
+        known: Option<Snapshot>,
+    },
+    Search {
+        request: SearchRequest,
+        known: Findings,
+    },
     Stop,
+    /// To see the sequence numbers of the devices.
+    Keyring,
 }
 
 impl DevicePage {
@@ -236,7 +243,7 @@ impl DevicePage {
         }
         let Some(asked) = self.asked else { return };
 
-        self.secured.take(asked, &inspection, self.is_synchronizing);
+        self.synchronization.take(asked, &inspection, self.is_synchronizing);
         self.state = inspection.state;
         let is_in_round = self.round.as_ref().is_some_and(|round| round.is_under_way);
         // These are shown for the device that is entered, which a round goes past.
@@ -276,7 +283,7 @@ impl DevicePage {
         if let Some(round) = self.round.as_mut().filter(|round| round.is_under_way) {
             match &self.state {
                 InspectionState::Done => round.done += 1,
-                // Its row says why.
+                // The keyring says why.
                 InspectionState::Failed(_) => {}
                 InspectionState::Stopped => self.queue.clear(),
                 _ => return None,
@@ -290,21 +297,52 @@ impl DevicePage {
         Some(self.ask(device, request))
     }
 
-    /// Bring the numbers of all secured devices up to date, one by one.
-    fn begin_round(&mut self, protection: Protection<'_>) -> Option<Wanted> {
-        let secured = protection.keys.secured_devices().into_iter().filter_map(|address| {
-            let (_, credential) = protection.keys.credentials(address).into_iter().next()?;
+    /// Take over which devices have a key.
+    pub fn know_secured(&mut self, secured: BTreeSet<IndividualAddress>) {
+        self.synchronization.know(secured);
+    }
 
-            Some((InspectedDevice { address, credential }, InspectionRequest::Synchronize { accepted: None }))
-        });
-        self.queue = secured.collect();
-        let count = self.queue.len();
+    /// Bring the stored numbers of `devices` up to date, one by one. `accepted`
+    /// is the lower number of the only one.
+    pub fn synchronize(&mut self, devices: Vec<InspectedDevice>, accepted: Option<SequenceBehind>) -> Option<Wanted> {
+        let count = devices.len();
+        self.queue = devices.into_iter().map(|device| (device, InspectionRequest::Synchronize { accepted })).collect();
         let (device, request) = self.queue.pop_front()?;
 
         let wanted = self.ask(device, request);
         self.round = Some(Round { is_under_way: true, count, ..Round::default() });
 
         Some(wanted)
+    }
+
+    /// End the request that is under way, and forget those that wait for it.
+    pub fn stop(&mut self) -> Wanted {
+        self.queue.clear();
+
+        Wanted::Stop
+    }
+
+    /// Whether a device can be asked, as far as this page is concerned.
+    pub fn is_free(&self) -> bool {
+        !self.is_asking() && self.queue.is_empty()
+    }
+
+    /// What came of the synchronisation of `device`.
+    pub fn outcome(&self, device: IndividualAddress) -> Option<&Outcome> {
+        self.synchronization.outcome(device)
+    }
+
+    /// The device whose numbers are on their way.
+    pub fn synchronizing(&self) -> Option<IndividualAddress> {
+        self.asked.filter(|_| self.is_synchronizing && self.is_asking())
+    }
+
+    /// How far the synchronisation of several devices is.
+    pub fn progress(&self) -> Option<String> {
+        let round = self.round.as_ref()?;
+        let progress = (texts().inspect_round)(round.done, round.count);
+
+        Some(if round.is_under_way { format!("{progress} …") } else { progress })
     }
 
     /// The last request got nowhere, for `reason`.
@@ -334,21 +372,13 @@ impl DevicePage {
     }
 
     /// Draw the tabs of the page, which are in the head of its pane.
-    pub fn show_tabs(&mut self, ui: &mut Ui, protection: Protection<'_>) {
-        self.secured.know(protection.keys.secured_devices());
-        if self.tab == Tab::Security && self.secured.count() == 0 {
-            self.tab = Tab::Overview;
-        }
-
-        let mut tabs = vec![
+    pub fn show_tabs(&mut self, ui: &mut Ui) {
+        let tabs = [
             (Tab::Search, icons::DEVICE_SEARCH, texts().search),
             (Tab::Overview, icons::OVERVIEW, texts().inspect_overview),
             (Tab::Properties, icons::PROPERTY_LIST, texts().properties),
             (Tab::Memory, icons::MEMORY, texts().memory),
         ];
-        if self.secured.count() > 0 {
-            tabs.push((Tab::Security, icons::SECURED_DEVICES, texts().security));
-        }
         for (tab, icon, name) in tabs {
             if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
                 self.tab = tab;
@@ -384,7 +414,6 @@ impl DevicePage {
 
             ui.horizontal_wrapped(|ui| {
                 let mut searches = None;
-                let mut begins_round = false;
                 let requests: Vec<_> = match self.tab {
                     Tab::Search => {
                         self.search.suggest(self.device);
@@ -395,28 +424,16 @@ impl DevicePage {
                     Tab::Overview => self.show_overview_bar(ui, can_ask).into_iter().collect(),
                     Tab::Properties => self.show_property_bar(ui, can_ask).into_iter().collect(),
                     Tab::Memory => self.show_memory_bar(ui, can_ask),
-                    Tab::Security => {
-                        let has_numbers = protection.has_numbers();
-                        let one = Button::new(format!("{} {}", icons::RELOAD, texts().inspect_synchronize));
-                        let one = ui.add_enabled(can_ask && has_numbers && self.security > 0, one);
-                        let all = Button::new(format!("{} {}", icons::RELOAD, texts().inspect_synchronize_all));
-                        let all = ui.add_enabled(is_free && has_numbers, all);
-
-                        begins_round = all.on_hover_text(texts().inspect_synchronize_all_help).clicked();
-                        let begins_one = one.on_hover_text(texts().inspect_synchronize_help).clicked();
-
-                        begins_one.then_some(InspectionRequest::Synchronize { accepted: None }).into_iter().collect()
-                    }
                 };
                 ui.separator();
 
-                (requests, searches, begins_round, self.show_state(ui, is_connected))
+                (requests, searches, self.show_state(ui, is_connected))
             })
         });
-        let (mut requests, searches, begins_round, mut stops) = tools.inner.inner;
+        let (mut requests, searches, mut stops) = tools.inner.inner;
         // Tables go up to the edges, and text does not.
         let is_known = self.device.is_some_and(|device| self.known.contains_key(&device));
-        let has_table = self.tab == Tab::Security || self.tab == Tab::Properties && is_known;
+        let has_table = self.tab == Tab::Properties && is_known;
         let margin = if has_table { Margin::ZERO } else { Margin::symmetric(8, 0) };
         Frame::new().inner_margin(margin).show(ui, |ui| {
             match self.tab {
@@ -431,27 +448,14 @@ impl DevicePage {
                 Tab::Overview => requests.extend(self.show_overview(ui, can_ask, protection.names)),
                 Tab::Properties => self.show_properties(ui),
                 Tab::Memory => self.show_memory(ui, protection.names),
-                Tab::Security => {
-                    let asked = self.asked.filter(|_| self.is_synchronizing && self.is_asking());
-                    let can_accept = can_ask && protection.has_numbers() && self.security > 0;
-                    match self.secured.show(ui, protection.names, self.device, asked, can_accept) {
-                        // The device does not change under a request.
-                        Some(Choice::Device(device)) if !self.is_asking() => self.address = device.to_string(),
-                        Some(Choice::Accept(behind)) => {
-                            requests.push(InspectionRequest::Synchronize { accepted: Some(behind) });
-                        }
-                        _ => {}
-                    }
-                }
             }
         });
 
-        if begins_round {
-            return self.begin_round(protection);
+        if std::mem::take(&mut self.opens_keyring) {
+            return Some(Wanted::Keyring);
         }
         if stops {
-            self.queue.clear();
-            return Some(Wanted::Stop);
+            return Some(self.stop());
         }
         if let Some(request) = searches {
             // What the last request to a device said is not what is shown.
@@ -549,10 +553,9 @@ impl DevicePage {
     fn show_state(&mut self, ui: &mut Ui, is_connected: bool) -> bool {
         let palette = Palette::from_ui(ui);
 
-        // The rows of the devices say how it went for each of them.
-        if let Some(round) = self.round.as_ref().filter(|_| is_connected || self.is_asking()) {
-            let progress = (texts().inspect_round)(round.done, round.count);
-            ui.weak(if round.is_under_way { format!("{progress} …") } else { progress });
+        // The keyring says how it went for each of them.
+        if let Some(progress) = self.progress().filter(|_| is_connected || self.is_asking()) {
+            ui.weak(progress);
 
             return self.is_asking() && ui.button(format!("{} {}", icons::STOP, texts().inspect_stop)).clicked();
         }
@@ -570,9 +573,10 @@ impl DevicePage {
         ui.add(Label::new(RichText::new(text).color(colour)).wrap());
 
         // Whatever was asked, this is where it can be put right.
-        let is_behind = self.asked.is_some_and(|asked| self.asked == self.device && self.secured.is_behind(asked));
-        if is_behind && self.tab != Tab::Security && ui.button(texts().security_open).clicked() {
-            self.tab = Tab::Security;
+        let is_behind =
+            self.asked.is_some_and(|asked| self.asked == self.device && self.synchronization.is_behind(asked));
+        if is_behind {
+            self.opens_keyring = ui.button(texts().security_open).clicked();
         }
 
         self.is_asking() && ui.button(format!("{} {}", icons::STOP, texts().inspect_stop)).clicked()

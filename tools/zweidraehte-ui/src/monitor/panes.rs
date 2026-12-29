@@ -1,14 +1,15 @@
 //! The panes of the monitor in its own tab.
 //!
-//! The connection belongs to all of them and is in the bar above. A device has
-//! one pane at most, as a connection takes one request at a time. The telegrams
-//! can be shown several times, each with a filter of its own.
+//! The connection belongs to all of them and is in the bar above. There is one
+//! pane for a device at most, as a connection takes one request at a time, and
+//! one for the keys. The telegrams can be shown several times, each with a filter
+//! of its own.
 
 use std::collections::BTreeMap;
 
 use eframe::egui::{Align, Frame, Layout as Arrangement, Rect, Ui, vec2};
 
-use super::{Monitor, MonitorView};
+use super::{Monitor, MonitorView, Page};
 use crate::connection::Interfaces;
 use crate::icons::{self, Icon};
 use crate::language::texts;
@@ -20,14 +21,14 @@ use crate::theme::Palette;
 use crate::widgets::{BAR_HEIGHT, bar};
 
 const SELECTOR_WIDTH: f32 = 160.0;
-/// What a device gets when its pane is opened. Its tables need the width, so it
-/// goes above the telegrams that it makes.
-const SHARE_OF_DEVICE: f32 = 0.45;
+/// What a page gets of the height. Its tables need the width, so it goes above
+/// the telegrams.
+const SHARE_OF_PAGE: f32 = 0.45;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Content {
     Telegrams,
-    Device,
+    Page(Page),
 }
 
 struct Pane {
@@ -46,7 +47,8 @@ impl Content {
     fn look(self) -> (Icon, &'static str) {
         match self {
             Self::Telegrams => (icons::MONITOR, texts().monitor),
-            Self::Device => (icons::DEVICE, texts().inspect),
+            Self::Page(Page::Device) => (icons::DEVICE, texts().inspect),
+            Self::Page(Page::Keyring) => (icons::KEYRING, texts().keyring_pane),
         }
     }
 }
@@ -71,8 +73,15 @@ impl MonitorPanes {
         &shown.expect("the telegrams are shown").view
     }
 
-    fn pane_of_device(&self) -> Option<PaneId> {
-        self.panes.iter().find(|(_, pane)| pane.content == Content::Device).map(|(id, _)| *id)
+    fn pane_of(&self, page: Page) -> Option<PaneId> {
+        self.panes.iter().find(|(_, pane)| pane.content == Content::Page(page)).map(|(id, _)| *id)
+    }
+
+    /// The pages that no pane shows. A device is for the expert mode.
+    fn missing_pages(&self) -> impl Iterator<Item = Page> {
+        let pages = [Page::Device, Page::Keyring].into_iter();
+
+        pages.filter(|page| self.pane_of(*page).is_none() && (*page != Page::Device || expert_mode()))
     }
 
     fn add(&mut self, content: Content) -> PaneId {
@@ -83,16 +92,23 @@ impl MonitorPanes {
         new
     }
 
-    /// Open the pane for a device, unless there is one.
-    pub fn show_device(&mut self) {
-        if self.pane_of_device().is_none() {
-            let new = self.add(Content::Device);
-            self.layout.put_above(new, SHARE_OF_DEVICE);
+    /// Open a pane for `page`, unless there is one.
+    pub fn open(&mut self, page: Page) {
+        if self.pane_of(page).is_some() {
+            return;
+        }
+
+        // Three on top of each other would all be too low.
+        let other = [Page::Device, Page::Keyring].into_iter().find_map(|other| self.pane_of(other));
+        let new = self.add(Content::Page(page));
+        match other {
+            Some(other) => self.layout.split(other, Direction::Beside, 0.5, new),
+            None => self.layout.put_above(new, SHARE_OF_PAGE),
         }
     }
 
-    fn hide_device(&mut self) {
-        let Some(id) = self.pane_of_device() else { return };
+    fn hide(&mut self, page: Page) {
+        let Some(id) = self.pane_of(page) else { return };
 
         // The last pane stays, with something else in it.
         if self.panes.len() > 1 {
@@ -104,8 +120,9 @@ impl MonitorPanes {
 
     fn split(&mut self, pane: PaneId, direction: Direction) {
         // What is not on screen yet is most likely what the room is for.
-        let is_device_missing = expert_mode() && self.pane_of_device().is_none();
-        let content = if is_device_missing { Content::Device } else { Content::Telegrams };
+        // The keys have a button, and are not what somebody splits a pane for.
+        let is_device_missing = self.missing_pages().any(|page| page == Page::Device);
+        let content = if is_device_missing { Content::Page(Page::Device) } else { Content::Telegrams };
 
         let new = self.add(content);
         self.layout.split(pane, direction, 0.5, new);
@@ -121,14 +138,14 @@ impl MonitorPanes {
     /// Draw the bar and the panes. Returns what to go to in the project that the
     /// names are from.
     pub fn show(&mut self, ui: &mut Ui, monitor: &mut Monitor, interfaces: &mut Interfaces) -> Option<Item> {
-        if monitor.show_connection(ui, interfaces) {
-            match self.pane_of_device() {
-                Some(_) => self.hide_device(),
-                None => self.show_device(),
+        if let Some(page) = monitor.show_connection(ui, interfaces) {
+            match self.pane_of(page) {
+                Some(_) => self.hide(page),
+                None => self.open(page),
             }
         }
         if !expert_mode() {
-            self.hide_device();
+            self.hide(Page::Device);
         }
 
         let (areas, dividers) = self.layout.arrange(ui.available_rect_before_wrap());
@@ -149,7 +166,8 @@ impl MonitorPanes {
             }
             ui.ctx().request_repaint();
         }
-        monitor.set_shows_device(self.pane_of_device().is_some(), ui.ctx());
+        let [device, keyring] = [Page::Device, Page::Keyring].map(|page| self.pane_of(page).is_some());
+        monitor.set_shown(device, keyring, ui.ctx());
 
         found
     }
@@ -162,20 +180,18 @@ impl MonitorPanes {
         has_others: bool,
         monitor: &mut Monitor,
     ) -> (Option<PaneButton>, Option<Item>) {
-        let has_other_device = self.pane_of_device().is_some_and(|device| device != id);
+        let missing: Vec<_> = self.missing_pages().map(Content::Page).collect();
         let Some(pane) = self.panes.get_mut(&id) else { return (None, None) };
         let palette = Palette::from_ui(ui);
 
         let head = area.with_max_y((area.top() + BAR_HEIGHT).min(area.bottom()));
         let divide_x = area.left() + SELECTOR_WIDTH.min(area.width() * 0.5);
         let chosen = within(ui, ("content", id), head.with_max_x(divide_x), |ui| {
-            let choices = if expert_mode() && !has_other_device {
-                &[Content::Telegrams, Content::Device][..]
-            } else {
-                &[Content::Telegrams]
-            };
+            let mut choices = vec![Content::Telegrams];
+            choices.extend(Some(pane.content).filter(|content| *content != Content::Telegrams));
+            choices.extend(missing);
 
-            show_selector(ui, pane.content, choices, Content::look)
+            show_selector(ui, pane.content, &choices, Content::look)
         });
         let button = within(ui, ("head", id), head.with_min_x(divide_x), |ui| {
             bar(ui, palette.strip, |ui| {
@@ -185,8 +201,10 @@ impl MonitorPanes {
                     ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
                         // A narrow pane cuts them off before the buttons.
                         ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        if pane.content == Content::Device {
-                            monitor.show_device_tabs(ui);
+                        match pane.content {
+                            Content::Telegrams => {}
+                            Content::Page(Page::Device) => monitor.show_device_tabs(ui),
+                            Content::Page(Page::Keyring) => monitor.show_keyring_tabs(ui),
                         }
                     });
 
@@ -203,10 +221,13 @@ impl MonitorPanes {
 
             match pane.content {
                 Content::Telegrams => monitor.show_telegrams(ui, &mut pane.view, has_others),
-                Content::Device => {
+                Content::Page(page) => {
                     Frame::new().fill(palette.surface).show(ui, |ui| {
                         ui.set_min_size(vec2(ui.available_width(), ui.available_height()));
-                        monitor.show_device(ui);
+                        match page {
+                            Page::Device => monitor.show_device(ui),
+                            Page::Keyring => monitor.show_keyring(ui),
+                        }
                     });
 
                     None

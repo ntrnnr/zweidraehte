@@ -151,6 +151,14 @@ impl ProjectStore {
         Ok(path.exists().then(|| ProjectKeyStore::open(path)).transpose()?)
     }
 
+    /// The sequence numbers and the programming state of the project in
+    /// `project_path` alone, as they are now. Nothing is locked for it, so what
+    /// is sent secured takes its number from a [`ProjectWriter`]. `None` where
+    /// the project was never initialized.
+    pub fn open_state(project_path: &Path) -> Result<Option<MutableProjectState>, ProjectStoreError> {
+        load_state(project_path.parent().unwrap_or_else(|| Path::new(".")))
+    }
+
     /// Initialize keys and state explicitly. Merely opening or checking a
     /// project never calls this, which keeps dry-run side-effect free.
     pub fn initialize(self) -> Result<Self, ProjectStoreError> {

@@ -12,7 +12,7 @@ use zweidraehte_editor::interface::{InterfaceSelection, PinnedInterface};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::monitor::{CaptureFormat, Event, Frame, Source};
 use zweidraehte_editor::worker::{ProgrammingOperation, WorkerMessage};
-use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
+use zweidraehte_ets_files::keyring::{Keyring, KeyringBackbone, KeyringDevice};
 use zweidraehte_proto::crypto::ccm;
 use zweidraehte_proto::encoding::rf;
 use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_plaintext};
@@ -630,8 +630,16 @@ fn secured_key_write(key: &[u8; 16], sequence: u8) -> Event {
 /// A keyring file with the tool key of 1.1.100, under the password "secret".
 fn keyring(directory: &tempfile::TempDir) -> PathBuf {
     let device = KeyringDevice::new(IndividualAddress([0x11, 100])).with_tool_key(TOOL_KEY);
-    let keyring = Keyring::new("house".into(), "test".into(), "2026-01-01T00:00:00Z".into());
-    let xml = keyring.with_devices(vec![device]).to_xml("secret").expect("the keyring can be written");
+
+    write_keyring(directory, empty_keyring().with_devices(vec![device]))
+}
+
+fn empty_keyring() -> Keyring {
+    Keyring::new("house".into(), "test".into(), "2026-01-01T00:00:00Z".into())
+}
+
+fn write_keyring(directory: &tempfile::TempDir, keyring: Keyring) -> PathBuf {
+    let xml = keyring.to_xml("secret").expect("the keyring can be written");
 
     let file = directory.path().join("house.knxkeys");
     fs::write(&file, xml).expect("a new file can be written");
@@ -2090,9 +2098,18 @@ fn the_panes_of_the_monitor_are_split_and_closed() {
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
     assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    // So does the one for the keys, which stays without the expert mode.
+    press_button(&mut harness, &keyring_button());
     set_expert_mode(false);
     harness.run_steps(3);
     assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
+    assert_eq!(views(&harness, texts().keyring_pane), 1);
+    press_button(&mut harness, &keyring_button());
+    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().keyring_pane)), (2, 0));
+}
+
+fn keyring_button() -> String {
+    format!("{} {}", icons::KEYRING.glyph, texts().keyring_pane)
 }
 
 /// It need not be in the list, and there need not be one.
@@ -2250,40 +2267,98 @@ fn octets_that_the_device_does_not_give_are_dashes_and_cannot_be_changed() {
 fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
     let synchronize = format!("{} Synchronize selected", icons::RELOAD);
 
-    // Nothing is known of this one's keys, so it has no numbers.
-    let harness = device_page();
-    assert!(harness.query_by_role_and_label(Role::Tab, "Security").is_none());
-
     // A keyring file has a key, and nowhere to keep numbers.
     let directory = tempfile::tempdir().expect("a temporary directory can be made");
     let file = keyring(&directory);
     let mut harness = expert_monitor([]);
+    press_button(&mut harness, &keyring_button());
+    harness.get_by_label(texts().keyring_empty);
     open_keyring(&mut harness, &file, "secret");
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
     enter(&mut harness, "Device address", "1.1.100");
     harness.get_by_label_contains("take the sequence numbers of a project");
-    press_tab(&mut harness, "Security");
-    assert!(harness.get_by_role_and_label(Role::Button, &synchronize).accesskit_node().is_disabled());
+    click_property(&mut harness, "1.1.100 ••••••••••••");
+    assert!(is_disabled(&harness, &synchronize));
 
     let (project, mut harness) = monitor_with_keys();
     let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
     harness.state_mut().editor_mut().replace_key(&key, &"11".repeat(16)).expect("the key can be stored");
-    set_expert_mode(true);
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
-    press_tab(&mut harness, "Security");
-    assert!(
-        harness.get_by_role_and_label(Role::Button, &synchronize).accesskit_node().is_disabled(),
-        "none is selected"
-    );
+    press_button(&mut harness, &keyring_button());
+    assert!(is_disabled(&harness, &synchronize), "none is selected");
 
-    // The row enters its device, whose key is chosen with that.
-    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    click_property(&mut harness, "1.1.100 Actuator");
     press_button(&mut harness, &synchronize);
-    wait_for_device(&mut harness);
-    assert_eq!(device_rows(&harness, Role::Row, &format!("{} synchronized", next_number(&project))), 1);
+    wait_until(&mut harness, |harness| device_rows(harness, Role::Row, "synchronized") == 1);
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Actuator"), 1);
+
+    // What is stored is shown, a moment after it was written.
+    let ours = format!("Our next number: {}", next_number(&project));
+    wait_until(&mut harness, |harness| harness.query_by_label(&ours).is_some());
+}
+
+/// Somebody may look over the shoulder, and a screen reader is heard as well.
+#[test]
+fn keys_are_hidden_until_they_are_asked_for() {
+    let key: String = TOOL_KEY.iter().map(|octet| format!("{octet:02X}")).collect();
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = keyring(&directory);
+    let mut harness = monitor(Theme::Light, []);
+    open_keyring(&mut harness, &file, "secret");
+    press_button(&mut harness, &keyring_button());
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 ••••••••••••"), 1);
+    assert!(harness.query_by_label_contains(&key).is_none());
+
+    press_button(&mut harness, &format!("{} {}", icons::REVEAL, texts().monitor_show_keys));
+    assert_eq!(device_rows(&harness, Role::Row, &format!("1.1.100 {key}")), 1);
+    press_button(&mut harness, &format!("{} {}", icons::HIDE, texts().monitor_hide_keys));
+    assert!(harness.query_by_label_contains(&key).is_none());
+}
+
+#[test]
+fn the_page_for_the_keys_lists_all_that_a_keyring_file_has() {
+    let device = KeyringDevice::new(IndividualAddress([0x11, 100]))
+        .with_tool_key(TOOL_KEY)
+        .with_serial([0x00, 0xFA, 0x12, 0x34, 0x56, 0x78])
+        .with_sequence_number(4711)
+        .with_management_password("a password".into());
+    let all = empty_keyring()
+        .with_backbone(KeyringBackbone::new(None, None).with_key([0xAB; 16]))
+        .with_group_keys([(0x0A03, [0xCD; 16])].into())
+        .with_devices(vec![device]);
+    let directory = tempfile::tempdir().expect("a temporary directory can be made");
+    let file = write_keyring(&directory, all);
+
+    let mut harness = monitor(Theme::Light, []);
+    open_keyring(&mut harness, &file, "secret");
+    press_button(&mut harness, &keyring_button());
+    // The file has the last number that was seen.
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 00FA12345678 •••••••••••• 4712"), 1);
+
+    press_tab(&mut harness, texts().group_addresses);
+    assert_eq!(device_rows(&harness, Role::Row, "1/2/3 Yes ••••••••••••"), 1);
+
+    // Nothing says a password but the button that shows it.
+    press_tab(&mut harness, texts().ip_security);
+    assert_eq!(device_rows(&harness, Role::Row, "Backbone key ••••••••••••"), 1);
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Commissioning password ••••••••••••"), 1);
+    press_button(&mut harness, &format!("{} {}", icons::REVEAL, texts().monitor_show_keys));
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Commissioning password a password"), 1);
+}
+
+/// The old key is needed for a device that was not programmed since.
+#[test]
+fn a_replaced_key_has_a_row_of_its_own() {
+    let (_project, mut harness) = monitor_with_two_keys();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().replace_key(&key, &"33".repeat(16)).expect("the key can be stored");
+    harness.run_steps(5);
+
+    press_button(&mut harness, &format!("{} {}", icons::REVEAL, texts().monitor_show_keys));
+    assert_eq!(device_rows(&harness, Role::Row, &format!("{} {}", texts().key_replaced, "11".repeat(16))), 1);
+    let present = device_rows(&harness, Role::Row, &"33".repeat(16));
+    assert_eq!((present, device_rows(&harness, Role::Row, "1.1.100 Actuator")), (1, 1));
 }
 
 /// A write to a device is not for everybody, and nothing asks a device without
@@ -2537,7 +2612,7 @@ fn a_write_by_hand_forgets_what_a_comparison_found() {
     assert!(harness.state_mut().session_mut().reading(&actuator).is_none());
 }
 
-/// The page for a device, with two devices of the project that have a key.
+/// The page for the keys, with two devices of the project that have one.
 fn monitor_with_two_keys<'a>() -> (Project, Harness<'a, App>) {
     let (project, mut harness) = monitor_with_keys();
     let editor = harness.state_mut().editor_mut();
@@ -2548,7 +2623,7 @@ fn monitor_with_two_keys<'a>() -> (Project, Harness<'a, App>) {
     set_expert_mode(true);
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    press_button(&mut harness, &keyring_button());
 
     (project, harness)
 }
@@ -2556,9 +2631,8 @@ fn monitor_with_two_keys<'a>() -> (Project, Harness<'a, App>) {
 #[test]
 fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
     let (_project, mut harness) = monitor_with_two_keys();
-    press_tab(&mut harness, "Security");
 
-    // It does not take a device that is entered.
+    // It does not take a device that is selected.
     press_button(&mut harness, &format!("{} Synchronize all", icons::RELOAD));
     wait_until(&mut harness, |harness| harness.query_by_label("2 of 2 synchronized").is_some());
     harness.run_steps(3);
@@ -2628,12 +2702,11 @@ fn the_page_for_a_device_can_be_drawn() {
     save_picture(&mut harness, "device-tables");
 
     let (_project, mut harness) = monitor_with_two_keys();
-    press_tab(&mut harness, "Security");
     press_button(&mut harness, &format!("{} Synchronize all", icons::RELOAD));
     wait_until(&mut harness, |harness| harness.query_by_label("2 of 2 synchronized").is_some());
     click_property(&mut harness, "1.1.100 Actuator");
     assert!(!is_disabled(&harness, &format!("{} Synchronize selected", icons::RELOAD)));
-    save_picture(&mut harness, "device-security");
+    save_picture(&mut harness, "keyring");
 }
 
 fn save_picture(harness: &mut Harness<'_, App>, name: &str) {

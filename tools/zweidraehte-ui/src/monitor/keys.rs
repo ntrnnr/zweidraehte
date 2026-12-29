@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use eframe::egui::{Button, Frame, Label, Panel, RichText, Ui};
+use eframe::egui::{Button, Context, Frame, Label, Panel, RichText, Ui};
 use rfd::AsyncFileDialog;
 use zweidraehte_editor::monitor::KeyRing;
 use zweidraehte_editor::{Session, error_message};
@@ -125,15 +125,21 @@ impl MonitorKeys {
 
             ui.separator();
             if ui.add(Button::new(format!("{} {}", icons::OPEN, texts().monitor_keys_open))).clicked() {
-                let dialog = AsyncFileDialog::new()
-                    .set_title(texts().monitor_keys_open)
-                    .add_filter(texts().keyring, &["knxkeys"])
-                    .pick_file();
-                self.picker.show(ui.ctx(), (), dialog);
+                self.pick_file(ui.ctx());
             }
         })
         .response
         .on_hover_text(texts().monitor_keys_help);
+    }
+
+    /// Ask for a keyring file to open.
+    pub fn pick_file(&mut self, context: &Context) {
+        let dialog = AsyncFileDialog::new()
+            .set_title(texts().monitor_keys_open)
+            .add_filter(texts().keyring, &["knxkeys"])
+            .pick_file();
+
+        self.picker.show(context, (), dialog);
     }
 
     /// Say if the keys of the project cannot be read, as every telegram would

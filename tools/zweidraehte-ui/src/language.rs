@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
+use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyName};
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
@@ -388,8 +389,26 @@ pub struct Texts {
     /// How many devices there are.
     pub inspect_synchronize_all: &'static str,
     pub inspect_synchronize_all_help: &'static str,
-    /// Address, name, our next number, that of the device, and the result.
-    pub security_columns: [&'static str; 5],
+    pub keyring_pane: &'static str,
+    pub keyring_help: &'static str,
+    pub ip_security: &'static str,
+    /// Address, name, serial number, tool key, FDSK, next number, and the
+    /// result.
+    pub keyring_devices: [&'static str; 7],
+    /// Address, name, whether it is secured, and the key.
+    pub keyring_groups: [&'static str; 4],
+    /// Device, name, what it is, and the credential.
+    pub keyring_ip: [&'static str; 4],
+    /// Stands before the first and the other keys of a row.
+    pub key_replaced: &'static str,
+    pub key_missing: &'static str,
+    pub keyring_empty: &'static str,
+    pub our_next_number: fn(u64) -> String,
+    /// The number before and after.
+    pub ours_raised: fn(&str) -> String,
+    pub synchronize_with: fn(&str) -> String,
+    /// The user, and the address of the tunnel.
+    pub tunnel_password: fn(u8, Option<IndividualAddress>) -> String,
     pub security_synchronized: &'static str,
     /// The number of the device is below one that it has already used.
     pub security_behind: &'static str,

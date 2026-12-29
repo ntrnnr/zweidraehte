@@ -70,7 +70,7 @@ pub use files::{CaptureFileError, CaptureFormat};
 pub use inspection::{
     InspectedDevice, Inspection, InspectionRequest, InspectionState, SequenceBehind, SynchronizedSequences,
 };
-pub use key_ring::KeyRing;
+pub use key_ring::{IpCredential, IpCredentialKind, KeyRing, ListedDevice, ListedGroup, StoredSequences};
 pub use masks::Masks;
 pub use openings::Openings;
 pub use own::OwnTraffic;

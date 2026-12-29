@@ -1,6 +1,7 @@
 //! The keys of Data Secure that telegrams are opened with.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::num::NonZeroU8;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -10,10 +11,12 @@ use zweidraehte_download::access::Credential;
 use zweidraehte_ets_files::keyring::Keyring;
 use zweidraehte_project::{
     KeyId, KeyKind as StoredKind, KeyMaterialSource, KeyRecord, KeyScope, KeyStoreError, NetSecurityPolicy,
-    ProjectStore,
+    ProjectStore, parse_serial,
 };
 use zweidraehte_util::secret::SecretBytes;
 
+use crate::ip::tunnel_address;
+use crate::keys::EditableKey;
 use crate::{ProjectEditor, Result};
 
 type StoredResult<T> = core::result::Result<T, KeyStoreError>;
@@ -27,6 +30,66 @@ type StoredResult<T> = core::result::Result<T, KeyStoreError>;
 pub struct KeyRing {
     groups: BTreeMap<GroupAddress, GroupKeys>,
     devices: Vec<DeviceKeys>,
+    ip: Vec<IpCredential>,
+}
+
+/// What KNX IP Secure takes to get into a device, or to take part in routing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct IpCredential {
+    pub kind: IpCredentialKind,
+    /// The device that it is for. `None` for the backbone, or if the device has
+    /// no address yet.
+    pub device: Option<IndividualAddress>,
+    /// As its owner enters it: a password, or the digits of a key.
+    pub text: SecretBytes,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IpCredentialKind {
+    BackboneKey,
+    AuthenticationCode,
+    ManagementPassword,
+    TunnelPassword {
+        user: u8,
+        /// The address that a client gets with it.
+        tunnel: Option<IndividualAddress>,
+    },
+}
+
+/// A device in a [`KeyRing`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ListedDevice<'a> {
+    pub address: Option<IndividualAddress>,
+    pub serial: Option<[u8; 6]>,
+    /// The present ones first.
+    pub keys: Vec<KnownKey<'a>>,
+    /// The next sequence number of the device when a keyring file was written.
+    /// For those of a project see [`ProjectEditor::stored_sequences`].
+    pub next_sequence: Option<u64>,
+}
+
+/// A group address in a [`KeyRing`].
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct ListedGroup<'a> {
+    pub address: GroupAddress,
+    pub is_secured: bool,
+    /// The present one first. Empty where the address is to be secured and has
+    /// no key yet.
+    pub keys: Vec<KnownKey<'a>>,
+}
+
+/// The sequence numbers that a project has stored.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct StoredSequences {
+    /// The next one for all that this program sends, to whomever.
+    pub ours: u64,
+    /// The next one that is taken from each device, by its serial number.
+    pub devices: BTreeMap<[u8; 6], u64>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -41,6 +104,7 @@ struct DeviceKeys {
     address: Option<IndividualAddress>,
     serial: Option<[u8; 6]>,
     keys: Vec<NamedKey>,
+    next_sequence: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +143,56 @@ impl ProjectEditor {
     pub fn key_ring(&self) -> Result<KeyRing> {
         let Some(keys) = ProjectStore::open_keys(self.path())? else { return Ok(KeyRing::default()) };
 
-        Ok(KeyRing::of_project(self, &keys)?)
+        let mut ring = KeyRing::of_project(self, &keys)?;
+        ring.ip = self.ip_credentials()?;
+
+        Ok(ring)
+    }
+
+    fn ip_credentials(&self) -> Result<Vec<IpCredential>> {
+        let mut wanted = vec![(EditableKey::BackboneKey, IpCredentialKind::BackboneKey, None)];
+
+        for device in self.project().devices.values() {
+            let Some(ip) = device.ip.as_ref().filter(|ip| !ip.password_users.is_empty()) else { continue };
+            let id = &device.id;
+            let password = |user| EditableKey::IpPassword { device: id.clone(), user };
+
+            let code = EditableKey::AuthenticationCode(id.clone());
+            wanted.push((code, IpCredentialKind::AuthenticationCode, device.address));
+            wanted.push((password(NonZeroU8::MIN), IpCredentialKind::ManagementPassword, device.address));
+            for user in ip.security.iter().flat_map(|security| &security.tunnelling_users) {
+                let tunnel = tunnel_address(device.address, &ip.additional_individual_addresses, user.address_index);
+                let kind = IpCredentialKind::TunnelPassword { user: user.user_id.get(), tunnel };
+
+                wanted.push((password(user.user_id), kind, device.address));
+            }
+        }
+
+        let keys: Vec<_> = wanted.iter().map(|(key, ..)| key.clone()).collect();
+        let stored = self.stored_keys(&keys)?.into_iter().zip(wanted);
+
+        Ok(stored
+            .filter_map(|(stored, (_, kind, device))| Some(IpCredential { kind, device, text: stored?.text }))
+            .collect())
+    }
+
+    /// The sequence numbers that are stored now. `None` for a project that was
+    /// never saved.
+    pub fn stored_sequences(&self) -> Result<Option<StoredSequences>> {
+        let Some(state) = ProjectStore::open_state(self.path())? else { return Ok(None) };
+        let devices = state.devices.iter().filter_map(|(serial, observed)| {
+            Some((parse_serial(serial).ok()?, observed.outgoing_next)).filter(|(_, next)| *next > 0)
+        });
+
+        Ok(Some(StoredSequences { ours: state.client_next, devices: devices.collect() }))
+    }
+
+    /// When the files with the sequence numbers were last written, by whomever.
+    /// `None` where there are none.
+    pub fn sequences_written(&self) -> Option<SystemTime> {
+        let files = ProjectStore::input_files(self.path()).skip(2);
+
+        files.filter_map(|file| file.metadata().ok()?.modified().ok()).max()
     }
 
     /// When the file with the keys was last written, by whomever: a load that
@@ -142,7 +255,7 @@ impl KeyRing {
                 keys.push(NamedKey::from_record(fdsk, KeyKind::Fdsk, owner)?);
             }
 
-            ring.add_device(DeviceKeys { address: device.address, serial: device.serial, keys });
+            ring.add_device(DeviceKeys { address: device.address, serial: device.serial, keys, next_sequence: None });
         }
 
         // Certificates of devices that are not in the project yet.
@@ -154,7 +267,12 @@ impl KeyRing {
 
             if let Some(fdsk) = stored.read(&certificate.id, None)? {
                 let key = NamedKey::from_record(fdsk, KeyKind::Fdsk, KeyOwner::SerialNumber(serial))?;
-                ring.add_device(DeviceKeys { address: None, serial: Some(serial), keys: vec![key] });
+                ring.add_device(DeviceKeys {
+                    address: None,
+                    serial: Some(serial),
+                    keys: vec![key],
+                    next_sequence: None,
+                });
             }
         }
 
@@ -181,6 +299,18 @@ impl KeyRing {
             self.add_device(device);
         }
 
+        self.ip.extend(others.ip);
+        // The same from two files, or from one of a project that is open.
+        let mut seen: Vec<IpCredential> = Vec::new();
+        self.ip.retain(|credential| {
+            let is_new = !seen.contains(credential);
+            if is_new {
+                seen.push(credential.clone());
+            }
+
+            is_new
+        });
+
         self
     }
 
@@ -196,11 +326,61 @@ impl KeyRing {
             groups.map(|(address, group)| (address, GroupKeys { is_secured: None, keys: replaced(group.keys) }));
         let devices = before.devices.into_iter().map(|device| DeviceKeys { keys: replaced(device.keys), ..device });
 
-        self.with(Self { groups: groups.collect(), devices: devices.collect() })
+        self.with(Self { groups: groups.collect(), devices: devices.collect(), ip: Vec::new() })
     }
 
     pub fn is_empty(&self) -> bool {
         self.devices.is_empty() && self.groups.values().all(|group| group.keys.is_empty())
+    }
+
+    /// Every device that has a key, also without an address, in the order of the
+    /// addresses. Two with one address are told apart by their serial numbers.
+    pub fn devices(&self) -> Vec<ListedDevice<'_>> {
+        let mut listed: BTreeMap<_, Vec<ListedDevice<'_>>> = BTreeMap::new();
+
+        for device in &self.devices {
+            // Those without an address come last, each by its serial number.
+            let place = (device.address.is_none(), device.address, device.serial.filter(|_| device.address.is_none()));
+            let at_address = listed.entry(place).or_default();
+            let is_same = |other: &&mut ListedDevice<'_>| {
+                other.serial.zip(device.serial).is_none_or(|(serial, other)| serial == other)
+            };
+            let keys = device.keys.iter().map(NamedKey::as_known);
+
+            match at_address.iter_mut().find(is_same) {
+                Some(known) => {
+                    known.keys.extend(keys);
+                    known.serial = known.serial.or(device.serial);
+                    known.next_sequence = known.next_sequence.max(device.next_sequence);
+                }
+                None => at_address.push(ListedDevice {
+                    address: device.address,
+                    serial: device.serial,
+                    keys: keys.collect(),
+                    next_sequence: device.next_sequence,
+                }),
+            }
+        }
+
+        let mut listed: Vec<_> = listed.into_values().flatten().collect();
+        listed.iter_mut().for_each(|device| device.keys.sort_by_key(|key| key.name.is_replaced));
+
+        listed
+    }
+
+    /// Every group address that has a key or should have one.
+    pub fn groups(&self) -> impl Iterator<Item = ListedGroup<'_>> {
+        let groups = self.groups.iter().map(|(address, group)| ListedGroup {
+            address: *address,
+            is_secured: group.is_secured == Some(true),
+            keys: group.keys.iter().map(NamedKey::as_known).collect(),
+        });
+
+        groups.filter(|group| group.is_secured || !group.keys.is_empty())
+    }
+
+    pub fn ip_credentials(&self) -> &[IpCredential] {
+        &self.ip
     }
 
     /// What the connection to the device at `address` can be secured with, the
@@ -262,6 +442,33 @@ impl From<&Keyring> for KeyRing {
                 address: Some(device.individual_address),
                 serial: device.serial,
                 keys: keys.into_iter().flatten().collect(),
+                // The file has the last one that was seen, and 0 for none.
+                next_sequence: device.sequence_number.checked_add(1).filter(|next| *next > 1),
+            });
+
+            let mut add = |kind, text: Option<&str>| {
+                let text = text.map(|text| SecretBytes::from(text.to_owned()));
+
+                ring.ip.extend(text.map(|text| IpCredential { kind, device: Some(device.individual_address), text }));
+            };
+            add(IpCredentialKind::AuthenticationCode, device.authentication());
+            add(IpCredentialKind::ManagementPassword, device.management_password());
+        }
+
+        for interface in &keyring.interfaces {
+            let Some((user, password)) = interface.user_id.zip(interface.password()) else { continue };
+            let kind = IpCredentialKind::TunnelPassword { user, tunnel: Some(interface.individual_address) };
+            let text = SecretBytes::from(password.to_owned());
+
+            ring.ip.push(IpCredential { kind, device: interface.host, text });
+        }
+        if let Some(key) = keyring.backbone.as_ref().and_then(|backbone| backbone.key()) {
+            let digits: String = key.iter().map(|octet| format!("{octet:02X}")).collect();
+
+            ring.ip.push(IpCredential {
+                kind: IpCredentialKind::BackboneKey,
+                device: None,
+                text: SecretBytes::from(digits),
             });
         }
 
@@ -298,7 +505,9 @@ mod tests {
     use std::collections::BTreeSet;
     use std::fs;
 
-    use zweidraehte_ets_files::keyring::KeyringDevice;
+    use zweidraehte_client::security::SeqNumberStore;
+    use zweidraehte_commissioning::ProjectCommissioningSession;
+    use zweidraehte_ets_files::keyring::{KeyringBackbone, KeyringDevice, KeyringInterface, KeyringInterfaceType};
     use zweidraehte_project::NetId;
 
     use super::*;
@@ -393,6 +602,58 @@ mod tests {
 
         assert!(ring(&editor).is_empty());
         assert_eq!(editor.keys_written(), None);
+    }
+
+    #[test]
+    fn the_sequence_numbers_are_read_without_taking_the_project() {
+        let (_directory, editor) = bench();
+        let mut session = ProjectCommissioningSession::begin(ProjectStore::open(editor.path()).expect("it opens"))
+            .expect("nobody else has the project")
+            .sequence_store();
+        session.save_client_seq(500).expect("the project has a counter");
+        session.save_device_seq(&SERIAL, 70).expect("the project has a counter");
+
+        let stored = editor.stored_sequences().expect("the session has the project").expect("it was saved");
+        assert_eq!(stored.ours, 500);
+        assert_eq!(stored.devices, [(SERIAL, 70)].into());
+        assert!(editor.sequences_written().is_some());
+    }
+
+    #[test]
+    fn a_keyring_file_lists_all_that_is_in_it() {
+        let interface = |kind, address| KeyringInterface::new(kind, address).with_host(BUTTON);
+        let tunnel = IndividualAddress([0x11, 200]);
+        let file = Keyring::new("bench".into(), "test".into(), "2026-01-01T00:00:00Z".into())
+            .with_backbone(KeyringBackbone::new(None, None).with_key([0xAB; 16]))
+            .with_interfaces(vec![
+                interface(KeyringInterfaceType::Tunneling, tunnel).with_user_id(3).with_password("tunnel".into()),
+                // A tunnel that is open to everybody.
+                interface(KeyringInterfaceType::Tunneling, tunnel),
+            ])
+            .with_devices(vec![
+                KeyringDevice::new(BUTTON)
+                    .with_serial(SERIAL)
+                    .with_tool_key([5; 16])
+                    .with_sequence_number(41)
+                    .with_authentication("code".into()),
+            ]);
+        let ring = KeyRing::from(&file);
+
+        let devices = ring.devices();
+        assert_eq!((devices[0].address, devices[0].serial), (Some(BUTTON), Some(SERIAL)));
+        assert_eq!(devices[0].next_sequence, Some(42), "the file has the one before");
+        let credentials: Vec<_> = ring
+            .ip_credentials()
+            .iter()
+            .map(|it| (it.kind, it.device, it.text.as_str().expect("it is text")))
+            .collect();
+        assert_eq!(credentials, [
+            (IpCredentialKind::AuthenticationCode, Some(BUTTON), "code"),
+            (IpCredentialKind::TunnelPassword { user: 3, tunnel: Some(tunnel) }, Some(BUTTON), "tunnel"),
+            (IpCredentialKind::BackboneKey, None, "AB".repeat(16).as_str()),
+        ]);
+
+        assert_eq!(ring.clone().with(KeyRing::from(&file)), ring, "the same file adds nothing");
     }
 
     /// The project knows better whether a group address is secured, and a

@@ -27,6 +27,7 @@ mod device;
 mod fields;
 mod files;
 mod filter;
+mod keyring;
 mod keys;
 mod last_values;
 mod list;
@@ -34,9 +35,9 @@ mod names;
 mod panes;
 mod protection;
 mod search;
-mod security;
 mod sending;
 mod suggestions;
+mod synchronization;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -66,6 +67,7 @@ use device::{DevicePage, Wanted};
 use fields::Fields;
 use files::MonitorFiles;
 use filter::Filter;
+use keyring::{KeyringAction, KeyringPage};
 use keys::MonitorKeys;
 use last_values::LastValues;
 use list::{Line, List, ListAction, entry_of};
@@ -124,6 +126,11 @@ pub struct Monitor {
     /// Looks into a device in the expert mode, and whether a pane shows it.
     device: DevicePage,
     shows_device: bool,
+    /// The same for the keys that are known.
+    keyring: KeyringPage,
+    shows_keyring: bool,
+    /// The page for the device leads there.
+    wants_keyring: bool,
     /// The devices that something was written to from that page, until
     /// [`take_changed`](Self::take_changed).
     changed: Vec<IndividualAddress>,
@@ -146,6 +153,13 @@ pub struct Monitor {
     /// The same for the thread, which draws the window anew at once only if
     /// that shows something.
     is_in_sight: Arc<AtomicBool>,
+}
+
+/// What the monitor shows beside the telegrams, in panes of its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Page {
+    Device,
+    Keyring,
 }
 
 /// Reading and writing one group address.
@@ -244,16 +258,20 @@ impl Monitor {
         if self.shows_device {
             self.device.know(project.and_then(Session::masks));
         }
+        if self.shows_keyring {
+            self.keyring.know(project);
+        }
 
         // Without telegrams to open or to send there is no reason to read any
         // keys.
-        let is_needed = self.shows_send_form || self.shows_device || self.access.is_some();
+        let is_needed = self.shows_send_form || self.shows_device || self.shows_keyring || self.access.is_some();
         if self.capture.recording().is_empty() && !is_needed {
             return;
         }
         if self.keys.update(project) {
             self.openings.restart();
             self.last_values.restart();
+            self.device.know_secured(self.keys.ring().secured_devices());
         }
 
         let recording = self.capture.recording();
@@ -488,9 +506,13 @@ impl Monitor {
         }
     }
 
-    /// Whether to go to the page for a device, once after it was asked for.
-    pub fn take_wanted(&mut self) -> bool {
-        std::mem::take(&mut self.is_wanted)
+    /// The page to go to, once after it was asked for.
+    pub fn take_wanted(&mut self) -> Option<Page> {
+        if std::mem::take(&mut self.is_wanted) {
+            return Some(Page::Device);
+        }
+
+        std::mem::take(&mut self.wants_keyring).then_some(Page::Keyring)
     }
 
     /// The devices that were written to by hand since the last call. What was
@@ -643,20 +665,48 @@ impl Monitor {
         }
     }
 
-    fn set_shows_device(&mut self, is_shown: bool, context: &Context) {
-        if std::mem::replace(&mut self.shows_device, is_shown) != is_shown {
+    /// Which panes there are.
+    fn set_shown(&mut self, device: bool, keyring: bool, context: &Context) {
+        if (device, keyring) != (self.shows_device, self.shows_keyring) {
+            (self.shows_device, self.shows_keyring) = (device, keyring);
             // The keys are read for it.
             context.request_repaint();
         }
     }
 
     fn show_device_tabs(&mut self, ui: &mut Ui) {
-        self.device.show_tabs(ui, Protection { names: &self.names, keys: self.keys.ring() });
+        self.device.show_tabs(ui);
+    }
+
+    fn show_keyring_tabs(&mut self, ui: &mut Ui) {
+        self.keyring.show_tabs(ui);
+    }
+
+    fn can_ask_devices(&self) -> bool {
+        matches!(self.capture.state(), CaptureState::Receiving) && self.mode() == CaptureMode::Telegrams
+    }
+
+    fn show_keyring(&mut self, ui: &mut Ui) {
+        let is_connected = self.can_ask_devices();
+        let protection = Protection { names: &self.names, keys: self.keys.ring() };
+
+        let wanted = match self.keyring.show(ui, protection, &self.device, is_connected) {
+            Some(KeyringAction::Synchronize { devices, accepted }) => self.device.synchronize(devices, accepted),
+            Some(KeyringAction::Stop) => Some(self.device.stop()),
+            Some(KeyringAction::OpenFile) => {
+                self.keys.pick_file(ui.ctx());
+                None
+            }
+            None => None,
+        };
+        if let Some(wanted) = wanted {
+            self.ask_device(wanted);
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_device(&mut self, ui: &mut Ui) {
-        let is_connected =
-            matches!(self.capture.state(), CaptureState::Receiving) && self.mode() == CaptureMode::Telegrams;
+        let is_connected = self.can_ask_devices();
         let protection = Protection { names: &self.names, keys: self.keys.ring() };
 
         if let Some(wanted) = self.device.show(ui, protection, is_connected) {
@@ -682,6 +732,7 @@ impl Monitor {
                 }
             }
             Wanted::Stop => self.capture.stop_inspection(),
+            Wanted::Keyring => self.wants_keyring = true,
         }
     }
 
@@ -773,21 +824,24 @@ impl Monitor {
     /// Draw the monitor in a pane of a project, with what `view` shows of it.
     /// Returns what to go to in the project that the names are from.
     pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) -> Option<Item> {
-        // TODO: A project has no pane for a device yet.
-        self.is_wanted |= self.show_connection(ui, interfaces);
+        // TODO: A project has no panes for these yet.
+        match self.show_connection(ui, interfaces) {
+            Some(Page::Device) => self.is_wanted = true,
+            Some(Page::Keyring) => self.wants_keyring = true,
+            None => {}
+        }
 
         self.show_telegrams(ui, view, false)
     }
 
     /// Draw what is the same for all panes: the interface, where names and keys
-    /// are from, and what went wrong. Returns whether the button for a device was
-    /// pressed.
-    fn show_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> bool {
+    /// are from, and what went wrong. Returns the page whose button was pressed.
+    fn show_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> Option<Page> {
         self.was_drawn = true;
         self.is_in_sight.store(true, Ordering::Relaxed);
 
         let bar = Frame::new().fill(Palette::from_ui(ui).panel).inner_margin(8);
-        let is_pressed = Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces)).inner;
+        let pressed = Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces)).inner;
         self.files.show_outcome(ui);
         // They are looked at again only when there is something to open.
         if !self.capture.recording().is_empty() {
@@ -795,7 +849,7 @@ impl Monitor {
         }
         self.show_notice(ui);
 
-        is_pressed
+        pressed
     }
 
     /// Draw the telegrams, the fields of the selected one, and the bar for
@@ -969,9 +1023,9 @@ impl Monitor {
         }
     }
 
-    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> bool {
+    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> Option<Page> {
         let palette = Palette::from_ui(ui);
-        let mut is_device_pressed = false;
+        let mut pressed = None;
         let state = self.capture.state();
 
         // A narrow pane needs several lines for it.
@@ -1016,10 +1070,18 @@ impl Monitor {
                 }
             }
 
-            if expert_mode() {
-                let device = format!("{} {}", icons::DEVICE.glyph, texts().inspect);
-                let device = ui.add(Button::new(device).selected(self.shows_device));
-                is_device_pressed = device.on_hover_text(texts().inspect_help).clicked();
+            let pages = [
+                (Page::Device, icons::DEVICE, texts().inspect, texts().inspect_help, self.shows_device),
+                (Page::Keyring, icons::KEYRING, texts().keyring_pane, texts().keyring_help, self.shows_keyring),
+            ];
+            for (page, icon, name, help, is_shown) in pages {
+                if page == Page::Device && !expert_mode() {
+                    continue;
+                }
+                let button = Button::new(format!("{} {name}", icon.glyph)).selected(is_shown);
+                if ui.add(button).on_hover_text(help).clicked() {
+                    pressed = Some(page);
+                }
             }
 
             self.names.show_menu(ui);
@@ -1048,7 +1110,7 @@ impl Monitor {
             });
         });
 
-        is_device_pressed
+        pressed
     }
 
     /// The bar for the telegrams in a pane.
