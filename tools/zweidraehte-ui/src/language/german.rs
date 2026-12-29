@@ -1,7 +1,7 @@
 //! The texts in German.
 
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
-use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
+use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyKind};
 
 use super::Texts;
 
@@ -203,7 +203,21 @@ pub const TEXTS: Texts = Texts {
     send_operation_runs: "Nicht gesendet: Ein Vorgang benutzt die Schnittstelle",
     send_in_bus_monitor: "Im Busmonitor kann nichts gesendet werden",
     send_over_routing: "Nicht gesendet: Über Routing hört dieses Programm nur mit",
-    send_secured: "Die Geräte nehmen nur gesicherte Telegramme an, die sich noch nicht senden lassen",
+    send_no_key: "Die Geräte nehmen nur gesicherte Telegramme an, und dafür fehlt der Schlüssel",
+    send_no_numbers: "Gesicherte Telegramme brauchen die Sequenznummern eines Projekts, und es ist keines offen",
+    send_will_be_secured: "Das wird gesichert gesendet. Ein Gerät beachtet es nur, wenn es mit der Adresse der Schnittstelle als Sender geladen wurde",
+    send_only_from_us: "Ein gesichertes Telegramm kann nur unsere eigene Adresse als Quelle haben",
+    send_plain: "Nicht gesichert",
+    send_key: |key| {
+        let kind = match key.kind {
+            KeyKind::GroupKey => "Gruppenschlüssel",
+            KeyKind::ToolKey => "Tool-Schlüssel",
+            _ => "FDSK",
+        };
+        let replaced = if key.is_replaced { " (ersetzt)" } else { "" };
+
+        format!("{kind} von {}{replaced}", key.owner)
+    },
     send_again: "Erneut senden",
     send_access: "Wert lesen oder schreiben",
     send_no_last_value: "noch nicht gesehen",
@@ -231,8 +245,8 @@ pub const TEXTS: Texts = Texts {
     send_other_value: "Andere",
     send_fields: "Felder",
     send_fields_help: "Zeigen, wie der Monitor liest, was gesendet wird",
-    send_was_secured: "Das Telegramm war gesichert. Dieses ist es nicht, ein Gerät mit Sicherheit beachtet es also nicht",
-    send_plain_to_secured: "Die Gruppenadresse ist gesichert, dieses Telegramm aber nicht. Die Geräte beachten es nicht",
+    send_was_secured: "Das Telegramm war gesichert. Dieses wird es nicht, ein Gerät mit Sicherheit beachtet es also nicht",
+    send_plain_to_secured: "Die Gruppenadresse ist gesichert, dieses Telegramm wird es aber nicht. Die Geräte beachten es nicht",
     send_edit: "Bearbeiten und senden",
     send_edit_impossible: "Das Telegramm ist beschädigt, verschlüsselt oder hat etwas, wofür es kein Formular gibt",
     send_mode: |mode| match mode {

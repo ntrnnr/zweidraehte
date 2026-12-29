@@ -27,6 +27,7 @@ mod keys;
 mod last_values;
 mod list;
 mod names;
+mod protection;
 mod sending;
 mod suggestions;
 
@@ -61,6 +62,7 @@ use keys::MonitorKeys;
 use last_values::LastValues;
 use list::{Line, List, ListAction, entry_of};
 use names::Names;
+use protection::Protection;
 use sending::{SendForm, ValueEntry};
 use suggestions::Known;
 
@@ -211,9 +213,11 @@ impl Monitor {
     /// that is `in_front` gives its own to the monitor in it.
     pub fn know<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
         let project = self.names.update(projects, in_front);
+        self.capture.set_project(project.map(|session| session.editor().path()));
 
-        // Without telegrams there is no reason to read any keys.
-        if self.capture.recording().is_empty() {
+        // Without telegrams to open or to send there is no reason to read any
+        // keys.
+        if self.capture.recording().is_empty() && !self.shows_send_form && self.access.is_none() {
             return;
         }
         if self.keys.update(project) {
@@ -438,19 +442,27 @@ impl Monitor {
         self.outcome = Outcome::Unsaid;
     }
 
+    fn protection(&self) -> Protection<'_> {
+        Protection { names: &self.names, keys: self.keys.ring() }
+    }
+
+    /// Send a value, or ask for one, secured if its group address is.
+    fn send_value(&mut self, request: GroupRequest, context: &Context) {
+        match self.protection().of_value(request.group) {
+            Ok(None) => self.send(request, context),
+            Ok(Some(key)) => match request.secured(key) {
+                Ok(request) => self.send(request, context),
+                Err(error) => self.outcome = Outcome::Refused((texts().send_failed)(&error_message(&error))),
+            },
+            Err(reason) => self.outcome = Outcome::Refused(reason.to_owned()),
+        }
+    }
+
     /// Send `request`. The monitor is started for it if it does not listen yet,
     /// so the answer is seen as well.
     fn send(&mut self, request: impl Into<SendRequest>, context: &Context) {
         let request = request.into();
         self.outcome = Outcome::AsSent;
-
-        // Whoever puts a whole message together was told.
-        if let SendRequest::Group(request) = &request
-            && self.names.is_secured(request.group)
-        {
-            self.outcome = Outcome::Refused(texts().send_secured.to_owned());
-            return;
-        }
 
         match self.capture.state() {
             CaptureState::Connecting if self.mode() == CaptureMode::Telegrams => self.pending = Some(request),
@@ -536,7 +548,7 @@ impl Monitor {
     }
 
     fn show_send_bar(&mut self, ui: &mut Ui) {
-        let mut request: Option<SendRequest> = None;
+        let mut value: Option<GroupRequest> = None;
         let can_send = !self.is_bus_monitor();
         let is_by_value = !expert_mode() || self.composer.kind() == Kind::GroupValue;
 
@@ -545,7 +557,8 @@ impl Monitor {
                 self.composer.show_picker(ui);
             }
             if is_by_value {
-                request = self.send_form.show(ui, &self.names, can_send).map(SendRequest::Group);
+                let protection = Protection { names: &self.names, keys: self.keys.ring() };
+                value = self.send_form.show(ui, protection, can_send);
             }
 
             if can_send {
@@ -554,12 +567,15 @@ impl Monitor {
                 self.show_bus_monitor_note(ui);
             }
         });
-        if !is_by_value {
-            request = self.composer.show(ui, &self.names, can_send).map(SendRequest::Message);
+        if let Some(value) = value {
+            self.send_value(value, ui.ctx());
         }
+        if !is_by_value {
+            let protection = Protection { names: &self.names, keys: self.keys.ring() };
 
-        if let Some(request) = request {
-            self.send(request, ui.ctx());
+            if let Some(request) = self.composer.show(ui, protection, can_send) {
+                self.send(request, ui.ctx());
+            }
         }
     }
 
@@ -583,7 +599,8 @@ impl Monitor {
         let title = self.names.group(group);
         let heading = Heading { id: "group access", icon: icons::SEND, title: &title, width: dialog::WIDTH };
         let checked = access.value.check(Some(group), &self.names);
-        let can_send = !self.is_bus_monitor() && !self.names.is_secured(group);
+        let key = self.protection().of_value(group);
+        let can_send = !self.is_bus_monitor() && key.is_ok();
         let choices = [
             Choice { is_enabled: can_send && checked.is_ok(), ..Choice::new(texts().send_write, AccessAnswer::Write) },
             Choice { is_enabled: can_send, ..Choice::new(texts().send_read, AccessAnswer::Read) },
@@ -614,8 +631,11 @@ impl Monitor {
                 });
             });
 
-            if self.names.is_secured(group) {
-                ui.colored_label(Palette::from_ui(ui).warning, texts().send_secured);
+            if let Ok(Some(_)) = key {
+                ui.add(Label::new(RichText::new(texts().send_will_be_secured).weak()).wrap());
+            }
+            if let Err(reason) = key {
+                ui.colored_label(Palette::from_ui(ui).warning, reason);
             } else if self.is_bus_monitor() {
                 self.show_bus_monitor_note(ui);
             } else if !self.is_running() && self.waits.is_none() {
@@ -635,7 +655,7 @@ impl Monitor {
         // It stays open, to see the answer or to send the next one.
         self.access = Some(access);
         if let Some(service) = service {
-            self.send(GroupRequest { group, service }, ui.ctx());
+            self.send_value(GroupRequest { group, service }, ui.ctx());
             ui.ctx().request_repaint();
         }
     }

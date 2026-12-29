@@ -382,11 +382,10 @@ impl List {
                     chosen = Some(ListAction::CopyOctets(number));
                 }
 
-                // Other services take more than an address and a value.
-                // A secured one would go out without its protection.
+                // Other services take more than an address and a value. One
+                // that could not be opened is none of these.
                 let is_group_value = GROUP_SERVICES.contains(&&*service);
-                let is_sent_by_value =
-                    is_group_value && !line.is_secured && matches!(line.destination, Some(Destination::Group(_)));
+                let is_sent_by_value = is_group_value && matches!(line.destination, Some(Destination::Group(_)));
                 if is_sent_by_value || expert_mode() {
                     ui.separator();
                 }

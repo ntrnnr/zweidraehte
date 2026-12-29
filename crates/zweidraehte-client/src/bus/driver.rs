@@ -26,8 +26,9 @@ use zweidraehte_proto::messages::knx::{
 };
 use zweidraehte_proto::transport::{BasicConnection, ConnectionState, TlAction, TlEvent, TlStyle, process_event};
 use zweidraehte_proto::{dpt::InterfaceObjectType, pid};
+use zweidraehte_util::secret::SecretBytes;
 
-use crate::bus::by_hand::{HeldConnections, connected_device};
+use crate::bus::by_hand::{HeldConnections, check_securable, connected_device};
 use crate::bus::frames;
 use crate::bus::group::GroupTelegram;
 use crate::bus::management::{self, ExtendedProperty, RESPONSE_TIMEOUT, ResponseMatcher};
@@ -121,9 +122,9 @@ pub(crate) enum BusCommand {
     /// Send a frame and resolve as soon as the interface accepted it
     /// (group writes/reads, NM broadcasts without replies).
     SendOnly { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
-    /// Send a cEMI message as the caller put it together. Not sent if nobody
-    /// waits for it any more.
-    SendFrame { frame: Vec<u8>, tx: oneshot::Sender<Result<()>> },
+    /// Send a cEMI message as the caller put it together, secured if there is
+    /// a `key`. Not sent if nobody waits for it any more.
+    SendFrame { frame: Vec<u8>, key: Option<SecretBytes>, tx: oneshot::Sender<Result<()>> },
     /// Protect and send serial-addressed commissioning data as the
     /// (ordinary or system) broadcast the frame is. `key` must be the
     /// credential a preceding sync with the device of `serial` proved
@@ -652,9 +653,9 @@ impl<C: KnxConnector> BusTask<C> {
                 let _ = tx.send(result);
             }
 
-            BusCommand::SendFrame { frame, tx } => {
+            BusCommand::SendFrame { frame, key, tx } => {
                 if !tx.is_closed() {
-                    let result = self.send_by_hand(frame).await;
+                    let result = self.send_by_hand(frame, key).await;
                     let _ = tx.send(result);
                 }
             }
@@ -2310,14 +2311,17 @@ impl<C: KnxConnector> BusTask<C> {
 
     /// Send a message that is not from one of our own builders, and change as
     /// little of it as possible.
-    async fn send_by_hand(&mut self, mut cemi: Vec<u8>) -> Result<()> {
+    ///
+    /// With a `key` it is secured. The source is part of what is authenticated,
+    /// so that comes after it was filled in.
+    async fn send_by_hand(&mut self, mut cemi: Vec<u8>, key: Option<SecretBytes>) -> Result<()> {
         match cemi.first().map(|&code| CemiMessageCode::from(code)) {
             Some(CemiMessageCode::LDataReq) => {}
             // It has no confirmation (03/06/03 §4.1.7.5).
-            Some(CemiMessageCode::MResetReq) if self.info.local.is_some() => {
+            Some(CemiMessageCode::MResetReq) if key.is_none() && self.info.local.is_some() => {
                 return self.connector.send_cemi(&cemi).await;
             }
-            Some(CemiMessageCode::MResetReq) => {
+            Some(CemiMessageCode::MResetReq) if key.is_none() => {
                 return Err(Error::Unsupported("the interface offers no local device management"));
             }
             _ => return Err(Error::Unsupported("not a request for the bus or the interface")),
@@ -2340,6 +2344,10 @@ impl<C: KnxConnector> BusTask<C> {
             cemi[source..source + 2].copy_from_slice(self.info.assigned_address.as_bytes());
         }
 
+        if let Some(key) = key {
+            cemi = self.secure_by_hand(&cemi, &key)?;
+        }
+
         // Whoever fills in additional information decides how it is sent.
         if let Some(kind) = self.rf_multi
             && cemi[1] == 0
@@ -2354,6 +2362,32 @@ impl<C: KnxConnector> BusTask<C> {
         }
 
         Ok(())
+    }
+
+    /// Put the telegram in `cemi`, whose source is filled in, into an
+    /// `S-A_Data`. The recipient decides about the flags: only a group address
+    /// is written to without tool access.
+    fn secure_by_hand(&mut self, cemi: &[u8], key: &SecretBytes) -> Result<Vec<u8>> {
+        let own = self.info.assigned_address;
+        let internal = frames::cemi_to_internal(cemi).map_err(|_| Error::Parse("incomplete L_Data.req"))?;
+        check_securable(&internal, own)?;
+
+        let key = key.key16_ref().expect("the caller had 16 octets");
+        let sequence = self.security.reserve_sending_sequence()?;
+        let source = u16::from_be_bytes(own.0);
+        let secured = match KnxMessageBuffer::from_buffer(internal.as_slice()).get_dest_addr() {
+            DestinationAddress::Group(_) => group_wrap(key, sequence, source, &internal),
+            DestinationAddress::Broadcast | DestinationAddress::SystemBroadcast => {
+                broadcast_wrap(key, sequence, source, &internal)
+            }
+            // A connection number is never in a cEMI message.
+            DestinationAddress::Individual(_) | DestinationAddress::ConnectionNr(_) => {
+                self.wrap_managed(&SecureChannel::new_unpersisted(*key, 1), sequence, internal)
+            }
+        };
+
+        let additional_info = &cemi[2..2 + usize::from(cemi[1])];
+        Ok(frames::internal_to_cemi_with(&secured, CemiMessageCode::LDataReq, additional_info))
     }
 
     /// Convert an internal-format frame to cEMI and send it, stamping the

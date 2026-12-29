@@ -10110,6 +10110,7 @@ dependencies = [
  "zweidraehte-fdsk-label",
  "zweidraehte-project",
  "zweidraehte-proto",
+ "zweidraehte-util",
 ]
 
 [[package]]

@@ -31,14 +31,16 @@ use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime};
 
 use tokio::sync::{mpsc, watch};
+use zweidraehte_client::security::SeqNumberStore;
 use zweidraehte_client::{
     BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, Direction, FoundInterface,
-    IndividualAddress, InterfaceAccess, KnxBus, RoutingTarget, SecureCredentials, SecureTunnelTarget,
+    IndividualAddress, InterfaceAccess, KnxBus, RoutingTarget, SecureCredentials, SecureTunnelTarget, SecurityStore,
 };
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 
 use crate::interface::target_label;
 use clock::InterfaceClock;
+use sequences::ProjectSequences;
 
 mod clock;
 mod directory;
@@ -48,6 +50,7 @@ mod openings;
 mod own;
 mod recording;
 mod sending;
+mod sequences;
 
 pub use directory::Directory;
 pub use files::{CaptureFileError, CaptureFormat};
@@ -107,6 +110,7 @@ pub struct Capture {
     /// What the threads recorded since the last poll.
     inbox: Arc<Mutex<Recording>>,
     records_own: Arc<AtomicBool>,
+    sequences: ProjectSequences,
     run: Option<Run>,
     retry_pause: Duration,
     /// Open no interface, and look as if one was.
@@ -141,6 +145,7 @@ impl Capture {
             recording: Recording::new(limit),
             inbox: Arc::new(Mutex::new(Recording::new(limit))),
             records_own: Arc::new(AtomicBool::new(true)),
+            sequences: ProjectSequences::default(),
             run: None,
             retry_pause: RETRY_PAUSE,
             stands_in: false,
@@ -186,6 +191,7 @@ impl Capture {
             inbox: self.inbox.clone(),
             requested,
             sending: Arc::clone(&sending),
+            sequences: self.sequences.clone(),
             retry_pause: self.retry_pause,
             is_known,
             notify,
@@ -232,6 +238,12 @@ impl Capture {
         *lock(&run.sending) = Sending::UnderWay;
 
         requests.send(request.into()).map_err(|_| SendRefusal::NotConnected)
+    }
+
+    /// Take the sequence numbers of secured telegrams from the project in
+    /// `path`. None can be sent without one, or while an operation has it.
+    pub fn set_project(&mut self, path: Option<&Path>) {
+        self.sequences.set_project(path);
     }
 
     /// What became of the telegram that was sent last.
@@ -385,6 +397,7 @@ struct Listener<N> {
     inbox: Arc<Mutex<Recording>>,
     requested: mpsc::UnboundedReceiver<SendRequest>,
     sending: Arc<Mutex<Sending>>,
+    sequences: ProjectSequences,
     retry_pause: Duration,
     /// It had a connection to this interface before.
     is_known: bool,
@@ -413,6 +426,12 @@ impl<N: Fn()> Listener<N> {
         let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no driver is needed");
         runtime.block_on(async {
             while let Some(request) = self.next_request().await {
+                if let SendRequest::Secured { .. } = request
+                    && let Err(error) = self.sequences.reserve_client_seq(1)
+                {
+                    self.set_sending(Sending::Failed(Arc::new(error.into())));
+                    continue;
+                }
                 if let Some(confirmation) = request.confirmation() {
                     self.record(Event::Frame(Frame::own(confirmation, None)));
                 }
@@ -487,7 +506,10 @@ impl<N: Fn()> Listener<N> {
             // Nobody listens any more while the connection is being closed.
             let _ = passed_on.send(Passed { arrival: SystemTime::now(), direction, octets: cemi.into() });
         };
-        let (bus, time_base) = KnxBus::builder().with_tap(tap).connect_timed(&self.target).await?;
+        // No keys: whoever sends brings the one it takes.
+        let security = SecurityStore::with_store(Box::new(self.sequences.clone()));
+        let bus = KnxBus::builder().with_security(security).with_tap(tap);
+        let (bus, time_base) = bus.connect_timed(&self.target).await?;
 
         Ok(Connection::Bus(Box::new(OpenBus { bus, passing, time_base })))
     }

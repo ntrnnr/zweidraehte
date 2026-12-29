@@ -5,6 +5,8 @@ use std::sync::Arc;
 
 use zweidraehte_client::{BusError, BusResult, GroupAddress, GroupValueEncoding, KnxBus};
 use zweidraehte_dissect::Value;
+use zweidraehte_dissect::compose::{CommunicationMode, Envelope, Recipient};
+use zweidraehte_util::secret::SecretBytes;
 
 /// What [`Capture::send`](super::Capture::send) sends.
 #[derive(Clone, PartialEq, Eq)]
@@ -15,6 +17,12 @@ pub enum SendRequest {
     /// [`KnxBus::send_frame`](zweidraehte_client::KnxBus::send_frame). It is not
     /// secured.
     Message(Vec<u8>),
+    /// The telegram in a cEMI message, to be secured with `key` by
+    /// [`KnxBus::send_frame_secured`](zweidraehte_client::KnxBus::send_frame_secured).
+    Secured {
+        message: Vec<u8>,
+        key: SecretBytes,
+    },
 }
 
 /// A telegram to a group address.
@@ -78,6 +86,7 @@ impl fmt::Debug for SendRequest {
         match self {
             Self::Group(request) => f.debug_tuple("Group").field(request).finish(),
             Self::Message(octets) => write!(f, "Message({} octets)", octets.len()),
+            Self::Secured { message, .. } => write!(f, "Secured({} octets)", message.len()),
         }
     }
 }
@@ -87,30 +96,34 @@ impl SendRequest {
         match self {
             Self::Group(request) => request.send_over(bus).await,
             Self::Message(octets) => bus.send_frame(octets).await,
+            Self::Secured { message, key } => {
+                let key = key.key16_ref().map_err(|_| BusError::SecurityMissingKey)?;
+
+                bus.send_frame_secured(message, key).await
+            }
         }
     }
 
     /// What a TP1 interface with the address 1.1.250 says to it, for a
     /// [stand-in](super::Capture::stand_in): that a telegram was sent, and
-    /// nothing to a message for itself.
+    /// nothing to a message for itself. A secured one is recorded without its
+    /// security.
     pub(super) fn confirmation(&self) -> Option<Vec<u8>> {
         /// Behind the message code, an empty additional information and the
         /// control octets.
         const SOURCE: std::ops::Range<usize> = 4..6;
 
-        match self {
-            Self::Group(request) => Some(request.confirmation()),
-            Self::Message(octets) => {
-                let mut confirmation = octets.clone();
-                *confirmation.first_mut().filter(|code| **code == 0x11)? = 0x2E;
-                let source = confirmation.get_mut(SOURCE).filter(|source| **source == [0, 0]);
-                if let Some(source) = source {
-                    source.copy_from_slice(&[0x11, 0xFA]);
-                }
-
-                Some(confirmation)
-            }
+        let mut confirmation = match self {
+            Self::Group(request) => request.message()?,
+            Self::Message(octets) | Self::Secured { message: octets, .. } => octets.clone(),
+        };
+        *confirmation.first_mut().filter(|code| **code == 0x11)? = 0x2E;
+        let source = confirmation.get_mut(SOURCE).filter(|source| **source == [0, 0]);
+        if let Some(source) = source {
+            source.copy_from_slice(&[0x11, 0xFA]);
         }
+
+        Some(confirmation)
     }
 }
 
@@ -131,22 +144,35 @@ impl GroupRequest {
         }
     }
 
-    /// The confirmation of a TP1 interface with the address 1.1.250.
-    fn confirmation(&self) -> Vec<u8> {
+    /// The same as a cEMI message without a source. `None` if the value is too
+    /// long for a telegram.
+    pub fn message(&self) -> Option<Vec<u8>> {
         let (service, value) = match &self.service {
             GroupCommand::Read => (0x00, &Value::Short(0)),
             GroupCommand::Write(value) => (0x80, value),
             GroupCommand::Respond(value) => (0x40, value),
         };
-        let (short, octets) = match value {
-            Value::Short(value) => (*value, &[][..]),
-            Value::Octets(octets) => (0, octets.as_slice()),
-            _ => (0, &[][..]),
+        let apdu = match value {
+            Value::Short(value) => vec![0x00, service | value],
+            Value::Octets(octets) => [&[0x00, service], octets.as_slice()].concat(),
+            _ => return None,
         };
-        let length = u8::try_from(1 + octets.len()).expect("a test sends a value that fits a standard frame");
 
-        let head = [0x2E, 0x00, 0xBC, 0xE0, 0x11, 0xFA, self.group.0[0], self.group.0[1], length, 0x00];
-        [&head[..], &[service | short], octets].concat()
+        let mut envelope = Envelope::new(CommunicationMode::Group);
+        envelope.recipient = Recipient::Group(self.group);
+
+        envelope.message(&apdu)
+    }
+
+    /// The same, to be secured with `key`.
+    ///
+    /// # Errors
+    ///
+    /// [`BusError::Unsupported`] where there is no [`message`](Self::message).
+    pub fn secured(&self, key: SecretBytes) -> BusResult<SendRequest> {
+        let message = self.message().ok_or(BusError::Unsupported("a value of this length"))?;
+
+        Ok(SendRequest::Secured { message, key })
     }
 }
 

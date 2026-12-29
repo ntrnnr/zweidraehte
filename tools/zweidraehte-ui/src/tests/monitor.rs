@@ -1615,6 +1615,89 @@ fn a_group_address_is_not_written_without_a_way_to_do_it_right() {
     assert!(is_disabled(&harness, "Write") && is_disabled(&harness, "Read"));
 }
 
+/// The secured house, saved so that it has its keys, and connected to an
+/// interface that takes everything.
+fn monitor_with_keys<'a>() -> (Project, Harness<'a, App>) {
+    let project = secured_house();
+    let mut harness = window(Theme::Light, Some(&project));
+    harness.state_mut().editor_mut().save(None).expect("the save makes the keys");
+    harness.run();
+    harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::Telegrams);
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+
+    (project, harness)
+}
+
+/// The next sequence number of the program in the project.
+fn next_number(project: &Project) -> u64 {
+    let store = ProjectStore::open(&project.path).expect("the project opens");
+
+    store.state().expect("it has a counter").client_next
+}
+
+#[test]
+fn a_secured_group_address_is_written_with_its_key() {
+    let (project, mut harness) = monitor_with_keys();
+    let before = next_number(&project);
+
+    show_group_addresses(&mut harness);
+    ask_for(&mut harness, "1/0/1");
+    harness.get_by_label_contains("This is sent secured");
+    // There are no data types here, so these are the octets.
+    enter(&mut harness, "Value (hexadecimal)", "01");
+    press_button(&mut harness, "Write");
+    wait_until(&mut harness, |harness| harness.query_by_label("Sent").is_some());
+    let after = next_number(&project);
+    assert!(after > before, "it has a number of the project");
+    press_button(&mut harness, "Close");
+
+    // One that is not secured takes none.
+    ask_for(&mut harness, "2/1/10");
+    assert!(harness.query_by_label_contains("This is sent secured").is_none());
+    press_button(&mut harness, "Read");
+    wait_until(&mut harness, |harness| harness.query_by_label("Sent").is_some());
+    assert_eq!(next_number(&project), after);
+}
+
+#[test]
+fn an_edited_telegram_is_as_secured_as_it_was_unless_the_user_wants_otherwise() {
+    let (project, mut harness) = monitor_with_keys();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().replace_key(&key, &"11".repeat(16)).expect("the key can be stored");
+    set_expert_mode(true);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    record(&mut harness, [secured_key_write(&TOOL_KEY, 1)]);
+
+    choose_in_menu(&mut harness, "1", "Edit and send");
+    harness.run_steps(5);
+    let security =
+        |harness: &Harness<'_, App>| harness.get_by_role_and_label(Role::ComboBox, "Security").accesskit_node().value();
+    assert_eq!(security(&harness).as_deref(), Some("Tool key of 1.1.100"));
+
+    let before = next_number(&project);
+    press_button(&mut harness, "Send");
+    wait_until(&mut harness, |harness| harness.query_by_label("Sent").is_some());
+    let after = next_number(&project);
+    assert!(after > before);
+
+    // In the name of another device, its number would do harm there.
+    enter(&mut harness, "From", "1.1.5");
+    harness.get_by_label_contains("only have our own address");
+    assert!(harness.get_by_role_and_label(Role::Button, "Send").accesskit_node().is_disabled());
+
+    harness.get_by_role_and_label(Role::ComboBox, "Security").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("Not secured").last().expect("the list is open").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("This one will not be");
+    press_button(&mut harness, "Send");
+    wait_until(&mut harness, |harness| {
+        rows(harness).iter().filter(|row| row.contains(" 1.1.5 ") && row.contains("A_Key_Write")).count() == 2
+    });
+    assert_eq!(next_number(&project), after);
+}
+
 /// A telegram that has to wait for an operation would go out when nobody
 /// expects it any more.
 #[test]
@@ -1774,4 +1857,19 @@ fn the_forms_for_sending_draw_in_both_languages() {
     save(&mut harness, "send-service");
     press_button(&mut harness, "Fields");
     save(&mut harness, "send-service-fields");
+
+    let (_project, mut harness) = monitor_with_keys();
+    let key = EditableKey::DeviceToolKey("actuator".parse().expect("literal is an identifier"));
+    harness.state_mut().editor_mut().replace_key(&key, &"11".repeat(16)).expect("the key can be stored");
+    show_group_addresses(&mut harness);
+    ask_for(&mut harness, "1/0/1");
+    save(&mut harness, "send-secured-dialog");
+    press_button(&mut harness, "Close");
+    set_expert_mode(true);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    record(&mut harness, [secured_key_write(&TOOL_KEY, 1)]);
+    choose_in_menu(&mut harness, "1", "Edit and send");
+    harness.run_steps(5);
+    save(&mut harness, "send-secured-service");
 }

@@ -11,7 +11,7 @@ use std::cell::Cell;
 
 use serde::{Deserialize, Serialize};
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem};
-use zweidraehte_dissect::{ExpressionErrorKind, FindingKind};
+use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyName};
 
 mod english;
 mod german;
@@ -268,7 +268,12 @@ pub struct Texts {
     pub send_operation_runs: &'static str,
     pub send_in_bus_monitor: &'static str,
     pub send_over_routing: &'static str,
-    pub send_secured: &'static str,
+    pub send_no_key: &'static str,
+    pub send_no_numbers: &'static str,
+    pub send_will_be_secured: &'static str,
+    pub send_only_from_us: &'static str,
+    pub send_plain: &'static str,
+    pub send_key: fn(&KeyName) -> String,
     pub send_again: &'static str,
     pub send_access: &'static str,
     pub send_no_last_value: &'static str,

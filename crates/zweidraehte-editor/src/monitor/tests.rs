@@ -4,7 +4,8 @@ use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::time::Instant;
 
 use zweidraehte_client::{BusMedium, Direction, GroupAddress, IndividualAddress, KnxBus, SecuredServices};
-use zweidraehte_dissect::Value;
+use zweidraehte_dissect::{Dissector, Keys, Value};
+use zweidraehte_project::ProjectStore;
 use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, TunnelingCRD, TunnelingLayer};
 use zweidraehte_proto::messages::knxip::{
     ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectRequestBuilder, DisconnectResponseBuilder,
@@ -12,8 +13,10 @@ use zweidraehte_proto::messages::knxip::{
     TunnelingRequestBuilder, peek_service_type, tunneling_feature_id,
 };
 use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
+use zweidraehte_util::secret::SecretBytes;
 
 use super::*;
+use crate::fixture::bench;
 
 const CHANNEL: u8 = 7;
 /// Far more than any step takes. Only a test that fails waits for it.
@@ -519,6 +522,68 @@ fn a_whole_message_goes_out_as_it_is() {
     capture.send(SendRequest::Message(vec![0xF1])).expect("the interface is connected");
     poll_until(&mut capture, &notified, |capture| matches!(capture.sending(), Sending::Failed(_)));
     assert_eq!(telegrams(&capture).len(), 1);
+
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+/// The keys of the project open it again, as they do for the devices.
+#[test]
+fn a_secured_telegram_takes_its_number_from_the_project() {
+    let (_directory, mut editor) = bench();
+    editor.save(None).expect("the save makes the keys");
+    let ring = editor.key_ring().expect("the keys read");
+    let lights = GroupAddress::from_three_level(1, 0, 1);
+    let key = SecretBytes::from(*ring.of_group(lights).first().expect("it is secured").key);
+    let write = GroupRequest { group: lights, service: GroupCommand::Write(Value::Short(1)) };
+    let write = write.secured(key).expect("it is short enough");
+    assert_eq!(format!("{write:?}"), "Secured(11 octets)");
+
+    let (target, serving) = serve(vec![Answer::Confirm(vec![None, None])]);
+    let mut capture = capture(10);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+
+    // It is not sent without security instead.
+    capture.send(write.clone()).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| matches!(capture.sending(), Sending::Failed(_)));
+    assert!(telegrams(&capture).is_empty());
+
+    let next = || {
+        let store = ProjectStore::open(editor.path()).expect("the project opens");
+        store.state().expect("it has a counter").client_next
+    };
+    capture.set_project(Some(editor.path()));
+    let mut before = next();
+    for sent in 1..=2 {
+        capture.send(write.clone()).expect("the interface is connected");
+        poll_until(&mut capture, &notified, |capture| {
+            telegrams(capture).len() == sent && matches!(capture.sending(), Sending::Done)
+        });
+        assert!(next() > before);
+        before = next();
+    }
+
+    let mut openings = Openings::default();
+    assert!(openings.follow(capture.recording(), &ring, PATIENCE));
+    for entry in capture.recording().iter() {
+        let Event::Frame(frame) = &entry.event else { continue };
+        let plain = frame.dissect(Dissector::default());
+        assert!(plain.summary.is_secured && plain.summary.value.is_none(), "{plain}");
+    }
+    let values: Vec<_> = capture
+        .recording()
+        .iter()
+        // Nothing was dropped, so the first one has the number 0.
+        .enumerate()
+        .filter_map(|(number, entry)| match &entry.event {
+            Event::Frame(frame) => {
+                frame.dissect(Dissector::default().with_opening(openings.get(number as u64))).summary.value
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(values, [Value::Short(1), Value::Short(1)]);
 
     drop(capture);
     serving.join().expect("the server ran");

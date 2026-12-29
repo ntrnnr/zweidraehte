@@ -27,6 +27,7 @@ zweidraehte-editor = { version = "0.1.0", path = "../../crates/zweidraehte-edito
 zweidraehte-ets-files = { version = "0.1.0", path = "../../crates/zweidraehte-ets-files", features = ["master-data-download"] }
 zweidraehte-project = { version = "0.1.0", path = "../../crates/zweidraehte-project" }
 zweidraehte-proto = { version = "0.1.0", path = "../../crates/zweidraehte-proto" }
+zweidraehte-util = { version = "0.1.0", path = "../../crates/zweidraehte-util", default-features = false, features = ["secrets"] }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["wgpu"] }

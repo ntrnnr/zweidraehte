@@ -1,6 +1,6 @@
 //! The texts in English.
 
-use zweidraehte_dissect::ExpressionErrorKind;
+use zweidraehte_dissect::{ExpressionErrorKind, KeyKind};
 
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
 
@@ -200,7 +200,21 @@ pub const TEXTS: Texts = Texts {
     send_operation_runs: "Not sent: an operation uses the interface",
     send_in_bus_monitor: "Nothing can be sent in bus monitor mode",
     send_over_routing: "Not sent: over routing this program only listens",
-    send_secured: "Its devices take only secured telegrams, which cannot be sent yet",
+    send_no_key: "Its devices take only secured telegrams, and there is no key for that",
+    send_no_numbers: "Secured telegrams take the sequence numbers of a project, and none is open",
+    send_will_be_secured: "This is sent secured. A device ignores it unless it was loaded with the address of the interface as a sender",
+    send_only_from_us: "A secured telegram can only have our own address as its source",
+    send_plain: "Not secured",
+    send_key: |key| {
+        let kind = match key.kind {
+            KeyKind::GroupKey => "Group key",
+            KeyKind::ToolKey => "Tool key",
+            _ => "FDSK",
+        };
+        let replaced = if key.is_replaced { " (replaced)" } else { "" };
+
+        format!("{kind} of {}{replaced}", key.owner)
+    },
     send_again: "Send again",
     send_access: "Read or write value",
     send_no_last_value: "not seen yet",
@@ -228,8 +242,8 @@ pub const TEXTS: Texts = Texts {
     send_other_value: "Other",
     send_fields: "Fields",
     send_fields_help: "Show how the monitor reads what will be sent",
-    send_was_secured: "The telegram was secured. This one is not, so a device that wants security ignores it",
-    send_plain_to_secured: "The group address is secured, but this telegram is not. Its devices ignore it",
+    send_was_secured: "The telegram was secured. This one will not be, so a device that wants security ignores it",
+    send_plain_to_secured: "The group address is secured, but this telegram will not be. Its devices ignore it",
     send_edit: "Edit and send",
     send_edit_impossible: "The telegram is damaged, is encrypted, or has something that no form has",
     send_mode: |mode| match mode {

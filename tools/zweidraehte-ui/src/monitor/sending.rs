@@ -3,13 +3,14 @@
 //! The same form is a bar below the list of telegrams, and a dialog for a group
 //! address of a project. Only the bar has a field for the address.
 
-use eframe::egui::{Button, ComboBox, Key, TextEdit, Ui, Widget};
+use eframe::egui::{Button, ComboBox, Key, Label, RichText, TextEdit, Ui, Widget};
 use zweidraehte_client::GroupAddress;
 use zweidraehte_dissect::{Destination, Summary, Value};
 use zweidraehte_editor::monitor::{GroupCommand, GroupRequest};
 use zweidraehte_ets_files::vocabulary::{EncodedValue, EntryProblem, Format, Input, InputPart};
 
 use super::names::{Names, octets_of};
+use super::protection::Protection;
 use crate::language::texts;
 use crate::theme::Palette;
 use crate::widgets::name_button;
@@ -67,7 +68,8 @@ impl SendForm {
     }
 
     /// Draw the fields and the button. Returns what is to be sent.
-    pub fn show(&mut self, ui: &mut Ui, names: &Names, can_send: bool) -> Option<GroupRequest> {
+    pub fn show(&mut self, ui: &mut Ui, protection: Protection<'_>, can_send: bool) -> Option<GroupRequest> {
+        let names = protection.names;
         let to = ui.label(texts().send_to).id;
         let address = TextEdit::singleline(&mut self.address).id_salt("send to").hint_text("1/2/3").desired_width(70.0);
         address.ui(ui).labelled_by(to).on_hover_text(texts().send_address);
@@ -101,7 +103,8 @@ impl SendForm {
                 Err(error) => problem = Some(error),
             }
         }
-        let secured = group.is_some_and(|group| names.is_secured(group)).then(|| texts().send_secured.to_owned());
+        let key = group.map_or(Ok(None), |group| protection.of_value(group));
+        let secured = key.as_ref().err().map(|reason| (*reason).to_owned());
         let is_unknown = group.is_none() && !self.address.trim().is_empty();
         let problem = secured.or(is_unknown.then(|| texts().send_no_address.to_owned())).or(problem);
 
@@ -117,6 +120,8 @@ impl SendForm {
         let is_clicked = ui.add_enabled(request.is_some(), Button::new(texts().send)).clicked();
         if let Some(problem) = problem.filter(|problem| !problem.is_empty()) {
             ui.colored_label(Palette::from_ui(ui).warning, problem);
+        } else if let Ok(Some(_)) = key {
+            ui.add(Label::new(RichText::new(texts().send_will_be_secured).weak()).wrap());
         }
 
         request.filter(|_| is_clicked || is_entered)

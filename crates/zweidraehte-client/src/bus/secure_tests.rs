@@ -3068,3 +3068,86 @@ async fn a_telegram_that_nobody_waits_for_is_not_sent() {
     mock.recv().await;
     assert_silent(&mut mock).await;
 }
+
+/// The key is the caller's: the bus has none for these recipients.
+#[tokio::test(start_paused = true)]
+async fn a_telegram_by_hand_is_secured_as_its_recipient_needs() {
+    let (bus, mut mock, store) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let group = [0x11, 0x00, 0xBC, 0xB0, 0x00, 0x00, 0x0A, 0x03, 0x01, 0x00, 0x81];
+    let broadcast = [0x11, 0x00, 0xB0, 0xE0, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00];
+    let recipients = [
+        (group.to_vec(), GROUP_KEY, 0x10),
+        (by_hand(device_ia(), Tpci::DataIndividual), FDSK, 0x90),
+        (by_hand(device_ia(), Tpci::DataConnected(5)), FDSK, 0x90),
+        (broadcast.to_vec(), FDSK, 0x90),
+    ];
+
+    for (telegram, key, control) in recipients {
+        let sequence = store.load_client_seq();
+        bus.send_frame_secured(&telegram, &key).await.expect("the interface takes it");
+        let sent = mock.recv().await;
+        assert_eq!(sent[secure::SCF], control);
+        assert!(store.load_client_seq() > sequence, "each has a number of its own");
+
+        let channel = &mut SecureChannel::new(key, SERIAL, 1);
+        let (plain, next) = channel.unwrap(&sent).expect("the key fits");
+        assert_eq!(next, store.load_client_seq());
+
+        // The source is that of the bus, and the rest is as it was: the hop
+        // count, the priority and the sequence number of the connection.
+        let mut expected = frames::cemi_to_internal(&telegram).expect("a complete telegram");
+        expected[offsets::MSG_SOURCE_ADDR..offsets::MSG_SOURCE_ADDR + 2].copy_from_slice(client_ia().as_bytes());
+        const FRAME_TYPE: u8 = 0x80;
+        assert_eq!(plain[0] | FRAME_TYPE, expected[0] | FRAME_TYPE);
+        assert_eq!(plain[1..], expected[1..]);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn securing_by_hand_keeps_the_additional_information() {
+    let (bus, mut mock, _) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let telegram = [0x11, 0x04, 0x03, 0x02, 0xAA, 0xBB, 0xB8, 0xB0, 0x00, 0x00, 0x0A, 0x03, 0x01, 0x00, 0x81];
+    bus.send_frame_secured(&telegram, &GROUP_KEY).await.expect("the interface takes it");
+
+    let sent = mock.from_client.recv().await.expect("a telegram");
+    assert_eq!(sent[..6], telegram[..6]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn what_cannot_be_secured_is_not_sent() {
+    let (bus, mut mock, store) = secure_bus(SecurityEntry::plain(SERIAL));
+
+    let mut from_another = by_hand(device_ia(), Tpci::DataIndividual);
+    from_another[4..6].copy_from_slice(device_ia().as_bytes());
+    let mut secured = by_hand(device_ia(), Tpci::DataIndividual);
+    secured[9..11].copy_from_slice(&[0x03, 0xF1]);
+    // One octet more than fits with the overhead of the security.
+    let longest = 254 - secure::OVERHEAD + 1;
+    let mut too_long = [&[0x11, 0x00, 0x30, 0x60, 0, 0, 0x11, 0x05], &[0u8; 1][..], &[0x02, 0x80]].concat();
+    too_long.resize(too_long.len() + longest, 0);
+    too_long[8] = u8::try_from(longest + 1).expect("it is a complete telegram");
+
+    for telegram in [
+        by_hand(device_ia(), Tpci::Connect),
+        by_hand(device_ia(), Tpci::Ack(0)),
+        secured,
+        from_another,
+        // For the interface itself.
+        vec![0xF1],
+        vec![0xFC, 0, 0, 1, 57, 0x10, 1],
+    ] {
+        let refused = bus.send_frame_secured(&telegram, &FDSK).await;
+        assert!(matches!(refused, Err(Error::Unsupported(_))), "{telegram:02X?}: {refused:?}");
+    }
+    let refused = bus.send_frame_secured(&too_long, &FDSK).await;
+    assert!(matches!(refused, Err(Error::Parse(reason)) if reason.contains("length")), "{refused:?}");
+    assert_eq!(store.load_client_seq(), 1, "no number was used");
+
+    store.1.store(true, Ordering::Relaxed);
+    let refused = bus.send_frame_secured(&by_hand(device_ia(), Tpci::DataIndividual), &FDSK).await;
+    assert!(matches!(refused, Err(Error::Io(_))), "{refused:?}");
+
+    assert_silent(&mut mock).await;
+}

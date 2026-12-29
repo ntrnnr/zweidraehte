@@ -12,11 +12,12 @@ use zweidraehte_dissect::compose::{
     CommunicationMode, ComposeError, Draft, Envelope, FORMS, Form, FormGroup, Input, InputKind, InputValue, Lengths,
     Recipient,
 };
-use zweidraehte_editor::monitor::Frame as Telegram;
+use zweidraehte_editor::monitor::{Frame as Telegram, SendRequest};
 use zweidraehte_proto::messages::knx::Priority;
 
 use super::fields::{FieldLayout, Fields, frame_octets};
 use super::names::Names;
+use super::protection::{Addressee, Protection, Wish};
 use crate::contents::priority_label;
 use crate::icons;
 use crate::language::texts;
@@ -85,6 +86,10 @@ pub struct Composer {
 
     /// It was a secured telegram that this was filled in from.
     was_secured: bool,
+    security: Wish,
+    /// Whom it is for, if it can be secured. It stays while the form has a
+    /// mistake, so that the choice does not come and go with every digit.
+    addressee: Option<Addressee>,
     /// There is a key in the octets.
     has_secret: bool,
     reveals_secrets: bool,
@@ -100,6 +105,8 @@ pub struct Composer {
 struct Composed {
     octets: Vec<u8>,
     names_revision: u64,
+    /// The user has given it a source.
+    has_source: bool,
     /// The octets as text, without keys.
     shown: String,
     fields: Fields,
@@ -122,6 +129,8 @@ impl Default for Composer {
             hop_count: envelope.hop_count,
             entered: Vec::new(),
             was_secured: false,
+            security: Wish::default(),
+            addressee: None,
             has_secret: false,
             reveals_secrets: false,
             composed: None,
@@ -178,6 +187,8 @@ impl Composer {
             Kind::Apdu | Kind::Message => vec![String::new()],
         };
         self.was_secured = false;
+        self.security = Wish::default();
+        self.addressee = None;
         self.has_secret = false;
         self.reveals_secrets = false;
         self.composed = None;
@@ -355,8 +366,10 @@ impl Composer {
 
         let dissection = names.dissect(&Telegram::own(octets.clone(), None), None);
         self.has_secret = dissection.fields().any(|field| field.is_secret);
+        self.addressee = Addressee::of(&dissection);
+        let has_source = dissection.summary.source.is_some_and(|source| source.0 != [0, 0]);
         let shown = frame_octets(&dissection);
-        self.composed = Some(Composed { octets, names_revision, shown, fields: Fields::new(dissection) });
+        self.composed = Some(Composed { octets, names_revision, has_source, shown, fields: Fields::new(dissection) });
     }
 
     /// Whether the text of an input is a key. The data of a property is one if
@@ -428,8 +441,9 @@ impl Composer {
         }
     }
 
-    /// Draw the form for what was chosen. Returns the message to send.
-    pub fn show(&mut self, ui: &mut Ui, names: &Names, can_send: bool) -> Option<Vec<u8>> {
+    /// Draw the form for what was chosen. Returns what to send.
+    pub fn show(&mut self, ui: &mut Ui, protection: Protection<'_>, can_send: bool) -> Option<SendRequest> {
+        let names = protection.names;
         ui.horizontal_wrapped(|ui| self.show_envelope(ui, names));
         ui.horizontal_wrapped(|ui| self.show_inputs(ui));
 
@@ -438,17 +452,37 @@ impl Composer {
         self.update(composed.ok(), names);
 
         let palette = Palette::from_ui(ui);
-        let mut warnings = Vec::new();
-        if self.was_secured {
-            warnings.push(texts().send_was_secured);
+        let is_to_secured = matches!(self.addressee, Some(Addressee::Group(group)) if protection.is_secured(group));
+        let is_expected = self.was_secured || is_to_secured;
+        let resolve =
+            |wish: &Wish| self.addressee.and_then(|addressee| protection.resolve(wish, addressee, is_expected));
+        let mut key = resolve(&self.security);
+        if let Some(addressee) = self.addressee {
+            let mut wish = self.security.clone();
+            ui.horizontal_wrapped(|ui| protection.show_choice(ui, &mut wish, addressee, key.as_ref()));
+            if wish != self.security {
+                key = resolve(&wish);
+                self.security = wish;
+            }
         }
-        let secured = self.group().filter(|group| self.mode == CommunicationMode::Group && names.is_secured(*group));
-        if secured.is_some() && !self.kind.modes().is_empty() {
-            warnings.push(texts().send_plain_to_secured);
-        }
-        for warning in warnings {
+
+        let has_source = self.composed.as_ref().is_some_and(|composed| composed.has_source);
+        let refusal = match key {
+            Some(_) if !protection.has_numbers() => Some(texts().send_no_numbers),
+            Some(_) if has_source => Some(texts().send_only_from_us),
+            _ => None,
+        };
+        let warning = match key {
+            Some(_) => refusal,
+            None if is_to_secured => Some(texts().send_plain_to_secured),
+            None => self.was_secured.then_some(texts().send_was_secured),
+        };
+        if let Some(warning) = warning {
             ui.add(Label::new(RichText::new(warning).color(palette.warning)).wrap());
+        } else if is_to_secured {
+            ui.add(Label::new(RichText::new(texts().send_will_be_secured).color(palette.text_weak)).wrap());
         }
+        let can_send = can_send && refusal.is_none();
 
         let is_clicked = ui
             .horizontal_wrapped(|ui| {
@@ -494,7 +528,10 @@ impl Composer {
             self.recent.truncate(RECENT);
         }
 
-        message
+        message.map(|message| match key {
+            Some(key) => SendRequest::Secured { message, key },
+            None => SendRequest::Message(message),
+        })
     }
 
     fn show_envelope(&mut self, ui: &mut Ui, names: &Names) {
@@ -681,6 +718,7 @@ mod tests {
     use crate::theme::{DEFAULT_COLOUR, install};
     use egui_kittest::Harness;
     use zweidraehte_dissect::{Medium, dissect_cemi};
+    use zweidraehte_editor::monitor::KeyRing;
 
     fn all() -> impl Iterator<Item = Kind> {
         FORMS.iter().map(Kind::Service).chain([Kind::Apdu, Kind::Message])
@@ -709,7 +747,8 @@ mod tests {
     fn every_service_can_be_drawn_and_sent() {
         let drawn = |ui: &mut Ui, composer: &mut Composer| {
             composer.show_picker(ui);
-            composer.show(ui, &Names::default(), true);
+            let (names, keys) = (Names::default(), KeyRing::default());
+            composer.show(ui, Protection { names: &names, keys: &keys }, true);
         };
         let composer = Composer { shows_fields: true, ..Composer::default() };
         let mut harness = Harness::builder()
