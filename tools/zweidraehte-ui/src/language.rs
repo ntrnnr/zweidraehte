@@ -90,6 +90,17 @@ pub struct Texts {
     pub edits_are_lost: &'static str,
     pub cancel: &'static str,
 
+    // A new project
+    pub new_project: &'static str,
+    pub create: &'static str,
+    pub project_name: &'static str,
+    pub first_line: &'static str,
+    pub first_line_help: &'static str,
+    pub no_first_line: &'static str,
+    /// What the first area and the first line are called.
+    pub first_area_name: &'static str,
+    pub first_line_name: &'static str,
+
     // Import of an ETS project
     pub import_ets_project: &'static str,
     pub ets_project_files: &'static str,

@@ -46,6 +46,7 @@ use zweidraehte_project::{
 use zweidraehte_proto::address::{GroupAddress, IndividualAddress};
 
 use crate::catalog::check_medium;
+use crate::creation::refuse_existing;
 use crate::ets_rest::{DeviceRemains, EtsRemains};
 use crate::identifier::identifier_for;
 use crate::ip::{assign_users, first_configuration, ip_side};
@@ -81,11 +82,7 @@ pub fn import_ets_project(
     target: &Path,
     master_data: Option<&Path>,
 ) -> Result<ImportReport> {
-    let mut files = ProjectStore::input_files(target).chain([EtsRemains::directory(target)]);
-    let existing = files.find(|path| path.exists());
-    if let Some(path) = existing {
-        return Err(Error::ProjectExists(path));
-    }
+    refuse_existing(target)?;
 
     let archive = KnxprojArchive::open(file).map_err(EtsProjectError::from)?;
     let project = archive.read_project(password)?;

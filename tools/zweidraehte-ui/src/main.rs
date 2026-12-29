@@ -15,6 +15,7 @@ mod columns;
 mod comparison;
 mod connection;
 mod contents;
+mod creating;
 mod data_types;
 mod details;
 mod dialog;

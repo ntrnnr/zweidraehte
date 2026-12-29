@@ -19,6 +19,16 @@ pub const TEXTS: Texts = Texts {
     edits_are_lost: "Nicht gespeicherte Änderungen gehen verloren.",
     cancel: "Abbrechen",
 
+    // A new project
+    new_project: "Neues Projekt",
+    create: "Anlegen",
+    project_name: "Projektname",
+    first_line: "Medium der Linie 1.1",
+    first_line_help: "Geräte werden einer Linie hinzugefügt. Weitere Linien können später angelegt werden.",
+    no_first_line: "Keine Linie anlegen",
+    first_area_name: "Neuer Bereich",
+    first_line_name: "Neue Linie",
+
     // Import of an ETS project
     import_ets_project: "ETS-Projekt importieren",
     ets_project_files: "ETS-Projekt",

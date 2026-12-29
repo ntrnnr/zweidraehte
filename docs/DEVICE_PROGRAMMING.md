@@ -1581,6 +1581,10 @@ writes, after reading the live device.
 cargo run -p zweidraehte-ui -- project.knx
 ```
 
+Without a file it begins with the start page. "New project" there asks for a
+name, a folder and the medium of line 1.1, and creates the project with its keys
+and state, as `knx-loader init` does.
+
 It shows the project and edits names, descriptions, addresses, rooms and the
 like in the properties at the right. `Ctrl+S` saves, `Ctrl+Z` and
 `Ctrl+Shift+Z` undo and redo.

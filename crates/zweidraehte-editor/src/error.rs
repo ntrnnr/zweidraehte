@@ -105,7 +105,7 @@ pub enum Error {
     #[error("the file contains no installation{}", .0.map(|number| format!(" with the number {number}")).unwrap_or_default())]
     NoInstallation(Option<u8>),
 
-    /// An import makes a new project, and does not add to one.
+    /// A new project, also one that is imported, does not add to another.
     #[error("{} already contains a project", .0.display())]
     ProjectExists(PathBuf),
 

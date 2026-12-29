@@ -12,6 +12,7 @@ use rfd::AsyncFileDialog;
 use zweidraehte_editor::{ProjectEditor, Session, SessionSettings, error_message};
 
 use crate::connection::Interfaces;
+use crate::creating::{Creation, CreationAction};
 use crate::dialog::{Choice, Heading, Question, Reason};
 use crate::exporting::{Export, ExportAction};
 use crate::files::FilePicker;
@@ -48,6 +49,8 @@ enum Purpose {
     Import,
     /// The folder that an imported project goes to.
     ImportInto,
+    /// The folder that a new project gets its own folder in.
+    CreateIn,
     /// The file for ETS that a project is written to.
     ExportTo,
     /// The key that signs it.
@@ -77,6 +80,7 @@ pub struct App {
     monitor: Monitor,
     monitor_view: MonitorView,
     picker: FilePicker<Purpose>,
+    creation: Creation,
     import: Import,
     export: Export,
     /// Master Data to look up names in, such as those of datapoint types.
@@ -109,6 +113,7 @@ impl App {
             monitor: Monitor::default(),
             monitor_view: MonitorView::default(),
             picker: FilePicker::default(),
+            creation: Creation::default(),
             import: Import::default(),
             export: Export::default(),
             vocabulary: Vec::new(),
@@ -210,6 +215,11 @@ impl App {
     #[cfg(test)]
     pub fn import(&mut self, file: PathBuf) {
         self.import.ask(file);
+    }
+
+    #[cfg(test)]
+    pub fn creation_mut(&mut self) -> &mut Creation {
+        &mut self.creation
     }
 
     #[cfg(test)]
@@ -392,10 +402,10 @@ impl App {
         self.picker.show(context, Purpose::Import, dialog);
     }
 
-    fn pick_import_folder(&mut self, context: &Context) {
+    fn pick_folder(&mut self, context: &Context, purpose: Purpose) {
         let dialog = AsyncFileDialog::new().set_title(texts().choose_folder).pick_folder();
 
-        self.picker.show(context, Purpose::ImportInto, dialog);
+        self.picker.show(context, purpose, dialog);
     }
 
     fn do_for_export(&mut self, context: &Context, action: ExportAction) {
@@ -441,6 +451,7 @@ impl App {
                     Purpose::Open => self.take(&path),
                     Purpose::Import => self.import.ask(path),
                     Purpose::ImportInto => self.import.set_folder(&path),
+                    Purpose::CreateIn => self.creation.set_folder(&path),
                     Purpose::ExportTo => self.export.set_file(&path),
                     Purpose::ConverterKey => self.export.set_key(&path),
                 }
@@ -492,8 +503,13 @@ impl App {
             .show(ui, |ui| self.show_bar(ui));
 
         self.show_problem(ui);
+        match self.creation.show(ui) {
+            Some(CreationAction::PickFolder) => self.pick_folder(&ui.ctx().clone(), Purpose::CreateIn),
+            Some(CreationAction::Open(path)) => self.open(&path),
+            None => {}
+        }
         match self.import.show(ui) {
-            Some(ImportAction::PickFolder) => self.pick_import_folder(&ui.ctx().clone()),
+            Some(ImportAction::PickFolder) => self.pick_folder(&ui.ctx().clone(), Purpose::ImportInto),
             Some(ImportAction::Open(path)) => self.open(&path),
             None => {}
         }
@@ -510,6 +526,12 @@ impl App {
 
         match self.page {
             Page::Home => match home::show(ui, &self.recent) {
+                Some(HomeAction::Create) => {
+                    // Without a project opened before, the home of the user is
+                    // as good a proposal as any.
+                    let folder = self.recent.folder().map(Path::to_path_buf).or_else(std::env::home_dir);
+                    self.creation.ask(folder.unwrap_or_default());
+                }
                 Some(HomeAction::Pick) => self.pick_project(&ui.ctx().clone()),
                 Some(HomeAction::Import) => self.pick_import(&ui.ctx().clone()),
                 Some(HomeAction::Open(path)) => self.open(&path),

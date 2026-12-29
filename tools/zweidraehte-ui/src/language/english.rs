@@ -19,6 +19,16 @@ pub const TEXTS: Texts = Texts {
     edits_are_lost: "Unsaved edits will be lost.",
     cancel: "Cancel",
 
+    // A new project
+    new_project: "New project",
+    create: "Create",
+    project_name: "Project name",
+    first_line: "Medium of line 1.1",
+    first_line_help: "Devices are added to a line. More lines can be added later.",
+    no_first_line: "Do not create a line",
+    first_area_name: "New area",
+    first_line_name: "New line",
+
     // Import of an ETS project
     import_ets_project: "Import ETS project",
     ets_project_files: "ETS project",

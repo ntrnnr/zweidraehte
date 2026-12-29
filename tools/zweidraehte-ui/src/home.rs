@@ -38,6 +38,12 @@ impl RecentProjects {
         self.0.retain(|project| project.path != path);
     }
 
+    /// The folder that the project opened last has its own folder in, which is
+    /// where the next one is likely to go.
+    pub fn folder(&self) -> Option<&Path> {
+        self.0.first()?.path.parent()?.parent().filter(|folder| folder.is_dir())
+    }
+
     #[cfg(test)]
     pub fn paths(&self) -> Vec<&Path> {
         self.0.iter().map(|project| project.path.as_path()).collect()
@@ -50,6 +56,8 @@ pub fn project_name(path: &Path) -> String {
 }
 
 pub enum HomeAction {
+    /// Ask about a new project.
+    Create,
     /// Let the user pick a project.
     Pick,
     /// Let the user pick a file of ETS.
@@ -68,6 +76,9 @@ pub fn show(ui: &mut Ui, recent: &RecentProjects) -> Option<HomeAction> {
         ui.horizontal(|ui| {
             ui.label(strong(texts().projects).size(17.0));
 
+            if ui.button(format!("{} {}", icons::ADD, texts().new_project)).clicked() {
+                action = Some(HomeAction::Create);
+            }
             if ui.button(format!("{} {}", icons::OPEN, texts().open_project)).clicked() {
                 action = Some(HomeAction::Pick);
             }

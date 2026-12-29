@@ -28,7 +28,8 @@ its project configuration. The client connects through cEMI USB interfaces,
 KNXnet/IP tunnelling or routing (plain or secure), or a KNXnet/IP device
 management connection.
 
-To create an empty project, run this from the repository root using the
+To create an empty project, choose "New project" on the start page of
+`zweidraehte-ui`, or run this from the repository root using the
 [pinned Rust toolchain](rust-toolchain.toml).
 
 ```sh

@@ -49,6 +49,7 @@ use crate::theme::{COLOURS, DEFAULT_COLOUR, Palette, install};
 mod catalog;
 mod certificates;
 mod connection;
+mod creating;
 mod details;
 mod exporting;
 mod importing;
