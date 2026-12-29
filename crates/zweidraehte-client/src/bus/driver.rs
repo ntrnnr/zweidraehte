@@ -158,7 +158,14 @@ pub(crate) enum BusCommand {
     ConnectionlessClose { tx: oneshot::Sender<()> },
     /// Broadcast request collecting every matching answer within `window`
     /// (NM_IndividualAddress_Read scans).
-    Scan { frame: Vec<u8>, matcher: ResponseMatcher, window: Duration, tx: oneshot::Sender<Result<Vec<Vec<u8>>>> },
+    Scan {
+        frame: Vec<u8>,
+        matcher: ResponseMatcher,
+        window: Duration,
+        /// Takes each answer as it comes. `tx` has all of them at the end.
+        answers: Option<mpsc::UnboundedSender<Vec<u8>>>,
+        tx: oneshot::Sender<Result<Vec<Vec<u8>>>>,
+    },
     /// Open the single transport connection to `dest`. Secure connections
     /// synchronize before resolving unless the same credential synchronized
     /// moments ago; `force_sync` bypasses that short freshness cache.
@@ -408,6 +415,7 @@ enum Pending {
         matcher: ResponseMatcher,
         deadline: Instant,
         collected: Vec<Vec<u8>>,
+        answers: Option<mpsc::UnboundedSender<Vec<u8>>>,
         tx: oneshot::Sender<Result<Vec<Vec<u8>>>>,
     },
     TlOpen {
@@ -776,10 +784,10 @@ impl<C: KnxConnector> BusTask<C> {
                 let _ = tx.send(());
             }
 
-            BusCommand::Scan { frame, matcher, window, tx } => match self.send_internal(&frame).await {
+            BusCommand::Scan { frame, matcher, window, answers, tx } => match self.send_internal(&frame).await {
                 Ok(()) => {
-                    self.pending =
-                        Some(Pending::Scan { matcher, deadline: Instant::now() + window, collected: Vec::new(), tx });
+                    let deadline = Instant::now() + window;
+                    self.pending = Some(Pending::Scan { matcher, deadline, collected: Vec::new(), answers, tx });
                 }
                 Err(err) => drop(tx.send(Err(err))),
             },
@@ -1479,12 +1487,16 @@ impl<C: KnxConnector> BusTask<C> {
                     self.pending = Some(Pending::Unconnected(exchange));
                 }
             }
-            Some(Pending::Scan { matcher, deadline, mut collected, tx }) => {
+            Some(Pending::Scan { matcher, deadline, mut collected, answers, tx }) => {
                 if matcher.matches(internal) && !repeats_collected(&collected, internal) {
+                    if let Some(answers) = &answers {
+                        // Whoever does not listen any more has them at the end.
+                        let _ = answers.send(internal.to_vec());
+                    }
                     collected.push(internal.to_vec());
                 }
 
-                self.pending = Some(Pending::Scan { matcher, deadline, collected, tx });
+                self.pending = Some(Pending::Scan { matcher, deadline, collected, answers, tx });
             }
             other => self.pending = other,
         }
@@ -2279,11 +2291,11 @@ impl<C: KnxConnector> BusTask<C> {
                     self.pending = Some(Pending::Unconnected(exchange));
                 }
             }
-            Some(Pending::Scan { matcher, deadline, collected, tx }) => {
+            Some(Pending::Scan { matcher, deadline, collected, answers, tx }) => {
                 if now >= deadline {
                     let _ = tx.send(Ok(collected));
                 } else {
-                    self.pending = Some(Pending::Scan { matcher, deadline, collected, tx });
+                    self.pending = Some(Pending::Scan { matcher, deadline, collected, answers, tx });
                 }
             }
             Some(Pending::Local(exchange)) => {

@@ -11,11 +11,15 @@ use zweidraehte_download::access::{AccessErrorKind, Credential};
 use zweidraehte_download::build::{RowContent, TableKind};
 use zweidraehte_download::profile::DeviceProfile;
 use zweidraehte_ets_files::MasterData;
+use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
-use crate::fixture::{Assumed, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table};
-use crate::{Inspector, MemoryService, Reading, ScanEnd, Snapshot};
+use crate::fixture::{
+    Assumed, AssumedBus, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table,
+};
+use crate::search::merge_programming_mode;
+use crate::{Findings, InProgrammingMode, Inspector, MemoryService, Presence, Reading, ScanEnd, Snapshot};
 
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
@@ -486,4 +490,145 @@ fn a_reset_makes_what_was_read_worthless_and_a_restart_does_not() {
         inspector.restart().await.expect("it is sent");
     });
     assert_eq!(device.restarts, 1);
+}
+
+// ================================================================================
+// Searches
+// ================================================================================
+
+fn on_line(device: u8) -> IndividualAddress {
+    IndividualAddress::new(1, 1, device)
+}
+
+#[test]
+fn a_scan_of_addresses_goes_on_where_it_ended_and_begins_anew_once_it_is_complete() {
+    let device = |device, mask_version| (on_line(device), mask_version, None);
+    let mut bus = AssumedBus {
+        devices: vec![device(2, Some(0x07B0)), device(4, None), device(9, Some(0x0705))],
+        probes_left: Some(3),
+        ..AssumedBus::default()
+    };
+    let mut findings = Findings::default();
+    let range = on_line(0)..=on_line(5);
+
+    // An interface that is gone does not make the other addresses vacant.
+    let end = block_on(findings.scan(&mut bus, range.clone(), |_| ControlFlow::Continue(())));
+    assert!(matches!(end, ScanEnd::Lost(_)));
+    assert_eq!((findings.present.len(), findings.vacant.len()), (1, 2));
+
+    bus.probes_left = None;
+    let end = block_on(findings.scan(&mut bus, range.clone(), |_| ControlFlow::Break(())));
+    assert_eq!(end, ScanEnd::Stopped);
+    let end = block_on(findings.scan(&mut bus, range.clone(), |_| ControlFlow::Continue(())));
+    assert_eq!(end, ScanEnd::Complete);
+    assert_eq!(bus.probed, (0..=5).map(on_line).collect::<Vec<_>>(), "none is asked twice");
+    assert_eq!(findings.known_in(&range), 6);
+    assert_eq!(findings.present.into_iter().collect::<Vec<_>>(), [
+        (on_line(2), Presence::Device { mask_version: Some(0x07B0) }),
+        (on_line(4), Presence::Device { mask_version: None }),
+    ]);
+
+    // One that left meanwhile is not there the next time.
+    let mut findings = Findings { vacant: (0..=5).map(on_line).collect(), ..Findings::default() };
+    let end = block_on(findings.scan(&mut bus, range, |_| ControlFlow::Continue(())));
+    assert_eq!((end, findings.present.len()), (ScanEnd::Complete, 2));
+}
+
+#[test]
+fn a_scan_takes_the_last_address_there_is_and_no_range_backwards() {
+    let mut bus = AssumedBus::default();
+    let mut findings = Findings::default();
+    let last = IndividualAddress::new(15, 15, 255);
+
+    let end = block_on(findings.scan(&mut bus, last..=last, |_| ControlFlow::Continue(())));
+    assert_eq!((end, bus.probed.len()), (ScanEnd::Complete, 1));
+    let end = block_on(findings.scan(&mut bus, last..=on_line(1), |_| ControlFlow::Continue(())));
+    assert_eq!((end, bus.probed.len()), (ScanEnd::Complete, 1));
+}
+
+#[test]
+fn devices_in_programming_mode_are_listed_as_they_answer() {
+    let factory = IndividualAddress::new(15, 15, 255);
+    let [one, two] = [1, 2].map(|last| [0, 0xFA, 0, 0, 0, last]);
+    let device = |address, serial, is_active| InProgrammingMode { address, serial, is_active };
+
+    let mut bus = AssumedBus {
+        rounds: [
+            Vec::new(),
+            vec![(factory, Some(one))],
+            vec![(factory, Some(one))],
+            // Another one with the same address, and one without a serial number.
+            vec![(factory, Some(one)), (factory, Some(two)), (on_line(7), None)],
+            vec![(factory, Some(two))],
+        ]
+        .into(),
+        ..AssumedBus::default()
+    };
+    let mut findings = Findings::default();
+    let mut seen = Vec::new();
+    let mut calls = 0;
+    let end = block_on(findings.watch_programming_mode(&mut bus, |findings| {
+        let now = findings.in_programming_mode.clone().expect("it was asked for");
+        if seen.last() != Some(&now) {
+            seen.push(now);
+        }
+        calls += 1;
+
+        // Some rounds more than there are different ones.
+        if calls < 100 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    }));
+
+    assert_eq!(end, ScanEnd::Stopped);
+    assert_eq!(seen, [
+        vec![],
+        vec![device(factory, None, true)],
+        vec![device(factory, Some(one), true)],
+        // The second one at the same address needs its serial number to be seen.
+        vec![device(on_line(7), None, true), device(factory, Some(one), true)],
+        vec![device(on_line(7), None, true), device(factory, Some(one), true), device(factory, Some(two), true)],
+        vec![device(on_line(7), None, false), device(factory, Some(one), false), device(factory, Some(two), true)],
+    ]);
+    assert_eq!(bus.asked_serials, 3, "only when somebody came, or left a shared address");
+}
+
+/// Copies of a telegram that circles between couplers, or a device that repeats
+/// itself, are never the same number twice.
+#[test]
+fn a_device_that_answers_many_times_is_asked_for_its_serial_number_once() {
+    let serial = [0, 0xFA, 0, 0, 0, 1];
+    let answers = |count| vec![(on_line(12), Some(serial)); count];
+
+    let mut bus = AssumedBus {
+        rounds: [answers(50), answers(47), answers(53), answers(1), answers(49)].into(),
+        ..AssumedBus::default()
+    };
+    let mut findings = Findings::default();
+    let mut most_listed = 0;
+    let mut calls = 0;
+    let end = block_on(findings.watch_programming_mode(&mut bus, |findings| {
+        most_listed = most_listed.max(findings.in_programming_mode.as_ref().map_or(0, Vec::len));
+        calls += 1;
+
+        if calls < 1000 { ControlFlow::Continue(()) } else { ControlFlow::Break(()) }
+    }));
+
+    assert_eq!(end, ScanEnd::Stopped);
+    assert!(bus.rounds.is_empty(), "each round was asked for");
+    assert_eq!(bus.asked_serials, 1);
+    assert!(most_listed <= 2, "{most_listed} rows for one device");
+}
+
+#[test]
+fn each_device_in_programming_mode_is_listed_once() {
+    let factory = IndividualAddress::new(15, 15, 255);
+    let device = |address, serial| InProgrammingMode { address, serial, is_active: true };
+    let [new, newer] = [1, 2].map(|last| [0, 0xFA, 0, 0, 0, last]);
+
+    // Three share an address, one of them without a serial number. The answer
+    // of one came twice.
+    let addresses = vec![factory, on_line(7), factory, factory];
+    let found = merge_programming_mode(Vec::new(), addresses, vec![(factory, newer), (factory, new), (factory, new)]);
+    let expected =
+        [device(on_line(7), None), device(factory, None), device(factory, Some(new)), device(factory, Some(newer))];
+    assert_eq!(found, expected);
 }

@@ -11,6 +11,9 @@
 //! snapshot alone. It says of each value whether it was read, refused or never
 //! asked for ([`Reading`]).
 //!
+//! Which devices there are is found over a [`BusSearch`], and kept in
+//! [`Findings`].
+//!
 //! # Example
 //!
 //! ```no_run
@@ -33,6 +36,7 @@
 pub mod fixture;
 mod inspector;
 mod memory;
+mod search;
 mod snapshot;
 mod tables;
 
@@ -41,4 +45,5 @@ mod tests;
 
 pub use inspector::{Inspector, ScanEnd};
 pub use memory::MemoryService;
+pub use search::{BusSearch, Findings, InProgrammingMode, Presence};
 pub use snapshot::{Memory, Object, Property, Reading, Snapshot, Value};

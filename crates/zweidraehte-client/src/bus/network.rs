@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+use tokio::sync::mpsc;
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::device::{
@@ -54,6 +55,16 @@ pub struct SerialAddressAssignment {
 pub struct ProgrammingModeDevice {
     pub address: IndividualAddress,
     pub serial_number: [u8; 6],
+}
+
+/// What answered at an individual address
+/// ([`NetworkManagement::probe_device`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DevicePresence {
+    /// Device descriptor type 0. `None` for a device that refused the
+    /// connection, or that gave another descriptor.
+    pub mask_version: Option<u16>,
 }
 
 /// A coupler's answer to the scan of the tool's own segment
@@ -196,6 +207,46 @@ impl<'bus> NetworkManagement<'bus> {
                 Ok(KnxMessageBuffer::from_buffer(internal.as_slice()).get_source_addr())
             })
             .collect()
+    }
+
+    /// Ask once for the devices in programming mode, and call `on_answer` with
+    /// the address of each as soon as it answers, for as long as `scan_window`.
+    ///
+    /// Several devices can have the same address. Each of them gives an answer.
+    pub async fn watch_programming_mode(
+        &self,
+        scan_window: Duration,
+        mut on_answer: impl FnMut(IndividualAddress),
+    ) -> Result<()> {
+        let frame =
+            frames::build_broadcast_frame(self.source, ApciCode::IndividualAddressRead, APCI_ONLY_MSG_LEN, |_| {});
+        let matcher = ResponseMatcher { source: None, apci: Some(ApciCode::IndividualAddressResponse) };
+        let (answers, mut answered) = mpsc::unbounded_channel::<Vec<u8>>();
+
+        let scan = driver::request(self.cmd_tx, |tx| BusCommand::Scan {
+            frame,
+            matcher,
+            window: scan_window,
+            answers: Some(answers),
+            tx,
+        });
+        let mut scan = std::pin::pin!(scan);
+        let mut take = |internal: Vec<u8>| {
+            on_answer(KnxMessageBuffer::from_buffer(internal.as_slice()).get_source_addr());
+        };
+
+        let outcome = loop {
+            tokio::select! {
+                Some(internal) = answered.recv() => take(internal),
+                outcome = &mut scan => break outcome?,
+            }
+        };
+        // One that came right before the end.
+        while let Ok(internal) = answered.try_recv() {
+            take(internal);
+        }
+
+        outcome.map(|_| ())
     }
 
     /// The individual address of exactly one device `target` selects.
@@ -669,6 +720,12 @@ impl<'bus> NetworkManagement<'bus> {
     /// occupied, but on TP1 a missing link-layer acknowledgement is how an
     /// absent device shows.
     pub async fn is_device_present(&self, addr: IndividualAddress, window: Duration) -> Result<bool> {
+        Ok(self.probe_device(addr, window).await?.is_some())
+    }
+
+    /// [`is_device_present`](Self::is_device_present), with what the device says
+    /// of itself on the way. `None` where no device answers.
+    pub async fn probe_device(&self, addr: IndividualAddress, window: Duration) -> Result<Option<DevicePresence>> {
         let opened = match driver::request(self.cmd_tx, |tx| BusCommand::TlOpen {
             dest: addr,
             force_sync: false,
@@ -678,7 +735,7 @@ impl<'bus> NetworkManagement<'bus> {
         .await?
         {
             Ok(opened) => opened,
-            Err(Error::TransportConnectFailed(_) | Error::NegativeConfirmation) => return Ok(false),
+            Err(Error::TransportConnectFailed(_) | Error::NegativeConfirmation) => return Ok(None),
             Err(error) => return Err(error),
         };
 
@@ -688,11 +745,13 @@ impl<'bus> NetworkManagement<'bus> {
         let _ = connection.close().await;
 
         match answer {
-            Ok(Ok(_)) => Ok(true),
+            Ok(Ok(descriptor)) => {
+                Ok(Some(DevicePresence { mask_version: <[u8; 2]>::try_from(descriptor).ok().map(u16::from_be_bytes) }))
+            }
             // The device closed the connection: it is there, without
             // transport connections.
-            Ok(Err(Error::TransportClosed)) => Ok(true),
-            Ok(Err(Error::Timeout | Error::NegativeConfirmation)) | Err(_) => Ok(false),
+            Ok(Err(Error::TransportClosed)) => Ok(Some(DevicePresence { mask_version: None })),
+            Ok(Err(Error::Timeout | Error::NegativeConfirmation)) | Err(_) => Ok(None),
             Ok(Err(error)) => Err(error),
         }
     }
@@ -1010,7 +1069,7 @@ impl<'bus> NetworkManagement<'bus> {
     }
 
     async fn scan(&self, frame: Vec<u8>, matcher: ResponseMatcher, window: Duration) -> Result<Vec<Vec<u8>>> {
-        driver::request(self.cmd_tx, |tx| BusCommand::Scan { frame, matcher, window, tx }).await?
+        driver::request(self.cmd_tx, |tx| BusCommand::Scan { frame, matcher, window, answers: None, tx }).await?
     }
 
     async fn send_only(&self, frame: Vec<u8>) -> Result<()> {
@@ -1165,6 +1224,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_probe_gives_the_mask_of_the_device() {
+        let (tx, mut rx) = Commands::scripted(1);
+        let management = NetworkManagement::new(&tx, source());
+
+        for (is_occupied, expected) in [(true, Some(DevicePresence { mask_version: Some(0x07B0) })), (false, None)] {
+            let (found, ()) = tokio::join!(
+                management.probe_device(current(), Duration::from_secs(1)),
+                answer_presence_scan(&mut rx, is_occupied)
+            );
+            assert_eq!(found.expect("the bus works"), expected);
+        }
+    }
+
+    #[tokio::test]
     async fn connectionless_property_rejects_invalid_fields_and_stale_reply() {
         let (tx, mut rx) = Commands::scripted(1);
         let management = NetworkManagement::new(&tx, source());
@@ -1252,6 +1325,35 @@ mod tests {
             Err(Error::PropertyValueUnavailable { object_index: 5, property_id })
                 if property_id == pid::MCB_TABLE
         ));
+    }
+
+    #[tokio::test]
+    async fn devices_in_programming_mode_are_reported_before_the_scan_ends() {
+        let (tx, mut rx) = Commands::scripted(1);
+        let management = NetworkManagement::new(&tx, source());
+        let (reported, mut reports) = mpsc::unbounded_channel();
+        let watch = management.watch_programming_mode(Duration::from_secs(1), |address| {
+            reported.send(address).expect("the test listens");
+        });
+
+        let devices = async {
+            let BusCommand::Scan { frame, answers: Some(answers), tx, .. } = rx.recv().await.expect("scan command")
+            else {
+                panic!("expected a scan that reports its answers")
+            };
+            let request = KnxMessageBuffer::from_buffer(frame);
+            assert_eq!(request.get_apci_code(), ApciCode::IndividualAddressRead);
+
+            // Two with one address, and the scan goes on after the first.
+            answers.send(serial_response(current())).expect("the scan listens");
+            assert_eq!(reports.recv().await, Some(current()));
+            answers.send(serial_response(current())).expect("the scan listens");
+            tx.send(Ok(Vec::new())).expect("the scan listens");
+        };
+        let (result, ()) = tokio::join!(watch, devices);
+
+        result.expect("the scan succeeds");
+        assert_eq!(reports.recv().await, Some(current()));
     }
 
     #[tokio::test]

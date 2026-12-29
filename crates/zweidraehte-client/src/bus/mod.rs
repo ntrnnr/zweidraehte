@@ -30,7 +30,7 @@ pub use device_management::{BusDeviceManagement, DirectSwitch};
 pub use error::{BusError, BusResult};
 pub use management::{FunctionPropertyResult, PropertyAddress, PropertyDescription};
 pub use network::{
-    AddressTarget, BroadcastForm, NetworkManagement, ProgrammingModeDevice, Protection, ScannedCoupler,
+    AddressTarget, BroadcastForm, DevicePresence, NetworkManagement, ProgrammingModeDevice, Protection, ScannedCoupler,
     SerialAddressAssignment,
 };
 #[cfg(feature = "download")]

@@ -78,9 +78,9 @@ pub use bus::access::{ManagementCredential, ManagementKeys};
 pub use bus::group::{GroupService, GroupTelegram};
 
 pub use bus::{
-    AddressTarget, BroadcastForm, BusError, BusResult, DeviceConnection, FunctionPropertyResult, KnxBus, KnxBusBuilder,
-    MemorySpace, NetworkManagement, ProgrammingModeDevice, PropertyAddress, PropertyDescription, Protection,
-    RestartAck, SerialAddressAssignment, WriteCheck,
+    AddressTarget, BroadcastForm, BusError, BusResult, DeviceConnection, DevicePresence, FunctionPropertyResult,
+    KnxBus, KnxBusBuilder, MemorySpace, NetworkManagement, ProgrammingModeDevice, PropertyAddress, PropertyDescription,
+    Protection, RestartAck, SerialAddressAssignment, WriteCheck,
 };
 #[cfg(feature = "download")]
 pub use bus::{BusDeviceManagement, BusNetworkConfiguration, DirectSwitch};

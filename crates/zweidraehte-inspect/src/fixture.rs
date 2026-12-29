@@ -1,11 +1,14 @@
 //! An assumed device to look into, for tests here and in a front end.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use zweidraehte_download::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, MemorySpace,
     ObjectSelector, PropertyDescription,
 };
+use zweidraehte_proto::address::IndividualAddress;
+
+use crate::{BusSearch, Presence};
 
 pub const CONTROL: u8 = 0;
 pub const UNSIGNED_INT: u8 = 4;
@@ -346,4 +349,65 @@ pub fn families() -> Vec<Assumed> {
         Assumed::new(0x091A, coupler()),
         Assumed::new(0x2920, coupler()),
     ]
+}
+
+// ================================================================================
+// A bus
+// ================================================================================
+
+/// The devices that a search finds, each by its address, mask version and serial
+/// number.
+#[derive(Default)]
+pub struct AssumedBus {
+    pub devices: Vec<(IndividualAddress, Option<u16>, Option<[u8; 6]>)>,
+    /// Who is in programming mode, each time that is asked. The last one stays.
+    pub rounds: VecDeque<Vec<(IndividualAddress, Option<[u8; 6]>)>>,
+    /// Who is in it now, once there are no more [`rounds`](Self::rounds).
+    pub in_programming_mode: Vec<(IndividualAddress, Option<[u8; 6]>)>,
+    /// How often the serial numbers were asked for.
+    pub asked_serials: usize,
+    pub probed: Vec<IndividualAddress>,
+    /// The interface is gone after that many probes.
+    pub probes_left: Option<usize>,
+}
+
+impl BusSearch for AssumedBus {
+    async fn probe(&mut self, address: IndividualAddress) -> AccessResult<Option<Presence>> {
+        if self.probes_left == Some(self.probed.len()) {
+            return Err(AccessError::new(AccessErrorKind::Failed, "the interface is gone"));
+        }
+        self.probed.push(address);
+        let found = self.devices.iter().find(|(at, ..)| *at == address);
+
+        Ok(found.map(|(_, mask_version, _)| Presence::Device { mask_version: *mask_version }))
+    }
+
+    async fn ask_programming_mode(&mut self, on_answer: &mut dyn FnMut(IndividualAddress)) -> AccessResult<()> {
+        if let Some(round) = self.rounds.pop_front() {
+            self.in_programming_mode = round;
+        }
+        for (address, _) in &self.in_programming_mode {
+            on_answer(*address);
+        }
+
+        Ok(())
+    }
+
+    async fn serials_in_programming_mode(&mut self) -> AccessResult<Vec<(IndividualAddress, [u8; 6])>> {
+        self.asked_serials += 1;
+        let devices = self.in_programming_mode.iter();
+
+        Ok(devices.filter_map(|(address, serial)| Some((*address, (*serial)?))).collect())
+    }
+
+    async fn pause(&mut self) {
+        // Real time passes, so that a watch does not take all of a processor.
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    async fn with_serial(&mut self, serial: [u8; 6]) -> AccessResult<Vec<IndividualAddress>> {
+        let devices = self.devices.iter().filter(|(.., held)| *held == Some(serial));
+
+        Ok(devices.map(|(address, ..)| *address).collect())
+    }
 }
