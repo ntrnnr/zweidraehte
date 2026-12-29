@@ -11,13 +11,19 @@ use std::time::Duration;
 use zweidraehte_proto::encoding::cemi::{AdditionalInfoIter, AdditionalInfoType, BusmonitorStatus, CemiMessageCode};
 
 use crate::bus::{BusError, BusResult};
+use crate::connector::ip_device_management::ask_time_base;
 use crate::connector::{
-    BusMedium, BusTarget, IpRoutingConnector, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector, ask_server,
+    BusMedium, BusTarget, DeviceManagementTarget, FoundInterface, InterfaceAccess, IpRoutingConnector,
+    IpSecureTunnelConnector, IpTunnelConnector, KnxConnector, SecureTunnelTarget, ask_server,
 };
 
-/// How long a server has to say which medium it is on. It is asked first, so a
-/// server that does not answer delays the capture by as much.
-const MEDIUM_TIMEOUT: Duration = Duration::from_secs(1);
+/// How long a server has to describe itself. It is asked first, so a server that
+/// does not answer delays the capture by as much.
+const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The only user that a server gives a secured device management connection
+/// (03/08/09 §2.3.1).
+const MANAGEMENT_USER: u8 = 1;
 
 /// How long a secure tunnel may take to open. The states behind it have
 /// shorter limits of their own, but nothing else limits the TCP connection.
@@ -56,6 +62,8 @@ pub struct CaptureConnection {
     access: Access,
     mode: CaptureMode,
     medium: Option<BusMedium>,
+    /// See [`time_base`](Self::time_base).
+    time_base: Option<u32>,
     /// A frame whose [`Captured::Lost`] went out ahead of it.
     pending: Option<Vec<u8>>,
 }
@@ -81,6 +89,15 @@ impl CaptureConnection {
     /// no way to a bus, and for bus monitor mode over routing. Otherwise the
     /// errors of the connection.
     pub async fn open(target: &BusTarget, mode: CaptureMode) -> BusResult<Self> {
+        // These questions come ahead of the tunnel. A server may do nothing else
+        // while it has one for bus monitor mode (03/08/04 §2.2.4), and one that
+        // brings telegrams ends if nobody acknowledges them meanwhile.
+        let (described_medium, time_base) = match target {
+            BusTarget::Ip(server) => ask_about(*server, None).await,
+            BusTarget::IpSecureTunnel(target) => ask_about(target.server, Some(target)).await,
+            _ => (None, None),
+        };
+
         let (access, medium) = match (target, mode) {
             (BusTarget::Ip(server), CaptureMode::Telegrams) => {
                 let (connector, info) = IpTunnelConnector::connect(*server).await?;
@@ -88,10 +105,9 @@ impl CaptureConnection {
                 (Access::Tunnel(Box::new(connector)), info.medium)
             }
             (BusTarget::Ip(server), CaptureMode::BusMonitor) => {
-                let medium = medium_of(*server).await;
                 let (connector, _) = IpTunnelConnector::connect_bus_monitor(*server).await?;
 
-                (Access::Tunnel(Box::new(connector)), medium)
+                (Access::Tunnel(Box::new(connector)), described_medium)
             }
 
             // A TCP connection that is given up leaves nothing behind: the
@@ -104,12 +120,11 @@ impl CaptureConnection {
                 (Access::SecureTunnel(Box::new(connector)), info.medium)
             }
             (BusTarget::IpSecureTunnel(target), CaptureMode::BusMonitor) => {
-                let medium = medium_of(target.server).await;
                 let open = IpSecureTunnelConnector::connect_bus_monitor(target.clone());
                 let (connector, _) =
                     tokio::time::timeout(SECURE_OPEN_TIMEOUT, open).await.map_err(|_| BusError::Timeout)??;
 
-                (Access::SecureTunnel(Box::new(connector)), medium)
+                (Access::SecureTunnel(Box::new(connector)), described_medium)
             }
 
             (BusTarget::IpRouting(target), CaptureMode::Telegrams) => {
@@ -141,7 +156,13 @@ impl CaptureConnection {
             }
         };
 
-        Ok(Self { access, mode, medium, pending: None })
+        let time_base = match &access {
+            #[cfg(feature = "usb")]
+            Access::Usb(connector) => connector.time_base(),
+            _ => time_base,
+        };
+
+        Ok(Self { access, mode, medium, time_base, pending: None })
     }
 
     pub fn mode(&self) -> CaptureMode {
@@ -156,18 +177,11 @@ impl CaptureConnection {
 
     /// How many nanoseconds a tick of the interface's extended timestamps takes
     /// (additional information 06h, 03/06/03 §4.1.4.3.3). `None` if it did not
-    /// say.
-    ///
-    /// TODO: Ask a KNXnet/IP server as well. It takes a connection of its own,
-    /// for device management, before that for bus monitor mode is opened. A
-    /// server may have none free, and a secure one gives it only to the
-    /// management user, whose password a capture does not have.
+    /// say, or could not be asked: a KNXnet/IP server that secures its device
+    /// management answers only the management user. Over routing there are many
+    /// servers, and no telling whose count it would be.
     pub fn time_base(&self) -> Option<u32> {
-        match &self.access {
-            Access::Tunnel(_) | Access::SecureTunnel(_) | Access::Routing(_) => None,
-            #[cfg(feature = "usb")]
-            Access::Usb(connector) => connector.time_base(),
-        }
+        self.time_base
     }
 
     /// Wait for the next message, and keep the connection alive meanwhile: a
@@ -219,17 +233,55 @@ impl CaptureConnection {
     }
 }
 
-/// The medium that `server` says it is on. A tunnel is asked for it over the
-/// tunnelling features, but a bus monitor tunnel may have none.
-async fn medium_of(server: SocketAddrV4) -> Option<BusMedium> {
-    match ask_server(server, MEDIUM_TIMEOUT).await {
-        Ok(found) => found?.medium,
+/// The medium that `server` is on and the time base of its timestamps, as far
+/// as it says. `tunnel` is how a secure tunnel to it would be opened.
+///
+/// A tunnel is asked for the medium over the tunnelling features, but one for bus
+/// monitor mode may have none.
+async fn ask_about(server: SocketAddrV4, tunnel: Option<&SecureTunnelTarget>) -> (Option<BusMedium>, Option<u32>) {
+    let found = match ask_server(server, DESCRIPTION_TIMEOUT).await {
+        Ok(Some(found)) => found,
+        Ok(None) => return (None, None),
         Err(error) => {
-            log::debug!("{server} was not asked for its medium: {error}");
+            log::debug!("{server} was not asked about itself: {error}");
+
+            return (None, None);
+        }
+    };
+
+    let time_base = match management_of(&found, server, tunnel) {
+        Some(target) => ask_time_base(&target).await.unwrap_or_else(|error| {
+            log::debug!("{server} did not report its time base: {error}");
 
             None
-        }
+        }),
+        None => None,
+    };
+
+    (found.medium, time_base)
+}
+
+/// The device management connection that `found` would give to a client with the
+/// credentials of `tunnel`, if any.
+fn management_of(
+    found: &FoundInterface,
+    server: SocketAddrV4,
+    tunnel: Option<&SecureTunnelTarget>,
+) -> Option<DeviceManagementTarget> {
+    // Local management is in every version (03/08/03 §4.2.5).
+    let InterfaceAccess::Ip { device_management: Some(_), secured, .. } = found.access else { return None };
+    if !secured.device_management {
+        return Some(DeviceManagementTarget::Plain(server));
     }
+
+    tunnel
+        .filter(|tunnel| tunnel.credentials.user_id == MANAGEMENT_USER)
+        .map(|tunnel| DeviceManagementTarget::Secure(tunnel.clone()))
+}
+
+/// The value of `PID_TIME_BASE`: nanoseconds in two octets (03/05/01 §4.7.5).
+pub(super) fn time_base_from(value: &[u8]) -> Option<u32> {
+    <[u8; 2]>::try_from(value).ok().map(|octets| u16::from_be_bytes(octets).into())
 }
 
 /// Whether `cemi` is a frame of bus monitor mode whose status says that others
@@ -252,17 +304,21 @@ mod tests {
     use std::net::{Ipv4Addr, SocketAddr};
 
     use tokio::net::UdpSocket;
-    use zweidraehte_proto::messages::knxip::substructs::{CRD, CRI, HPAI, ServiceFamily, TunnelingCRD, TunnelingLayer};
+    use zweidraehte_proto::encoding::cemi::CemiLocalMgmtBuilder;
+    use zweidraehte_proto::messages::knxip::substructs::{
+        CRD, CRI, DeviceManagementCRD, HPAI, ServiceFamily, TunnelingCRD, TunnelingLayer,
+    };
     use zweidraehte_proto::messages::knxip::{
-        ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DisconnectResponseBuilder, KNXnetIPServiceType,
-        TunnelingRequestBuilder, peek_service_type,
+        ConnectRequest, ConnectResponseBuilder, ConnectionStatus, DeviceConfigurationAckBuilder,
+        DeviceConfigurationRequestBuilder, DisconnectResponseBuilder, KNXnetIPServiceType, TunnelingRequestBuilder,
+        peek_service_type,
     };
     use zweidraehte_proto::util::packets::{ParseBuffer, SerializablePacket, SerializeBuffer};
 
     use super::*;
     use crate::IndividualAddress;
     use crate::connector::discovery::tests::extended_response;
-    use crate::connector::{DeviceManagementTarget, RoutingTarget};
+    use crate::connector::{RoutingTarget, SecureCredentials, SecuredServices};
 
     const CHANNEL: u8 = 7;
 
@@ -346,6 +402,132 @@ mod tests {
 
         capture.close().await.expect("the server confirms");
         assert_eq!(server.await.expect("the server ran"), TunnelingLayer::BusMonitor);
+    }
+
+    /// Describe itself as a server with device management, and give one such
+    /// connection, or refuse it with `status`. `answer` is what follows the
+    /// property in the confirmation. Returns once the connection is closed.
+    async fn serve_management(server: &UdpSocket, status: ConnectionStatus, answer: (u16, &[u8])) {
+        let SocketAddr::V4(at) = server.local_addr().expect("a bound socket") else { panic!("an IPv4 socket") };
+        let here = HPAI::Ipv4Udp { addr: *at.ip(), port: at.port() };
+        let mut datagram = [0; 256];
+
+        loop {
+            let (length, client) = server.recv_from(&mut datagram).await.expect("a datagram");
+            let request = &datagram[..length];
+            let send = async |packet: Vec<u8>| {
+                server.send_to(&packet, client).await.expect("an answer");
+            };
+
+            match peek_service_type(request) {
+                Ok(KNXnetIPServiceType::SearchRequestExtended) => {
+                    let families = [ServiceFamily::Core, ServiceFamily::DeviceManagement, ServiceFamily::Tunneling];
+                    send(extended_response(here, "Line", &families, &[])).await;
+                }
+                Ok(KNXnetIPServiceType::ConnectRequest) => {
+                    let connect = { request }.parse::<ConnectRequest>().expect("a CONNECT_REQUEST");
+                    assert!(matches!(connect.cri, CRI::DeviceManagement(_)), "the question comes first");
+
+                    let refused = status != ConnectionStatus::NoError;
+                    let crd = (!refused).then_some(CRD::DeviceManagement(DeviceManagementCRD));
+                    send(octets(&ConnectResponseBuilder::new(CHANNEL, status, here, crd))).await;
+                    if refused {
+                        return;
+                    }
+                }
+                Ok(KNXnetIPServiceType::DeviceConfigurationRequest) => {
+                    // M_PropRead.req for one element of PID 55 of the cEMI
+                    // server object (03/06/03 §4.1.7.3.2).
+                    assert_eq!(request[10..], [0xFC, 0x00, 0x08, 0x01, 0x37, 0x10, 0x01]);
+                    send(octets(&DeviceConfigurationAckBuilder::new(CHANNEL, 0, ConnectionStatus::NoError))).await;
+
+                    let (count, data) = answer;
+                    let confirmation = CemiLocalMgmtBuilder {
+                        message_code: CemiMessageCode::MPropReadCon,
+                        object_type: 8,
+                        object_instance: 1,
+                        property_id: 55,
+                        count,
+                        start_index: 1,
+                        data,
+                    };
+                    let confirmation = octets(&confirmation);
+                    send(octets(&DeviceConfigurationRequestBuilder::with_payload(CHANNEL, 0, &confirmation))).await;
+                }
+                Ok(KNXnetIPServiceType::DisconnectRequest) => {
+                    send(octets(&DisconnectResponseBuilder::new(CHANNEL, ConnectionStatus::NoError))).await;
+
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_server_is_asked_for_its_time_base_before_the_tunnel_is_opened() {
+        const VOID_DP: &[u8] = &[0x07];
+
+        for (status, answer, time_base) in [
+            (ConnectionStatus::NoError, (1, &[0x03, 0xE8][..]), Some(1000)),
+            (ConnectionStatus::NoError, (0, VOID_DP), None),
+            (ConnectionStatus::NoMoreConnections, (0, VOID_DP), None),
+        ] {
+            let (socket, target) = loopback().await;
+            let frame = vec![0x2B, 0x03, 0x03, 0x01, 0x00, 0xCC];
+            let frames = vec![frame.clone()];
+            let server = tokio::spawn(async move {
+                serve_management(&socket, status, answer).await;
+                serve(socket, ConnectionStatus::NoError, frames).await
+            });
+
+            let mut capture = CaptureConnection::open(&target, CaptureMode::BusMonitor).await.expect("it opens");
+            assert_eq!(capture.time_base(), time_base);
+            assert_eq!(capture.medium(), Some(BusMedium::Tp1));
+            assert_eq!(capture.recv().await.expect("a message"), Captured::Frame(frame));
+
+            capture.close().await.expect("the server confirms");
+            server.await.expect("the server ran");
+        }
+    }
+
+    #[test]
+    fn only_the_management_user_asks_a_server_that_secures_its_management() {
+        let server = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 3671);
+        let tunnel = |user_id| {
+            let credentials = SecureCredentials { user_id, password_hash: [0; 16], device_authentication_code: None };
+            SecureTunnelTarget::new(server, credentials)
+        };
+        let found = |device_management, is_secured| {
+            let secured = SecuredServices { device_management: is_secured, ..SecuredServices::default() };
+
+            FoundInterface::new("Line", InterfaceAccess::Ip {
+                control: server,
+                tunnelling: true,
+                routing: None,
+                device_management,
+                secured,
+            })
+        };
+
+        let open = found(Some(1), false);
+        let plain = Some(DeviceManagementTarget::Plain(server));
+        assert_eq!(management_of(&open, server, None), plain);
+        assert_eq!(management_of(&open, server, Some(&tunnel(2))), plain);
+
+        let closed = found(Some(2), true);
+        assert_eq!(management_of(&closed, server, None), None);
+        assert_eq!(management_of(&closed, server, Some(&tunnel(2))), None);
+        assert_eq!(management_of(&closed, server, Some(&tunnel(1))), Some(DeviceManagementTarget::Secure(tunnel(1))));
+
+        assert_eq!(management_of(&found(None, false), server, Some(&tunnel(1))), None);
+    }
+
+    #[test]
+    fn a_time_base_has_two_octets() {
+        assert_eq!(time_base_from(&[0x00, 0x7D]), Some(125));
+        assert_eq!(time_base_from(&[]), None);
+        assert_eq!(time_base_from(&[0x7D]), None);
     }
 
     #[tokio::test]

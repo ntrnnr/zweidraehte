@@ -34,6 +34,7 @@ use zweidraehte_proto::util::packets::{ParseBuffer as _, SerializablePacket as _
 
 use crate::bus::{BusError as Error, BusResult as Result};
 use crate::connector::BusMedium;
+use crate::connector::capture::time_base_from;
 use crate::connector::{ConnectorInfo, KnxConnector, LocalAccess};
 
 /// Timeout for Bus Access Server and local device management exchanges
@@ -428,7 +429,7 @@ impl UsbConnector {
         // Optional: an interface that has none sends no such timestamps
         // (03/06/03 §4.1.4.3.3).
         self.time_base = match self.prop_read(interface::CEMI_SERVER_OBJECT, interface::PID_TIME_BASE).await {
-            Ok(data) => <[u8; 4]>::try_from(data.as_slice()).ok().map(u32::from_be_bytes),
+            Ok(value) => time_base_from(&value),
             Err(error) => {
                 log::debug!("Interface did not report its time base: {error}");
                 None

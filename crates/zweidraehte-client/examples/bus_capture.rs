@@ -52,7 +52,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let mut capture = CaptureConnection::open(&target, mode).await?;
-    println!("Listening, medium {:?}", capture.medium());
+    println!("Listening, medium {:?}, nanoseconds per tick {:?}", capture.medium(), capture.time_base());
 
     let end = tokio::time::Instant::now() + Duration::from_secs(args.seconds);
     let mut result = Ok(());

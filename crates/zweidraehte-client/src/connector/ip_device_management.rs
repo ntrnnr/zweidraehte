@@ -41,9 +41,11 @@ use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::encoding::cemi::CemiTransportBuilder;
 use zweidraehte_proto::encoding::cemi::{CemiLocalMgmt, CemiLocalMgmtBuilder, CemiMessageCode, CemiTransport};
 use zweidraehte_proto::messages::apdu::limits::MAX_APDU_LENGTH_EXTENDED;
+use zweidraehte_proto::pid::cemi_server;
 use zweidraehte_proto::util::packets::{ParseBuffer as _, SerializablePacket as _, SerializeBuffer as _};
 
 use crate::bus::{BusError as Error, BusResult as Result};
+use crate::connector::capture::time_base_from;
 use crate::connector::{
     ConnectorInfo, IpSecureTunnelConnector, IpTunnelConnector, KnxConnector, LocalAccess, SecureTunnelTarget,
 };
@@ -59,6 +61,14 @@ const LOCAL_READ_TIMEOUT: Duration = Duration::from_secs(3);
 /// The stand-in for the tool's address on the frames the bus task builds;
 /// no frame on this connection carries an address.
 const TOOL: IndividualAddress = IndividualAddress::new(0, 0, 0);
+
+/// How long a server has to give a connection for a question that a capture can
+/// do without.
+const TIME_BASE_OPEN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Object types of cEMI local management.
+const DEVICE_OBJECT: u16 = 0;
+const CEMI_SERVER_OBJECT: u16 = 8;
 
 /// Device object properties read when the connection opens.
 mod device_object {
@@ -129,6 +139,78 @@ impl Inner {
             Self::Secure(connector) => connector.close().await,
         }
     }
+
+    /// One element at index 1 of a property of the device's first object of
+    /// `object_type`, by its local management.
+    async fn read_property(&mut self, object_type: u16, property_id: u8) -> Result<Vec<u8>> {
+        let builder = CemiLocalMgmtBuilder {
+            message_code: CemiMessageCode::MPropReadReq,
+            object_type,
+            object_instance: 1,
+            property_id,
+            count: 1,
+            start_index: 1,
+            data: &[],
+        };
+        let mut request = vec![0; builder.bytes_len()];
+        let mut cursor = request.as_mut_slice();
+        cursor.serialize(&builder);
+
+        self.send(&request).await?;
+
+        let deadline = Instant::now() + LOCAL_READ_TIMEOUT;
+
+        loop {
+            let frame = tokio::time::timeout_at(deadline, self.recv()).await.map_err(|_| Error::Timeout)??;
+            let mut bytes = frame.as_slice();
+
+            let Ok(confirmation) = bytes.parse::<CemiLocalMgmt<_>>() else { continue };
+
+            if confirmation.message_code != CemiMessageCode::MPropReadCon
+                || (confirmation.object_type, confirmation.property_id) != (object_type, property_id)
+            {
+                continue;
+            }
+
+            if confirmation.count == 0 {
+                return Err(Error::LocalPropertyRefused {
+                    object_type,
+                    property_id,
+                    code: confirmation.data.first().copied(),
+                });
+            }
+
+            return Ok(confirmation.data.to_vec());
+        }
+    }
+}
+
+/// How long a tick of the extended timestamps of the server `target` is, in
+/// nanoseconds. `None` if it sends none.
+///
+/// This opens a connection for that one question.
+///
+/// # Errors
+///
+/// The server gives no connection, or does not answer.
+pub(super) async fn ask_time_base(target: &DeviceManagementTarget) -> Result<Option<u32>> {
+    let mut connection =
+        tokio::time::timeout(TIME_BASE_OPEN_TIMEOUT, target.open()).await.map_err(|_| Error::Timeout)??;
+    let answer = connection.read_property(CEMI_SERVER_OBJECT, cemi_server::TIME_BASE as u8).await;
+
+    // Whatever the answer: a server can have a single connection for device
+    // management, and keeps one that is not closed for two minutes.
+    if let Err(error) = connection.close().await {
+        log::debug!("The connection to {} was not closed: {error}", target.server());
+    }
+
+    match answer {
+        Ok(value) => Ok(time_base_from(&value)),
+        // Optional: a server without such timestamps has no time base
+        // (03/06/03 §4.1.4.3.3).
+        Err(Error::LocalPropertyRefused { .. }) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// Tool address, device address and next incoming transport sequence number inferred
@@ -169,8 +251,8 @@ impl DeviceManagementConnector {
         let mut connector =
             Self { target, inner: Some(inner), inbox: VecDeque::new(), connected: None, individual: None };
 
-        let subnet = connector.read_property(device_object::SUBNET_ADDRESS).await?;
-        let device = connector.read_property(device_object::DEVICE_ADDRESS).await?;
+        let subnet = connector.read_device_property(device_object::SUBNET_ADDRESS).await?;
+        let device = connector.read_device_property(device_object::DEVICE_ADDRESS).await?;
 
         let (Some(&subnet), Some(&device)) = (subnet.first(), device.first()) else {
             return Err(Error::Parse("empty device address property"));
@@ -178,13 +260,13 @@ impl DeviceManagementConnector {
 
         let address = IndividualAddress([subnet, device]);
         let serial = connector
-            .read_property(device_object::SERIAL_NUMBER)
+            .read_device_property(device_object::SERIAL_NUMBER)
             .await
             .ok()
             .and_then(|serial| <[u8; 6]>::try_from(serial.as_slice()).ok());
-        let programming_mode_readable = connector.read_property(device_object::PROGRAMMING_MODE).await.is_ok();
+        let programming_mode_readable = connector.read_device_property(device_object::PROGRAMMING_MODE).await.is_ok();
 
-        let max_apdu = match connector.read_property(device_object::MAX_APDU_LENGTH).await.as_deref() {
+        let max_apdu = match connector.read_device_property(device_object::MAX_APDU_LENGTH).await.as_deref() {
             Ok([high, low]) => u16::from_be_bytes([*high, *low]),
             _ => MAX_APDU_LENGTH_EXTENDED,
         };
@@ -196,47 +278,12 @@ impl DeviceManagementConnector {
         Ok((connector, ConnectorInfo::new(TOOL, max_apdu).with_local(Some(local))))
     }
 
-    /// One element at index 1 of a device object property, read locally
-    /// before the bus task owns the connection.
-    async fn read_property(&mut self, property_id: u8) -> Result<Vec<u8>> {
-        let builder = CemiLocalMgmtBuilder {
-            message_code: CemiMessageCode::MPropReadReq,
-            object_type: 0,
-            object_instance: 1,
-            property_id,
-            count: 1,
-            start_index: 1,
-            data: &[],
-        };
-        let mut request = vec![0; builder.bytes_len()];
-        let mut cursor = request.as_mut_slice();
-        cursor.serialize(&builder);
-
+    /// A device object property, read locally before the bus task owns the
+    /// connection.
+    async fn read_device_property(&mut self, property_id: u8) -> Result<Vec<u8>> {
         let inner = self.inner.as_mut().expect("the connection is open while it is set up");
-        inner.send(&request).await?;
 
-        let deadline = Instant::now() + LOCAL_READ_TIMEOUT;
-
-        loop {
-            let frame = tokio::time::timeout_at(deadline, inner.recv()).await.map_err(|_| Error::Timeout)??;
-            let mut bytes = frame.as_slice();
-
-            let Ok(confirmation) = bytes.parse::<CemiLocalMgmt<_>>() else { continue };
-
-            if confirmation.message_code != CemiMessageCode::MPropReadCon || confirmation.property_id != property_id {
-                continue;
-            }
-
-            if confirmation.count == 0 {
-                return Err(Error::LocalPropertyRefused {
-                    object_type: 0,
-                    property_id,
-                    code: confirmation.data.first().copied(),
-                });
-            }
-
-            return Ok(confirmation.data.to_vec());
-        }
+        inner.read_property(DEVICE_OBJECT, property_id).await
     }
 
     /// The open connection, opened again where the device dropped it.
