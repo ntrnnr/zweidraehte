@@ -1,6 +1,6 @@
 //! The keys of Data Secure that telegrams are opened with.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -220,6 +220,11 @@ impl KeyRing {
             .collect()
     }
 
+    /// The devices that have a key, by their address.
+    pub fn secured_devices(&self) -> BTreeSet<IndividualAddress> {
+        self.devices.iter().filter_map(|device| device.address).collect()
+    }
+
     fn add_device(&mut self, device: DeviceKeys) {
         if !device.keys.is_empty() {
             self.devices.push(device);
@@ -352,6 +357,7 @@ mod tests {
             "FDSK of 1.1.10",
         ]);
         assert!(ring.is_secured(LIGHTS));
+        assert!(ring.secured_devices().contains(&BUTTON));
         assert!(!format!("{ring:?}").contains("[3, 3"), "keys are not printed");
     }
 

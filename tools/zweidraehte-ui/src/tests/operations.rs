@@ -59,7 +59,7 @@ impl Bus {
         started.last().expect("an operation was started").messages.send(message).expect("the session listens");
     }
 
-    fn finish(&self, summary: &str, report: ProjectBatchReport) {
+    pub(super) fn finish(&self, summary: &str, report: ProjectBatchReport) {
         self.say(WorkerMessage::Done(Ok(WorkerOutcome {
             summary: summary.into(),
             execution: Ok(report),
@@ -455,7 +455,7 @@ fn values_read_from_a_device_go_into_the_project() {
 
 /// A comparison of the dimmer, which holds 42 in place of the level 60 and is
 /// linked with 1/0/9 in place of 1/0/1.
-fn differing_dimmer() -> ProjectBatchReport {
+pub(super) fn differing_dimmer() -> ProjectBatchReport {
     let start = ResourceLocation::standard_memory(0x4000);
     let mut contents = DeviceContents::default();
     contents.image.merge(Segment::unmasked(start, vec![2, 0x11, 0x64, 0x08, 0x09]));

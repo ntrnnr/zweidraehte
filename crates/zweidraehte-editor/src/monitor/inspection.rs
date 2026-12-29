@@ -9,9 +9,10 @@ use tokio::sync::mpsc;
 use zweidraehte_client::{BusDeviceManagement, IndividualAddress, KnxBus};
 use zweidraehte_download::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement};
 use zweidraehte_inspect::{Inspector, MemoryService, ScanEnd, Snapshot};
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
-use super::lock;
 use super::sequences::ProjectSequences;
+use super::{Masks, lock};
 
 /// How often a scan shows how far it is. All that was read is copied for that.
 const SHOW_INTERVAL: Duration = Duration::from_millis(200);
@@ -20,6 +21,21 @@ const SHOW_INTERVAL: Duration = Duration::from_millis(200);
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InspectionRequest {
+    /// Read what tells which device it is and how it is doing, without a scan.
+    Overview,
+    /// Switch the programming mode, and read it again.
+    SetProgrammingMode(bool),
+    /// The device does not answer to this.
+    Restart,
+    /// Let the device erase something and restart. The time it takes is in
+    /// [`Inspection::restart_time`].
+    MasterReset {
+        erase_code: EraseCode,
+        /// 0 for all of the device.
+        channel: u8,
+    },
+    /// Read the group tables, where the mask of the device says they are.
+    ReadTables(Masks),
     /// List the objects and properties, without their values. Goes on where an earlier
     /// scan ended.
     Scan,
@@ -71,6 +87,27 @@ pub enum InspectionRequest {
     },
 }
 
+impl InspectionRequest {
+    /// Whether the device can hold something else afterwards. What a function
+    /// does is not known, so it counts as well.
+    pub fn changes_device(&self) -> bool {
+        match self {
+            Self::WriteProperty { .. } | Self::WriteMemory { .. } => true,
+            Self::CallFunction { is_read, .. } => !is_read,
+            Self::MasterReset { erase_code, .. } => *erase_code != EraseCode::Confirmed,
+            Self::Overview
+            | Self::SetProgrammingMode(_)
+            | Self::Restart
+            | Self::ReadTables(_)
+            | Self::Scan
+            | Self::FindProperty { .. }
+            | Self::ReadProperties(_)
+            | Self::ReadMemory { .. }
+            | Self::Synchronize { .. } => false,
+        }
+    }
+}
+
 /// A device that goes on with a number below one that it has already used. All
 /// it says counts as a replay until that is accepted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,6 +145,8 @@ pub struct Inspection {
     pub snapshot: Option<Snapshot>,
     /// What a function property returned, with the return code in front.
     pub answer: Option<Vec<u8>>,
+    /// How long the device takes to restart, as it says itself.
+    pub restart_time: Option<Duration>,
     /// The result of [`InspectionRequest::Synchronize`].
     pub sequences: Option<SynchronizedSequences>,
     /// The request failed because of this. The user can accept it with
@@ -289,6 +328,25 @@ async fn fulfil<D: DeviceManagement>(
 
             Ok(ScanEnd::Complete)
         }
+        InspectionRequest::Overview => inspector.read_overview(&mut snapshot, follow).await,
+        InspectionRequest::SetProgrammingMode(is_on) => {
+            inspector.set_programming_mode(&mut snapshot, is_on).await.map(|()| ScanEnd::Complete)
+        }
+        InspectionRequest::Restart => inspector.restart().await.map(|()| ScanEnd::Complete),
+        InspectionRequest::MasterReset { erase_code, channel } => {
+            inspector.master_reset(&mut snapshot, erase_code, channel).await.map(|time| {
+                lock(&shared.inspection).restart_time = Some(time);
+
+                ScanEnd::Complete
+            })
+        }
+        InspectionRequest::ReadTables(masks) => match masks.profile(mask_version) {
+            Some(profile) => inspector.read_tables(&mut snapshot, &profile, follow).await,
+            None => Err(AccessError::new(
+                AccessErrorKind::Failed,
+                format!("the Master Data has nothing on mask {mask_version:04X}"),
+            )),
+        },
         InspectionRequest::Scan => Ok(inspector.scan(&mut snapshot, follow).await),
         InspectionRequest::FindProperty { object, property } => {
             inspector.find_property(&mut snapshot, object, property).await.map(|()| ScanEnd::Complete)

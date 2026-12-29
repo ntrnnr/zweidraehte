@@ -214,11 +214,15 @@ fn open_dimmer(app: &mut App) {
 
 /// The same as another product.
 fn open_product(app: &mut App, product: &str) {
+    open_product_with(app, product, r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#);
+}
+
+/// The same with the Master Data that it comes with.
+fn open_product_with(app: &mut App, product: &str, master: &str) {
     let editor = app.editor_mut();
     let id = ProjectDeviceId::new("actuator").expect("literal is an identifier");
     let settings = DeviceSettings::from_project(editor.project(), &editor.project().devices[&id]);
 
-    let master = r#"<KNX xmlns="http://knx.org/xml/project/20"><MasterData Version="1"/></KNX>"#;
     let selected = SelectedProduct::from_document(parse_application_program(product).expect("product"), None, None)
         .expect("fixture selection")
         .bind_master_data(Arc::new(master.parse().expect("fixture Master Data")))

@@ -3,6 +3,7 @@
 use zweidraehte_dissect::{ExpressionErrorKind, KeyKind};
 
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use super::Texts;
 
@@ -303,6 +304,50 @@ pub const TEXTS: Texts = Texts {
     inspect_no_area: "The service cannot address this",
     inspect_read_first: "What is to be replaced has to be read first",
     inspect_gaps: |reason| format!("Some of it was not read: {reason}"),
+    inspect_synchronize_all: |count| match count {
+        1 => "Synchronize 1 secured device".to_owned(),
+        _ => format!("Synchronize {count} secured devices"),
+    },
+    inspect_synchronize_all_help: "Asks one secured device of the project after the other for its sequence numbers, and raises those stored in the project if they are lower",
+    inspect_round: |done, count| format!("{done} of {count} synchronized"),
+    inspect_overview: "Overview",
+    inspect_no_overview_yet: "“Read” asks the device what it is and how it is doing.",
+    inspect_mask_label: "Mask",
+    inspect_about: [
+        "Serial number",
+        "Manufacturer",
+        "Order information",
+        "Hardware type",
+        "Firmware",
+        "Version",
+        "Longest APDU",
+        "Programming mode",
+    ],
+    inspect_programming_mode_on: "Programming mode on",
+    inspect_programming_mode_off: "Programming mode off",
+    inspect_reset: "Master reset",
+    inspect_erase: "Erase",
+    inspect_erases: |code| match code {
+        EraseCode::Confirmed => "Nothing, only restart",
+        EraseCode::FactoryReset => "Everything (factory reset)",
+        EraseCode::ResetIA => "Individual address",
+        EraseCode::ResetAP => "Application program",
+        EraseCode::ResetParam => "Parameters",
+        EraseCode::ResetLinks => "Links to group addresses",
+        EraseCode::FactoryResetKeepIA => "Everything but the individual address",
+        _ => "?",
+    },
+    inspect_channel: "Channel (0: all)",
+    inspect_reset_warning: |device, is_factory_reset| {
+        let key = if is_factory_reset { " The key it was delivered with is valid again." } else { "" };
+
+        format!("{device} loses this for good.{key} The project does not take note of it.")
+    },
+    inspect_restarts: |seconds| format!("The device needs up to {seconds} s to restart"),
+    inspect_find_tables: "Find tables",
+    inspect_find_tables_help: "Reads the tables for addresses, associations and group objects, and marks them in the memory",
+    inspect_no_masks: "Where a device has its tables is known from the products of a project. Open one first",
+    inspect_rows: |rows| format!("{rows} entries"),
     send_mode: |mode| match mode {
         CommunicationMode::Group => "To a group address",
         CommunicationMode::Broadcast => "Broadcast",
@@ -939,6 +984,7 @@ pub const TEXTS: Texts = Texts {
     compare_memory: "Compare with project, including program memory",
     device_info: "Device information",
     read_parameters: "Read parameters set on the device",
+    look_into_device: "Look into the device",
     restart_device: "Restart",
     programs_devices: "The following devices will be programmed one after another:",
     programs_changed_devices: "All devices that differ from the project will be programmed. The affected devices have not been determined yet.",

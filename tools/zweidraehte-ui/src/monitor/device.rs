@@ -3,10 +3,11 @@
 //! ```text
 //! +------------------------------------------+
 //! | address | security                       |
-//! | Properties  Memory  | Scan  Read  Write  |
+//! | Overview  Properties  Memory | Scan  Read |
 //! +------------------------------------------+
-//! | objects and their properties, or octets, |
-//! | which are changed where they are shown   |
+//! | how the device is doing, or its objects  |
+//! | and their properties, or octets, which   |
+//! | are changed where they are shown         |
 //! +------------------------------------------+
 //! | what is about to change, old and new     |
 //! +------------------------------------------+
@@ -15,32 +16,34 @@
 //! What is shown is what the device said last. A value that is typed in is
 //! shown beside the present one, and goes out with "Write" only. Then only what
 //! changed is written.
-//!
-//! TODO: Mark the tables of the project in the memory, and offer this for a
-//! device in the topology.
-//! TODO: Restart and master reset, which has to ask before it erases anything.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::time::Duration;
 
 use eframe::egui::{
-    Align, Align2, Button, ComboBox, Event, EventFilter, Id, Key, Label, Layout, Margin, Modifiers, Panel, RichText,
-    ScrollArea, Sense, TextEdit, TextStyle, Ui, Widget, WidgetInfo, accesskit,
+    Align, Align2, Button, ComboBox, Event, EventFilter, Grid, Id, Key, Label, Layout, Margin, Modifiers, Panel,
+    RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, Widget, WidgetInfo, accesskit,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
 use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::{KeyName, interpret_property};
+use zweidraehte_download::AddressSpace;
 use zweidraehte_download::access::{Credential, PropertyDescription};
+use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent};
 use zweidraehte_editor::monitor::{
-    InspectedDevice, Inspection, InspectionRequest, InspectionState, SequenceBehind, SynchronizedSequences,
+    InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SequenceBehind, SynchronizedSequences,
 };
 use zweidraehte_inspect::{MemoryService, Object, Property, Reading, Snapshot};
 use zweidraehte_proto::dpt::InterfaceObjectType;
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::pid;
 
 use super::composer::{read_octets, text_field};
+use super::names::Names;
 use super::protection::Protection;
 use crate::columns::MIN_WIDTH;
-use crate::hex::{Hex, IN_A_ROW};
+use crate::expert::{connected, flag_text, table_label};
+use crate::hex::{Hex, IN_A_ROW, Owner};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
@@ -60,6 +63,30 @@ const COLUMN_WIDTHS: [f32; 9] = [52.0, 56.0, 230.0, 190.0, 28.0, 28.0, 44.0, 44.
 const VALUE_COLUMN: usize = 8;
 type Cells = [String; COLUMN_WIDTHS.len() + 1];
 
+/// What a master reset can erase (03/05/02 §3.7.1).
+const ERASE_CODES: [EraseCode; 7] = [
+    EraseCode::Confirmed,
+    EraseCode::ResetParam,
+    EraseCode::ResetLinks,
+    EraseCode::ResetAP,
+    EraseCode::ResetIA,
+    EraseCode::FactoryResetKeepIA,
+    EraseCode::FactoryReset,
+];
+
+/// What the overview shows of the device object, in the order of
+/// `Texts::inspect_about`.
+const ABOUT_DEVICE: [u16; 8] = [
+    pid::SERIAL_NUMBER,
+    pid::MANUFACTURER_ID,
+    pid::ORDER_INFO,
+    pid::device::HARDWARE_TYPE,
+    pid::FIRMWARE_REVISION,
+    pid::VERSION,
+    pid::device::MAX_APDU_LENGTH,
+    pid::device::PROGMODE,
+];
+
 /// The page and what it knows of each device it was used for.
 #[derive(Default)]
 pub struct DevicePage {
@@ -77,6 +104,12 @@ pub struct DevicePage {
     answer: Option<Vec<u8>>,
     sequences: Option<SynchronizedSequences>,
     behind: Option<SequenceBehind>,
+    restart_time: Option<Duration>,
+    /// The synchronisation of all devices of the project, until something else
+    /// is asked.
+    round: Option<Round>,
+    /// The master reset that is being filled in.
+    reset: Option<Reset>,
 
     /// What is still to be asked after that. A write to several places takes a
     /// request for each.
@@ -110,10 +143,31 @@ pub struct DevicePage {
     /// The octets the user typed, by their address. They are of the service in
     /// [`area`](Self::area).
     edits: BTreeMap<u32, u8>,
+
+    masks: Option<Masks>,
+    /// The tables in the memory of the device, as far as they were found.
+    tables: Vec<PlacedTable>,
+}
+
+/// A request to one device after the other, whether the one before went well or
+/// not.
+#[derive(Default)]
+struct Round {
+    is_under_way: bool,
+    count: usize,
+    done: usize,
+    /// With the reason.
+    failed: Vec<(IndividualAddress, String)>,
+}
+
+struct Reset {
+    erase_code: EraseCode,
+    channel: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
+    Overview,
     #[default]
     Properties,
     Memory,
@@ -133,14 +187,45 @@ pub enum Wanted {
 }
 
 impl DevicePage {
+    /// Look into the device at `address`.
+    pub fn open(&mut self, address: IndividualAddress) {
+        // A request that is under way is for the one that is shown.
+        if !self.is_asking() {
+            self.address = address.to_string();
+            self.tab = Tab::Overview;
+        }
+    }
+
+    /// Where devices have what, by their mask. What was known once stays, since
+    /// it does not depend on a project.
+    pub fn know(&mut self, masks: Option<Masks>) {
+        if masks.is_some() && masks != self.masks {
+            self.masks = masks;
+            self.find_tables();
+        }
+    }
+
+    /// Look for the tables in what is known of the device.
+    fn find_tables(&mut self) {
+        let known = self.device.and_then(|device| self.known.get(&device));
+        let profile = known.zip(self.masks.as_ref()).and_then(|(known, masks)| masks.profile(known.mask_version));
+
+        self.tables = known.zip(profile).map(|(known, profile)| known.tables(&profile).tables).unwrap_or_default();
+    }
+
     /// Take what became of the last request.
     pub fn take(&mut self, inspection: Inspection) {
         let Some(asked) = self.asked else { return };
 
         self.state = inspection.state;
-        self.answer = inspection.answer;
-        self.sequences = inspection.sequences;
-        self.behind = inspection.behind;
+        let is_in_round = self.round.as_ref().is_some_and(|round| round.is_under_way);
+        // These are shown for the device that is entered, which a round goes past.
+        if !is_in_round {
+            self.answer = inspection.answer;
+            self.sequences = inspection.sequences;
+            self.behind = inspection.behind;
+            self.restart_time = inspection.restart_time;
+        }
         if let Some(snapshot) = inspection.snapshot {
             self.known.insert(asked, snapshot);
         }
@@ -161,14 +246,26 @@ impl DevicePage {
                 self.value = None;
             }
         }
-        if !matches!(self.state, InspectionState::UnderWay | InspectionState::Done) {
+        self.find_tables();
+
+        if !is_in_round && !matches!(self.state, InspectionState::UnderWay | InspectionState::Done) {
             self.queue.clear();
         }
     }
 
     /// The request to go on with, once the one before went well.
     pub fn go_on(&mut self) -> Option<Wanted> {
-        if self.state != InspectionState::Done {
+        if let Some(round) = self.round.as_mut().filter(|round| round.is_under_way) {
+            match &self.state {
+                InspectionState::Done => round.done += 1,
+                InspectionState::Failed(reason) => {
+                    round.failed.push((self.asked.expect("a device was asked"), reason.clone()));
+                }
+                InspectionState::Stopped => self.queue.clear(),
+                _ => return None,
+            }
+            round.is_under_way = !self.queue.is_empty();
+        } else if self.state != InspectionState::Done {
             return None;
         }
         let (device, request) = self.queue.pop_front()?;
@@ -176,10 +273,29 @@ impl DevicePage {
         Some(self.ask(device, request))
     }
 
+    /// Bring the numbers of all secured devices up to date, one by one.
+    fn begin_round(&mut self, protection: Protection<'_>) -> Option<Wanted> {
+        let secured = protection.keys.secured_devices().into_iter().filter_map(|address| {
+            let (_, credential) = protection.keys.credentials(address).into_iter().next()?;
+
+            Some((InspectedDevice { address, credential }, InspectionRequest::Synchronize { accepted: None }))
+        });
+        self.queue = secured.collect();
+        let count = self.queue.len();
+        let (device, request) = self.queue.pop_front()?;
+
+        let wanted = self.ask(device, request);
+        self.round = Some(Round { is_under_way: true, count, ..Round::default() });
+
+        Some(wanted)
+    }
+
     /// The last request got nowhere, for `reason`.
     pub fn refuse(&mut self, reason: String) {
         self.state = InspectionState::Failed(reason);
         self.queue.clear();
+        // The connection is gone, for all of them.
+        self.round = None;
     }
 
     fn ask(&mut self, device: InspectedDevice, request: InspectionRequest) -> Wanted {
@@ -201,15 +317,25 @@ impl DevicePage {
     /// Draw the page. Nothing can be asked unless `is_connected`.
     pub fn show(&mut self, ui: &mut Ui, protection: Protection<'_>, is_connected: bool) -> Option<Wanted> {
         let credentials = self.show_device(ui, protection);
-        let can_ask = is_connected && self.device.is_some() && !self.is_asking() && self.queue.is_empty();
+        let is_free = is_connected && !self.is_asking() && self.queue.is_empty();
+        let can_ask = is_free && self.device.is_some();
         let synchronizing = self.show_sequences(ui, can_ask && protection.has_numbers());
+        if self.show_round(ui, protection, is_free) {
+            return self.begin_round(protection);
+        }
 
         let bar = ui.horizontal_wrapped(|ui| {
-            for (tab, name) in [(Tab::Properties, texts().properties), (Tab::Memory, texts().memory)] {
+            let tabs = [
+                (Tab::Overview, texts().inspect_overview),
+                (Tab::Properties, texts().properties),
+                (Tab::Memory, texts().memory),
+            ];
+            for (tab, name) in tabs {
                 ui.selectable_value(&mut self.tab, tab, name);
             }
             ui.separator();
-            let requests = match self.tab {
+            let requests: Vec<_> = match self.tab {
+                Tab::Overview => self.show_overview_bar(ui, can_ask).into_iter().collect(),
                 Tab::Properties => self.show_property_bar(ui, can_ask).into_iter().collect(),
                 Tab::Memory => self.show_memory_bar(ui, can_ask),
             };
@@ -218,18 +344,22 @@ impl DevicePage {
             (requests, self.show_state(ui, is_connected))
         });
         ui.separator();
+        let (mut requests, stops) = bar.inner;
         match self.tab {
+            Tab::Overview => requests.extend(self.show_overview(ui, can_ask, protection.names)),
             Tab::Properties => self.show_properties(ui),
-            Tab::Memory => self.show_memory(ui),
+            Tab::Memory => self.show_memory(ui, protection.names),
         }
 
-        let (requests, stops) = bar.inner;
         if stops {
             self.queue.clear();
             return Some(Wanted::Stop);
         }
 
         let address = self.device?;
+        if synchronizing.is_some() || !requests.is_empty() {
+            self.round = None;
+        }
         let mut requests: VecDeque<_> = synchronizing.into_iter().chain(requests).collect();
         let first = requests.pop_front()?;
         let credential = self.security.checked_sub(1).and_then(|key| credentials.into_iter().nth(key));
@@ -261,6 +391,8 @@ impl DevicePage {
                 self.value = None;
                 self.edits.clear();
                 self.expanded.clear();
+                self.reset = None;
+                self.find_tables();
                 if self.asked != device {
                     self.state = InspectionState::Idle;
                     self.forget_result();
@@ -303,6 +435,7 @@ impl DevicePage {
         self.answer = None;
         self.sequences = None;
         self.behind = None;
+        self.restart_time = None;
     }
 
     /// The sequence numbers that are stored for a secured device: bring them up
@@ -343,6 +476,38 @@ impl DevicePage {
         (synchronizes || accepted.is_some()).then_some(InspectionRequest::Synchronize { accepted })
     }
 
+    /// Offer to synchronize all devices, and say what came of it. Returns whether
+    /// to begin.
+    fn show_round(&self, ui: &mut Ui, protection: Protection<'_>, can_ask: bool) -> bool {
+        let count = protection.keys.secured_devices().len();
+        if count == 0 || !protection.has_numbers() {
+            return false;
+        }
+        let palette = Palette::from_ui(ui);
+
+        let begins = ui.horizontal_wrapped(|ui| {
+            let all = Button::new(format!("{} {}", icons::RELOAD, (texts().inspect_synchronize_all)(count)));
+            let begins = ui.add_enabled(can_ask, all).on_hover_text(texts().inspect_synchronize_all_help).clicked();
+
+            if let Some(round) = &self.round {
+                let progress = (texts().inspect_round)(round.done, round.count);
+                ui.label(if round.is_under_way { format!("{progress} …") } else { progress });
+            }
+
+            begins
+        });
+        if let Some(round) = self.round.as_ref().filter(|round| !round.failed.is_empty()) {
+            ScrollArea::vertical().id_salt("failed devices").max_height(80.0).show(ui, |ui| {
+                for (device, reason) in &round.failed {
+                    let text = format!("{}: {reason}", protection.names.individual(*device));
+                    ui.add(Label::new(RichText::new(text).color(palette.warning)).wrap());
+                }
+            });
+        }
+
+        begins.inner
+    }
+
     /// Say how it goes. Returns whether to end it.
     fn show_state(&self, ui: &mut Ui, is_connected: bool) -> bool {
         let palette = Palette::from_ui(ui);
@@ -358,6 +523,106 @@ impl DevicePage {
         ui.add(Label::new(RichText::new(text).color(colour)).wrap());
 
         self.is_asking() && ui.button(format!("{} {}", icons::STOP, texts().inspect_stop)).clicked()
+    }
+
+    // ================================================================================
+    // Overview
+    // ================================================================================
+
+    /// What the device object has in `property_id`.
+    fn about_device(&self, property_id: u16) -> Option<&[u8]> {
+        let known = self.device.and_then(|device| self.known.get(&device))?;
+
+        Some(&known.property(0, property_id)?.value.value()?.octets)
+    }
+
+    fn show_overview_bar(&mut self, ui: &mut Ui, can_ask: bool) -> Option<InspectionRequest> {
+        let mut request = None;
+
+        if ui.add_enabled(can_ask, Button::new(texts().send_read)).clicked() {
+            request = Some(InspectionRequest::Overview);
+        }
+
+        // Until it is known, on is the more useful one.
+        let is_on =
+            self.about_device(pid::device::PROGMODE).is_some_and(|mode| mode.last().is_some_and(|it| it & 1 != 0));
+        let name = if is_on { texts().inspect_programming_mode_off } else { texts().inspect_programming_mode_on };
+        if ui.add_enabled(can_ask, Button::new(name)).clicked() {
+            request = Some(InspectionRequest::SetProgrammingMode(!is_on));
+        }
+
+        if ui.add_enabled(can_ask, Button::new(format!("{} {}", icons::RESTART, texts().restart_device))).clicked() {
+            request = Some(InspectionRequest::Restart);
+        }
+        let reset = Button::new(format!("{} …", texts().inspect_reset)).selected(self.reset.is_some());
+        if ui.add_enabled(self.device.is_some(), reset).clicked() {
+            self.reset = match self.reset {
+                Some(_) => None,
+                // The one that erases nothing.
+                None => Some(Reset { erase_code: EraseCode::Confirmed, channel: "0".to_owned() }),
+            };
+        }
+
+        request
+    }
+
+    fn show_overview(&mut self, ui: &mut Ui, can_ask: bool, names: &Names) -> Option<InspectionRequest> {
+        let request = self.show_reset(ui, can_ask, names);
+
+        if let Some(time) = self.restart_time {
+            ui.label((texts().inspect_restarts)(time.as_secs()));
+        }
+        let Some(known) = self.device.and_then(|device| self.known.get(&device)) else {
+            ui.weak(texts().inspect_no_overview_yet);
+            return request;
+        };
+
+        ScrollArea::vertical().id_salt("overview of a device").auto_shrink(false).show(ui, |ui| {
+            Grid::new("overview of a device").num_columns(2).spacing([24.0, 4.0]).show(ui, |ui| {
+                for (name, value) in overview(known) {
+                    ui.label(name);
+                    ui.add(Label::new(value).truncate());
+                    ui.end_row();
+                }
+            });
+        });
+
+        request
+    }
+
+    /// The form for a master reset. The button in it is the confirmation, so it
+    /// says next to it what is lost.
+    fn show_reset(&mut self, ui: &mut Ui, can_ask: bool, names: &Names) -> Option<InspectionRequest> {
+        let device = self.device?;
+        let Reset { erase_code, channel } = self.reset.as_mut()?;
+        let palette = Palette::from_ui(ui);
+
+        let is_confirmed = ui.horizontal_wrapped(|ui| {
+            let label = ui.label(texts().inspect_erase).id;
+            let combo = ComboBox::from_id_salt("erase code").selected_text((texts().inspect_erases)(*erase_code));
+            let combo = combo.width(260.0).show_ui(ui, |ui| {
+                for choice in ERASE_CODES {
+                    ui.selectable_value(erase_code, choice, (texts().inspect_erases)(choice));
+                }
+            });
+            combo.response.labelled_by(label);
+            text_field(ui, texts().inspect_channel, "reset channel", channel, "0", NUMBER_WIDTH);
+
+            let channel = channel.trim().parse::<u8>().ok();
+            let is_sent = ui.add_enabled(can_ask && channel.is_some(), Button::new(texts().inspect_reset)).clicked();
+
+            channel.filter(|_| is_sent)
+        });
+        if *erase_code != EraseCode::Confirmed {
+            let warning = (texts().inspect_reset_warning)(&names.individual(device), erase_code.is_factory_reset());
+            ui.add(Label::new(RichText::new(warning).color(palette.warning)).wrap());
+        }
+        ui.separator();
+
+        let (erase_code, channel) = (*erase_code, is_confirmed.inner?);
+        self.reset = None;
+
+        Some(InspectionRequest::MasterReset { erase_code, channel })
     }
 
     // ================================================================================
@@ -713,6 +978,15 @@ impl DevicePage {
             return vec![InspectionRequest::ReadMemory { service, address, length }];
         }
 
+        let finds = Button::new(format!("{} {}", icons::SEARCH, texts().inspect_find_tables));
+        let finds = ui.add_enabled(can_ask && self.masks.is_some(), finds);
+        let finds = finds.on_hover_text(texts().inspect_find_tables_help);
+        if finds.on_disabled_hover_text(texts().inspect_no_masks).clicked()
+            && let Some(masks) = self.masks.clone()
+        {
+            return vec![InspectionRequest::ReadTables(masks)];
+        }
+
         let has_edits = !self.edits.is_empty();
         let writes = ui.add_enabled(can_ask && has_edits, Button::new(texts().send_write)).clicked();
         if ui.add_enabled(has_edits && !self.is_asking(), Button::new(texts().inspect_discard)).clicked() {
@@ -730,7 +1004,48 @@ impl DevicePage {
         }
     }
 
-    fn show_memory(&mut self, ui: &mut Ui) {
+    /// The tables that were found. A click shows the octets of one.
+    fn show_tables(&mut self, ui: &mut Ui) {
+        if self.tables.is_empty() {
+            return;
+        }
+
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            for table in &self.tables {
+                let Some((start, last)) = extent(table) else { continue };
+                let name = format!("{} {start:04X}–{last:04X}", table_label(table.kind));
+                let is_shown = self.area.is_some_and(|area| area.address == start);
+
+                if ui.selectable_label(is_shown, name).clicked() {
+                    chosen = Some((start, last));
+                }
+            }
+        });
+        // Changes that are typed in are of the area that is shown.
+        if let Some((start, last)) = chosen
+            && self.edits.is_empty()
+            && !self.is_asking()
+        {
+            (self.start, self.end) = (format!("{start:04X}"), format!("{last:04X}"));
+            self.area = Some(Area {
+                service: MemoryService::for_address(last),
+                address: start,
+                length: (last - start) as usize + 1,
+            });
+            self.service = None;
+            (self.cursor, self.is_low, self.takes_focus) = (0, false, true);
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn show_memory(&mut self, ui: &mut Ui, names: &Names) {
+        // Not before the answer is there, nor in the frame of a click on a table:
+        // it would count as one beside the octets, which takes the focus from
+        // them.
+        let takes_focus = !self.is_asking() && self.area.is_some() && std::mem::take(&mut self.takes_focus);
+        self.show_tables(ui);
+
         // Of a device that was never asked, there is nothing to draw yet.
         let device = self.device;
         let (Some(area), Some(known)) = (self.area, device.and_then(|device| self.known.get(&device))) else {
@@ -739,9 +1054,7 @@ impl DevicePage {
         };
 
         let focus = ui.scope_id().with("octets");
-        // Not before the answer is there: the click on the button would count as
-        // one beside the octets, which takes the focus from them.
-        if !self.is_asking() && std::mem::take(&mut self.takes_focus) {
+        if takes_focus {
             ui.memory_mut(|memory| memory.request_focus(focus));
         }
         let octets: Vec<Option<u8>> = (area.address..)
@@ -754,7 +1067,12 @@ impl DevicePage {
             .map(ToOwned::to_owned);
         let has_moved = self.type_octets(ui, focus, area, &octets);
 
-        Panel::bottom("octets").resizable(false).show(ui, |ui| self.show_edits(ui, area, &octets, reason));
+        Panel::bottom("octets").resizable(false).show(ui, |ui| {
+            self.show_edits(ui, area, &octets, reason);
+            if let Some(meaning) = self.meaning(area.address + self.cursor as u32, names) {
+                ui.add(Label::new(meaning).truncate());
+            }
+        });
 
         let shown: Vec<u8> = (area.address..)
             .zip(&octets)
@@ -762,8 +1080,11 @@ impl DevicePage {
             .collect();
         let mask: Vec<u8> = octets.iter().map(|octet| u8::from(octet.is_some())).collect();
         let changed: Vec<bool> = (area.address..).take(area.length).map(|at| self.edits.contains_key(&at)).collect();
+        // The user service can lead to other memory.
+        let owners = if area.service == MemoryService::UserMemory { Vec::new() } else { self.owners(area) };
         let hex = Hex {
             address: area.address as usize,
+            owners: &owners,
             octets: &shown,
             mask: Some(&mask),
             cursor: Some(self.cursor),
@@ -776,6 +1097,45 @@ impl DevicePage {
             self.is_low = false;
             ui.memory_mut(|memory| memory.request_focus(focus));
         }
+    }
+
+    /// What each octet of `area` belongs to.
+    fn owners(&self, area: Area) -> Vec<Owner> {
+        let mut owners = vec![Owner::Unknown; area.length];
+        let tables = self.tables.iter().map(|table| (Owner::Table, table.range));
+        let pointers = self.tables.iter().flat_map(|table| table.pointers.iter().map(|range| (Owner::Pointer, *range)));
+
+        for (owner, range) in tables.chain(pointers) {
+            if range.location.space() != AddressSpace::StandardMemory {
+                continue;
+            }
+            for at in range.location.start()..range.location.start() + range.size {
+                let octet = at.checked_sub(area.address).and_then(|offset| owners.get_mut(offset as usize));
+                if let Some(octet) = octet {
+                    *octet = owner;
+                }
+            }
+        }
+
+        owners
+    }
+
+    /// What the octet at `address` is for, if it is in a table.
+    fn meaning(&self, address: u32, names: &Names) -> Option<String> {
+        let table = self
+            .tables
+            .iter()
+            .find(|table| extent(table).is_some_and(|(start, last)| (start..=last).contains(&address)))?;
+        let offset = address - table.range.location.start();
+        let row = table.rows.iter().find(|row| (row.offset..row.offset + row.length).contains(&offset));
+        let row = row.map(|row| row_text(&self.tables, row, names));
+
+        // What is in front of the rows is their number.
+        Some(format!(
+            "{}: {}",
+            table_label(table.kind),
+            row.unwrap_or_else(|| (texts().inspect_rows)(table.rows.len()))
+        ))
     }
 
     /// Take what is typed over the octets. Returns whether the cursor moved.
@@ -890,6 +1250,76 @@ impl DevicePage {
             }
         });
     }
+}
+
+/// The first and the last address of a table in the memory.
+fn extent(table: &PlacedTable) -> Option<(u32, u32)> {
+    let (location, size) = (table.range.location, table.range.size);
+
+    (location.space() == AddressSpace::StandardMemory && size > 0)
+        .then(|| (location.start(), location.start() + size - 1))
+}
+
+/// What a row of a table says. The names are those of the project, which need not
+/// be the one that the device was programmed from.
+fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names) -> String {
+    let object = |number: u16| format!("{} {number}", texts().object);
+
+    match row.content {
+        RowContent::OwnAddress(address) => format!("{} {address}", texts().own_address),
+        RowContent::GroupAddress(address) => names.group(address),
+        RowContent::Association { object: number, unused: true, .. } => {
+            format!("{} {}", texts().unused, object(number))
+        }
+        RowContent::Association { connection, object: number, .. } => {
+            let address =
+                connected(tables, connection).map_or_else(|| format!("? ({connection})"), |it| names.group(it));
+
+            format!("{address} {} {}", icons::FORWARD, object(number))
+        }
+        RowContent::Object { number, flags, .. } => format!("{}, {}", object(number), flag_text(flags)),
+        _ => String::new(),
+    }
+}
+
+/// What an overview read, in words. What the device did not give is left out.
+fn overview(known: &Snapshot) -> Vec<(String, String)> {
+    let about = |object: u16, id: u16| {
+        let property = known.property(object, id)?;
+        let octets = &property.value.value()?.octets;
+        let object_type = known.object(object).and_then(|object| object.object_type.value()).copied();
+        let meaning = interpret_property(object_type, id, property.data_type(), octets);
+
+        Some((octets.as_slice(), meaning.unwrap_or_else(|| in_hex(octets))))
+    };
+    let mut lines = vec![(texts().inspect_mask_label.to_owned(), format!("{:04X}", known.mask_version))];
+
+    if let (Some((&[subnet], _)), Some((&[device], _))) =
+        (about(0, pid::device::SUBNET_ADDRESS), about(0, pid::device::DEVICE_ADDRESS))
+    {
+        lines.push((texts().inspect_device.to_owned(), IndividualAddress([subnet, device]).to_string()));
+    }
+    for (id, name) in ABOUT_DEVICE.into_iter().zip(texts().inspect_about) {
+        let Some((octets, text)) = about(0, id) else { continue };
+        let text = match (id, octets) {
+            (pid::SERIAL_NUMBER, octets) => octets.iter().map(|octet| format!("{octet:02X}")).collect(),
+            (pid::device::PROGMODE, &[mode]) if mode & 1 != 0 => texts().on.to_owned(),
+            (pid::device::PROGMODE, _) => texts().off.to_owned(),
+            _ => text,
+        };
+        lines.push((name.to_owned(), text));
+    }
+
+    for object in &known.objects[known.objects.len().min(1)..] {
+        let states = [pid::LOAD_STATE_CONTROL, pid::RUN_STATE_CONTROL, pid::PROGRAM_VERSION];
+        let states: Vec<_> = states.into_iter().filter_map(|id| Some(about(object.index, id)?.1)).collect();
+        if !states.is_empty() {
+            let cells = heading(object);
+            lines.push((format!("{} {}", object.index, cells[2]), states.join(", ")));
+        }
+    }
+
+    lines
 }
 
 /// What is to be written to a property: the elements from the first one that

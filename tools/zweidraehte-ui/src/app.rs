@@ -493,6 +493,14 @@ impl App {
         self.show_running_question(ui);
         self.show_closing_question(ui);
         self.monitor.poll();
+        for address in self.monitor.take_changed() {
+            for project in &mut self.projects {
+                project.forget_readings(address);
+            }
+        }
+        if self.monitor.take_wanted() {
+            self.page = Page::Monitor;
+        }
 
         let palette = Palette::from_ui(ui);
         let bar = Frame::new().fill(palette.title).inner_margin(Margin { left: 8, right: 8, top: 6, bottom: 0 });

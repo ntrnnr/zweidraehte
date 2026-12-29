@@ -766,7 +766,7 @@ pub fn part_label(part: LoadedPart) -> &'static str {
     }
 }
 
-fn table_label(kind: TableKind) -> &'static str {
+pub fn table_label(kind: TableKind) -> &'static str {
     match kind {
         TableKind::GroupAddresses => texts().address_table,
         TableKind::Associations => texts().association_table,
@@ -887,7 +887,7 @@ impl<'a> Names<'a> {
 }
 
 /// The address a connection number stands for in `tables`.
-fn connected(tables: &[PlacedTable], connection: u16) -> Option<GroupAddress> {
+pub fn connected(tables: &[PlacedTable], connection: u16) -> Option<GroupAddress> {
     let table = tables.iter().find(|table| table.kind == TableKind::GroupAddresses)?;
     let mut addresses = table.rows.iter().filter_map(|row| match row.content {
         RowContent::GroupAddress(address) => Some(address),
@@ -1355,7 +1355,7 @@ fn role_label(is_unused: bool, is_sending: bool) -> &'static str {
 }
 
 /// The letters of the flags that are set, in the order of the columns.
-fn flag_text(flags: u8) -> String {
+pub fn flag_text(flags: u8) -> String {
     let flags = ComObjectFlags::from_byte(flags);
     let set = [
         flags.communication_enable(),

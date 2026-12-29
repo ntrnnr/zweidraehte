@@ -15,7 +15,7 @@ use eframe::egui::{
     Ui, UiBuilder, Vec2, WidgetInfo, accesskit, pos2, vec2,
 };
 use rfd::AsyncFileDialog;
-use zweidraehte_client::FoundInterface;
+use zweidraehte_client::{FoundInterface, IndividualAddress};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::OperationRequest;
 use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, StatusPoll, error_message};
@@ -303,6 +303,8 @@ enum PaneAction {
     Operate(Command),
     /// Read or write a group address.
     Access(NetId),
+    /// Read and change what a device holds.
+    LookInto(ProjectDeviceId),
     Split(Direction),
     Close,
 }
@@ -579,6 +581,11 @@ impl Workspace {
     #[cfg(test)]
     pub fn session_mut(&mut self) -> &mut Session {
         &mut self.session
+    }
+
+    /// What was read from the device at `address` is not what it holds now.
+    pub fn forget_readings(&mut self, address: IndividualAddress) {
+        self.session.forget_readings(address);
     }
 
     pub fn session(&self) -> &Session {
@@ -2335,6 +2342,14 @@ impl Workspace {
                     ui.ctx().request_repaint();
                 }
             }
+            Some((_, PaneAction::LookInto(device))) => {
+                let address = self.session.editor().project().devices.get(&device).and_then(|device| device.address);
+                if let Some(address) = address {
+                    let preferred = || interfaces.preferred(&self.session, std::slice::from_ref(&device));
+                    monitor.look_into(address, preferred, ui.ctx());
+                    ui.ctx().request_repaint();
+                }
+            }
             Some((_, PaneAction::Import)) => self.pick_products(ui),
             Some((_, PaneAction::Edit(edits))) => {
                 if self.finish_typing() {
@@ -2555,6 +2570,16 @@ fn row_menu(
             let label = format!("{}  {}", icons::PROGRAM_DEVICE, texts().program);
             let command = ui.menu_button(label, |ui| operations::show_menu(ui, project, &devices)).inner.flatten();
             asked = command.map(PaneAction::Operate);
+
+            if expert_mode()
+                && let [device] = &devices[..]
+            {
+                let has_address = project.devices.get(device).is_some_and(|device| device.address.is_some());
+                let label = format!("{}  {} …", icons::SEARCH, texts().look_into_device);
+                if ui.add_enabled(has_address, Button::new(label)).clicked() {
+                    asked = Some(PaneAction::LookInto(device.clone()));
+                }
+            }
             ui.separator();
         }
 

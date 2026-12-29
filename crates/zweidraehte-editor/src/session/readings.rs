@@ -11,6 +11,7 @@ use zweidraehte_commissioning::{ProjectBatchReport, ProjectTask};
 use zweidraehte_download::DeviceContents;
 use zweidraehte_ets_files::runtime::model::ParameterValue;
 use zweidraehte_project::{ProductReference, ProjectDeviceId};
+use zweidraehte_proto::address::IndividualAddress;
 
 use super::Session;
 use crate::operation::OperationId;
@@ -52,6 +53,14 @@ impl Session {
         let product = &self.editor.project().devices.get(id)?.product;
 
         self.readings.get(id).filter(|reading| reading.product == *product)
+    }
+
+    /// Forget what the devices at `address` were found to hold. This is for one
+    /// that was written to by other means than an operation of this session.
+    pub fn forget_readings(&mut self, address: IndividualAddress) {
+        let devices = &self.editor.project().devices;
+
+        self.readings.retain(|id, _| devices.get(id).is_none_or(|device| device.address != Some(address)));
     }
 
     /// Keep what `report` has of contents, and forget those that it changed.

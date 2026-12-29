@@ -2,6 +2,7 @@
 
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem, Lengths};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyKind};
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use super::Texts;
 
@@ -308,6 +309,50 @@ pub const TEXTS: Texts = Texts {
     inspect_no_area: "Der Dienst kann das nicht adressieren",
     inspect_read_first: "Was ersetzt werden soll, muss vorher gelesen werden",
     inspect_gaps: |reason| format!("Nicht alles wurde gelesen: {reason}"),
+    inspect_synchronize_all: |count| match count {
+        1 => "1 gesichertes Gerät abgleichen".to_owned(),
+        _ => format!("{count} gesicherte Geräte abgleichen"),
+    },
+    inspect_synchronize_all_help: "Fragt alle gesicherten Geräte des Projekts nacheinander nach ihren Sequenznummern und erhöht die im Projekt gespeicherten, falls sie niedriger sind",
+    inspect_round: |done, count| format!("{done} von {count} abgeglichen"),
+    inspect_overview: "Übersicht",
+    inspect_no_overview_yet: "„Lesen“ fragt das Gerät, was es ist und in welchem Zustand es ist.",
+    inspect_mask_label: "Maske",
+    inspect_about: [
+        "Seriennummer",
+        "Hersteller",
+        "Bestellangaben",
+        "Hardwaretyp",
+        "Firmware",
+        "Version",
+        "Längste APDU",
+        "Programmiermodus",
+    ],
+    inspect_programming_mode_on: "Programmiermodus ein",
+    inspect_programming_mode_off: "Programmiermodus aus",
+    inspect_reset: "Zurücksetzen",
+    inspect_erase: "Löschen",
+    inspect_erases: |code| match code {
+        EraseCode::Confirmed => "Nichts, nur neu starten",
+        EraseCode::FactoryReset => "Alles (Werkseinstellungen)",
+        EraseCode::ResetIA => "Physikalische Adresse",
+        EraseCode::ResetAP => "Applikationsprogramm",
+        EraseCode::ResetParam => "Parameter",
+        EraseCode::ResetLinks => "Verknüpfungen mit Gruppenadressen",
+        EraseCode::FactoryResetKeepIA => "Alles außer der physikalischen Adresse",
+        _ => "?",
+    },
+    inspect_channel: "Kanal (0: alle)",
+    inspect_reset_warning: |device, is_factory_reset| {
+        let key = if is_factory_reset { " Der Schlüssel der Auslieferung gilt wieder." } else { "" };
+
+        format!("{device} verliert das endgültig.{key} Das Projekt merkt sich das nicht.")
+    },
+    inspect_restarts: |seconds| format!("Das Gerät braucht bis zu {seconds} s für den Neustart"),
+    inspect_find_tables: "Tabellen suchen",
+    inspect_find_tables_help: "Liest die Tabellen für Adressen, Zuordnungen und Gruppenobjekte und markiert sie im Speicher",
+    inspect_no_masks: "Wo ein Gerät seine Tabellen hat, ist aus den Produkten eines Projekts bekannt. Zuerst eines öffnen",
+    inspect_rows: |rows| format!("{rows} Einträge"),
     send_mode: |mode| match mode {
         CommunicationMode::Group => "An eine Gruppenadresse",
         CommunicationMode::Broadcast => "Broadcast",
@@ -977,6 +1022,7 @@ pub const TEXTS: Texts = Texts {
     compare_memory: "Mit dem Projekt vergleichen, einschließlich Programmspeicher",
     device_info: "Geräteinformationen",
     read_parameters: "Am Gerät eingestellte Parameter lesen",
+    look_into_device: "In das Gerät schauen",
     restart_device: "Neu starten",
     programs_devices: "Die folgenden Geräte werden nacheinander programmiert:",
     programs_changed_devices: "Alle Geräte, die vom Projekt abweichen, werden programmiert. Die betroffenen Geräte wurden noch nicht ermittelt.",

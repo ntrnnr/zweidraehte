@@ -17,7 +17,7 @@ use zweidraehte_proto::crypto::ccm;
 use zweidraehte_proto::encoding::rf;
 use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_plaintext};
 
-use super::operations::{Bus, choose, program, window_on_bus};
+use super::operations::{Bus, choose, differing_dimmer, program, window_on_bus};
 use super::*;
 
 /// `A_GroupValue_Write` of `value` from 1.1.5 to 1/2/3.
@@ -2233,6 +2233,205 @@ fn the_page_for_a_device_needs_the_expert_mode_and_a_connection() {
     assert!(scan.accesskit_node().is_disabled());
 }
 
+// ================================================================================
+// The device as a whole
+// ================================================================================
+
+/// Where a System B device has its tables for addresses and associations.
+const SYSTEM_B: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Version="1"><MaskVersions>
+      <MaskVersion Id="MV-07B0" MaskVersion="1968" Name="System B" ManagementModel="SystemB"><HawkConfigurationData><Resources>
+        <Resource Name="GroupAddressTablePtr" Access="remote">
+          <Location AddressSpace="SystemProperty" InterfaceObjectRef="1" PropertyID="7" StartAddress="0" />
+          <ResourceType Length="4" Flavour="Ptr_StandardMemory" />
+          <AccessRights Read="Configuration" Write="Configuration" />
+        </Resource>
+        <Resource Name="GroupAddressTable" Access="remote">
+          <Location AddressSpace="RelativeMemory" InterfaceObjectRef="1" PropertyID="7" StartAddress="0" />
+          <ResourceType Length="2" Flavour="AddressTable_SystemB" />
+          <AccessRights Read="Configuration" Write="Configuration" />
+        </Resource>
+        <Resource Name="GroupAssociationTablePtr" Access="remote">
+          <Location AddressSpace="SystemProperty" InterfaceObjectRef="2" PropertyID="7" StartAddress="0" />
+          <ResourceType Length="4" Flavour="Ptr_StandardMemory" />
+          <AccessRights Read="Configuration" Write="Configuration" />
+        </Resource>
+        <Resource Name="GroupAssociationTable" Access="remote">
+          <Location AddressSpace="RelativeMemory" InterfaceObjectRef="2" PropertyID="7" StartAddress="0" />
+          <ResourceType Length="2" Flavour="AssociationTable_SystemB" />
+          <AccessRights Read="Configuration" Write="Configuration" />
+        </Resource>
+      </Resources></HawkConfigurationData></MaskVersion>
+    </MaskVersions></MasterData></KNX>"#;
+
+#[test]
+fn the_overview_says_what_a_device_is_and_switches_its_programming_mode() {
+    let mut harness = device_page();
+    press_button(&mut harness, "Overview");
+    harness.get_by_label_contains("asks the device what it is");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    harness.get_by_label("Serial number");
+    harness.get_by_label("00FA01020304");
+    harness.get_by_label("1 AddressTable");
+    assert!(harness.query_by_label("Order information").is_none(), "the device has none");
+
+    press_button(&mut harness, "Programming mode on");
+    wait_until(&mut harness, |harness| harness.query_by_label("Programming mode off").is_some());
+    harness.get_by_label("On");
+    press_button(&mut harness, "Programming mode off");
+    wait_until(&mut harness, |harness| harness.query_by_label("Programming mode on").is_some());
+}
+
+#[test]
+fn a_master_reset_names_what_is_lost_before_it_is_sent() {
+    let mut harness = device_page();
+    press_button(&mut harness, "Overview");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    press_button(&mut harness, "Master reset …");
+    assert!(harness.query_by_label_contains("for good").is_none(), "nothing is erased by the first choice");
+    harness.get_by_role_and_label(Role::ComboBox, "Erase").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("Parameters").last().expect("the list is open").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("for good");
+    assert!(harness.query_by_label_contains("delivered with").is_none(), "the key stays");
+
+    enter(&mut harness, "Channel (0: all)", "300");
+    assert!(is_disabled(&harness, "Master reset"));
+    // The click into the field was at its end or in the middle.
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.event(egui::Event::Text("0".into()));
+    harness.run_steps(3);
+    press_button(&mut harness, "Master reset");
+    wait_for_device(&mut harness);
+    harness.get_by_label("The device needs up to 5 s to restart");
+    assert!(harness.query_by_label_contains("for good").is_none(), "it asks again the next time");
+}
+
+/// A window on the house, whose products say where devices have their tables,
+/// with the interface `line` chosen for it.
+fn house_with_masks<'a>() -> (Project, Harness<'a, App>) {
+    let project = house(0);
+    let line = server("Line", false);
+    let mut harness = window_after(Theme::Light, Some(&project), |app| open_product_with(app, DIMMER, SYSTEM_B));
+    harness.state_mut().monitor_mut().open_nothing();
+    set_expert_mode(true);
+    harness.state_mut().interfaces_mut().take(vec![line.clone()]);
+    let selection = InterfaceSelection::Pinned(PinnedInterface::of(&line).expect("it can be kept"));
+    harness.state_mut().session_mut().use_interface(selection).expect("the interface is there");
+    harness.run();
+
+    (project, harness)
+}
+
+/// Choose the entry for it in the menu of the actuator, and wait for the
+/// interface that this starts to listen to.
+fn look_into_actuator(harness: &mut Harness<'_, App>) {
+    let pos = start_of(harness, Role::Row, "1.1.100 Actuator");
+    harness.hover_at(pos);
+    for pressed in [true, false] {
+        let button = egui::PointerButton::Secondary;
+        harness.event(egui::Event::PointerButton { pos, button, pressed, modifiers: Modifiers::NONE });
+    }
+    harness.run_steps(3);
+    harness.get_by_label_contains("Look into the device").click();
+    harness.run_steps(5);
+    wait_until(harness, |harness| !is_disabled(harness, "Read"));
+}
+
+#[test]
+fn a_device_of_the_project_is_looked_into_which_starts_the_monitor() {
+    let (_project, mut harness) = house_with_masks();
+    look_into_actuator(&mut harness);
+    let address = harness.get_by_role_and_label(Role::TextInput, "Device address");
+    assert_eq!(address.accesskit_node().value().as_deref(), Some("1.1.100"));
+    assert!(!address.accesskit_node().is_disabled());
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    harness.get_by_label("00FA01020304");
+}
+
+#[test]
+fn the_tables_of_a_device_are_found_and_marked_in_its_memory() {
+    let find = format!("{} Find tables", icons::SEARCH);
+    // Nothing says where they are without a project.
+    let mut harness = device_page();
+    press_button(&mut harness, "Memory");
+    assert!(is_disabled(&harness, &find));
+
+    let (_project, mut harness) = house_with_masks();
+    look_into_actuator(&mut harness);
+    press_button(&mut harness, "Memory");
+    press_button(&mut harness, &find);
+    wait_for_device(&mut harness);
+
+    press_button(&mut harness, "Address table 4080–4085");
+    assert_eq!(device_rows(&harness, Role::ListItem, "4080 00 02 08 01 08 02"), 1);
+    harness.get_by_label("Address table: 2 entries");
+    for _ in 0..2 {
+        harness.key_press(Key::ArrowRight);
+    }
+    harness.run_steps(3);
+    harness.get_by_label("Address table: 1/0/1 Kitchen light");
+
+    press_button(&mut harness, "Association table 40A0–40A5");
+    for _ in 0..4 {
+        harness.key_press(Key::ArrowRight);
+    }
+    harness.run_steps(3);
+    harness.get_by_label(&format!("Association table: 1/0/2 Hall light {} Object 3", icons::FORWARD));
+}
+
+/// What was read before is not what it holds after that.
+#[test]
+fn a_write_by_hand_forgets_what_a_comparison_found() {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    let actuator = "actuator".parse().expect("literal is an identifier");
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Compare with project");
+    bus.finish("not shown", differing_dimmer());
+    harness.run_steps(20);
+    assert!(harness.state_mut().session_mut().reading(&actuator).is_some());
+
+    set_expert_mode(true);
+    harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::Telegrams);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    enter(&mut harness, "Device address", "1.1.100");
+    press_button(&mut harness, "Memory");
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Receiving").is_some());
+    read_octets(&mut harness, "4000", "400F");
+    assert!(harness.state_mut().session_mut().reading(&actuator).is_some(), "reading changes nothing");
+
+    harness.event(egui::Event::Text("EE".into()));
+    harness.run_steps(3);
+    press_button(&mut harness, "Write");
+    wait_for_device(&mut harness);
+    assert!(harness.state_mut().session_mut().reading(&actuator).is_none());
+}
+
+#[test]
+fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
+    let (_project, mut harness) = monitor_with_keys();
+    let editor = harness.state_mut().editor_mut();
+    for (device, key) in [("actuator", "11"), ("hall_button", "22")] {
+        let key_of = EditableKey::DeviceToolKey(device.parse().expect("literal is an identifier"));
+        editor.replace_key(&key_of, &key.repeat(16)).expect("the key can be stored");
+    }
+    set_expert_mode(true);
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+
+    // It does not take a device that is entered.
+    press_button(&mut harness, &format!("{} Synchronize 2 secured devices", icons::RELOAD));
+    wait_until(&mut harness, |harness| harness.query_by_label("2 of 2 synchronized").is_some());
+    assert!(harness.query_by_label("Our next number:").is_none(), "that is for the device that is shown");
+}
+
 #[test]
 #[ignore = "needs a graphics adapter; run with --ignored"]
 fn the_page_for_a_device_can_be_drawn() {
@@ -2266,6 +2465,26 @@ fn the_page_for_a_device_can_be_drawn() {
     harness.event(egui::Event::Text("EEFF".into()));
     harness.run_steps(3);
     save_picture(&mut harness, "device-memory");
+
+    let (_project, mut harness) = house_with_masks();
+    look_into_actuator(&mut harness);
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    press_button(&mut harness, "Master reset …");
+    harness.get_by_role_and_label(Role::ComboBox, "Erase").click();
+    harness.run_steps(3);
+    harness.get_all_by_label("Parameters").last().expect("the list is open").click();
+    harness.run_steps(3);
+    save_picture(&mut harness, "device-overview");
+    press_button(&mut harness, "Memory");
+    press_button(&mut harness, &format!("{} Find tables", icons::SEARCH));
+    wait_for_device(&mut harness);
+    read_octets(&mut harness, "4070", "40CF");
+    for _ in 0..18 {
+        harness.key_press(Key::ArrowRight);
+    }
+    harness.run_steps(3);
+    save_picture(&mut harness, "device-tables");
 }
 
 fn save_picture(harness: &mut Harness<'_, App>, name: &str) {

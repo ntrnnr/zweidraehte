@@ -43,7 +43,7 @@ use eframe::egui::{
     Align, Button, CentralPanel, Context, Frame, Label, Layout, Panel, RadioButton, RichText, Ui, ViewportId, vec2,
 };
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
-use zweidraehte_client::{BusError, CaptureMode, GroupAddress, SecureCredentials};
+use zweidraehte_client::{BusError, CaptureMode, GroupAddress, IndividualAddress, SecureCredentials};
 use zweidraehte_editor::monitor::{
     Capture, CaptureState, Event, GroupCommand, GroupRequest, Openings, OwnTraffic, Recording, SendRefusal,
     SendRequest, Sending, can_send, capture_target,
@@ -122,6 +122,11 @@ pub struct Monitor {
     /// Looks into a device in the expert mode, and whether it is shown.
     device: DevicePage,
     shows_device: bool,
+    /// The devices that something was written to from that page, until
+    /// [`take_changed`](Self::take_changed).
+    changed: Vec<IndividualAddress>,
+    /// The page was asked for from somewhere else.
+    is_wanted: bool,
     /// The dialog for a group address of a project.
     access: Option<GroupAccess>,
     /// What is sent once the interface is connected, which was started for it.
@@ -233,6 +238,10 @@ impl Monitor {
     pub fn know<'a>(&mut self, projects: impl Iterator<Item = &'a Session>, in_front: Option<&Path>) {
         let project = self.names.update(projects, in_front);
         self.capture.set_project(project.map(|session| session.editor().path()));
+
+        if self.shows_device {
+            self.device.know(project.and_then(Session::masks));
+        }
 
         // Without telegrams to open or to send there is no reason to read any
         // keys.
@@ -449,17 +458,56 @@ impl Monitor {
         group: GroupAddress,
         preferred: impl FnOnce() -> Option<(FoundInterface, Option<SecureCredentials>)>,
     ) {
+        self.prefer(preferred);
+
+        let mut value = ValueEntry::default();
+        value.fill(group, self.last_values.get(group), &self.names);
+        self.access = Some(GroupAccess { group, value });
+        self.outcome = Outcome::Unsaid;
+    }
+
+    /// Show the page for the device at `address`, and listen, as that takes a
+    /// connection. `preferred` is as for [`access`](Self::access).
+    pub fn look_into(
+        &mut self,
+        address: IndividualAddress,
+        preferred: impl FnOnce() -> Option<(FoundInterface, Option<SecureCredentials>)>,
+        context: &Context,
+    ) {
+        self.prefer(preferred);
+        self.shows_device = true;
+        self.is_wanted = true;
+        self.device.open(address);
+
+        // Without an interface the page says that there is none.
+        if !self.is_running() && self.waits.is_none() && self.interface.is_some() {
+            self.mode = Some(CaptureMode::Telegrams);
+            self.start(context);
+        }
+    }
+
+    /// Whether to go to the monitor, once after [`look_into`](Self::look_into).
+    pub fn take_wanted(&mut self) -> bool {
+        std::mem::take(&mut self.is_wanted)
+    }
+
+    /// The devices that were written to by hand since the last call. What was
+    /// read from them before is not what they hold now.
+    ///
+    /// TODO: Telegrams that were put together by hand can write to a device as
+    /// well.
+    pub fn take_changed(&mut self) -> Vec<IndividualAddress> {
+        std::mem::take(&mut self.changed)
+    }
+
+    /// Take an interface to start with, if none was chosen.
+    fn prefer(&mut self, preferred: impl FnOnce() -> Option<(FoundInterface, Option<SecureCredentials>)>) {
         if self.interface.is_none()
             && let Some((interface, credentials)) = preferred()
         {
             self.interface = Some(interface);
             self.credentials = credentials;
         }
-
-        let mut value = ValueEntry::default();
-        value.fill(group, self.last_values.get(group), &self.names);
-        self.access = Some(GroupAccess { group, value });
-        self.outcome = Outcome::Unsaid;
     }
 
     fn protection(&self) -> Protection<'_> {
@@ -606,6 +654,11 @@ impl Monitor {
     fn ask_device(&mut self, wanted: Wanted) {
         match wanted {
             Wanted::Ask { device, request, known } => {
+                // Whether it went well does not matter: a part of it may have
+                // been written.
+                if request.changes_device() {
+                    self.changed.push(device.address);
+                }
                 if let Err(refusal) = self.capture.inspect(device, request, known) {
                     self.device.refuse(refusal_text(refusal, self.mode()).to_owned());
                 }

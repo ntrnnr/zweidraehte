@@ -12,6 +12,7 @@ use std::cell::Cell;
 use serde::{Deserialize, Serialize};
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyName};
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 mod english;
 mod german;
@@ -361,6 +362,31 @@ pub struct Texts {
     pub inspect_no_area: &'static str,
     pub inspect_read_first: &'static str,
     pub inspect_gaps: fn(&str) -> String,
+    /// How many devices there are.
+    pub inspect_synchronize_all: fn(usize) -> String,
+    pub inspect_synchronize_all_help: &'static str,
+    /// How many of how many devices went well.
+    pub inspect_round: fn(usize, usize) -> String,
+    pub inspect_overview: &'static str,
+    pub inspect_no_overview_yet: &'static str,
+    pub inspect_mask_label: &'static str,
+    /// Serial number, manufacturer, order information, hardware type, firmware,
+    /// version, longest APDU and programming mode.
+    pub inspect_about: [&'static str; 8],
+    pub inspect_programming_mode_on: &'static str,
+    pub inspect_programming_mode_off: &'static str,
+    pub inspect_reset: &'static str,
+    pub inspect_erase: &'static str,
+    pub inspect_erases: fn(EraseCode) -> &'static str,
+    pub inspect_channel: &'static str,
+    /// Of which device, and whether it is a factory reset.
+    pub inspect_reset_warning: fn(&str, bool) -> String,
+    /// How many seconds the device takes to restart.
+    pub inspect_restarts: fn(u64) -> String,
+    pub inspect_find_tables: &'static str,
+    pub inspect_find_tables_help: &'static str,
+    pub inspect_no_masks: &'static str,
+    pub inspect_rows: fn(usize) -> String,
     pub send_mode: fn(CommunicationMode) -> &'static str,
     pub send_form_group: fn(FormGroup) -> &'static str,
     pub send_input_problem: fn(&InputProblem) -> String,
@@ -949,6 +975,8 @@ pub struct Texts {
     pub compare_memory: &'static str,
     pub device_info: &'static str,
     pub read_parameters: &'static str,
+    /// Open the page of the monitor that shows what a device holds.
+    pub look_into_device: &'static str,
     pub restart_device: &'static str,
     pub programs_devices: &'static str,
     pub programs_changed_devices: &'static str,

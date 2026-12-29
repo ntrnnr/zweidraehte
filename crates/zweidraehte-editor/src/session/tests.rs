@@ -397,6 +397,14 @@ fn what_a_comparison_read_is_kept_until_the_device_is_written_to() {
 
         assert_eq!(session.reading(&id("button")).is_some(), is_kept, "{task:?}");
     }
+
+    // Nor does it hold for a device that was written to by hand.
+    compare(&mut session);
+    let [button, other] = [10, 99].map(|device| IndividualAddress::new(1, 1, device));
+    session.forget_readings(other);
+    assert!(session.reading(&id("button")).is_some());
+    session.forget_readings(button);
+    assert!(session.reading(&id("button")).is_none());
 }
 
 /// The group address `blinds` is linked with both devices, which use Data

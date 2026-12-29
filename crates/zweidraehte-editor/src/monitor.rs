@@ -41,8 +41,10 @@ use zweidraehte_client::{
 };
 use zweidraehte_inspect::Snapshot;
 #[cfg(any(test, feature = "test-fixtures"))]
-use zweidraehte_inspect::fixture::{Assumed, families};
+use zweidraehte_inspect::fixture::{Assumed, UNSIGNED_CHAR, UNSIGNED_LONG, families, held};
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
+#[cfg(any(test, feature = "test-fixtures"))]
+use zweidraehte_proto::pid;
 
 use crate::interface::target_label;
 use clock::InterfaceClock;
@@ -54,6 +56,7 @@ mod directory;
 mod files;
 mod inspection;
 mod key_ring;
+mod masks;
 mod openings;
 mod own;
 mod recording;
@@ -66,6 +69,7 @@ pub use inspection::{
     InspectedDevice, Inspection, InspectionRequest, InspectionState, SequenceBehind, SynchronizedSequences,
 };
 pub use key_ring::KeyRing;
+pub use masks::Masks;
 pub use openings::Openings;
 pub use own::OwnTraffic;
 pub use recording::{Entry, Event, Frame, Recording, Source};
@@ -760,12 +764,22 @@ impl<N: Fn()> Listener<N> {
 }
 
 /// What a [stand-in](Capture::stand_in) has on its bus: a System B device with
-/// a little memory.
+/// a little memory, and in it a table of two group addresses with their
+/// associations.
 #[cfg(any(test, feature = "test-fixtures"))]
 fn assumed_device() -> Assumed {
     let is_system_b = |device: &Assumed| device.descriptor == 0x07B0;
     let mut device = families().into_iter().find(is_system_b).expect("the family is among them");
     device.memory = (0x4000..0x4100).map(|address| (address, address as u8)).collect();
+    device.objects[0].push(held(pid::device::PROGMODE, UNSIGNED_CHAR, 1, &[0]));
+
+    let tables: [(u16, u32, &[u8]); 2] =
+        [(1, 0x4080, &[0, 2, 0x08, 0x01, 0x08, 0x02]), (2, 0x40A0, &[0, 2, 1, 1, 2, 3])];
+    for (object, address, table) in tables {
+        let reference = held(pid::TABLE_REFERENCE, UNSIGNED_LONG, 1, &address.to_be_bytes());
+        device.objects[usize::from(object)].push(reference);
+        device.memory.extend((address..).zip(table.iter().copied()));
+    }
 
     device
 }
