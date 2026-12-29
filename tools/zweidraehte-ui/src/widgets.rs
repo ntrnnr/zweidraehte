@@ -36,6 +36,14 @@ pub fn name_button(response: Response, name: &str) -> Response {
 
 pub const BAR_HEIGHT: f32 = 32.0;
 
+/// Draw `contents` on a place that `ui` has already given out.
+///
+/// `Ui::scope_builder` would go on behind the contents. They are smaller than
+/// their place, so whatever comes next would overlap it.
+pub fn draw_on<R>(ui: &mut Ui, builder: UiBuilder, contents: impl FnOnce(&mut Ui) -> R) -> R {
+    contents(&mut ui.new_child(builder))
+}
+
 /// A bar across the top of a tree, a table or the properties.
 pub fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -> R {
     let palette = Palette::from_ui(ui);
@@ -46,7 +54,7 @@ pub fn bar<R>(ui: &mut Ui, fill: Color32, contents: impl FnOnce(&mut Ui) -> R) -
 
     let inside = area.shrink2(vec2(8.0, 0.0));
     let builder = UiBuilder::new().max_rect(inside).layout(Layout::left_to_right(Align::Center));
-    ui.scope_builder(builder, contents).inner
+    draw_on(ui, builder, contents)
 }
 
 /// How wide and high a [`round_button`] is.

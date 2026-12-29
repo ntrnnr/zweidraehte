@@ -22,7 +22,7 @@ use crate::logo;
 use crate::monitor::{Monitor, MonitorView};
 use crate::settings::{Settings, set_expert_mode};
 use crate::theme::{Palette, bold_family, strong};
-use crate::widgets::{icon_button, message_bar};
+use crate::widgets::{draw_on, icon_button, message_bar};
 use crate::workspace::Workspace;
 use crate::{dialog, icons, theme};
 
@@ -561,23 +561,34 @@ impl App {
 
     fn show_bar(&mut self, ui: &mut Ui) {
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if window_tab(ui, self.page == Page::Settings, icons::SETTINGS, texts().settings, None).is_some() {
+            ui.spacing_mut().item_spacing.x = TAB_GAP;
+
+            if window_tab(ui, self.page == Page::Settings, icons::SETTINGS, texts().settings, TabKind::Page).is_some() {
                 self.page = Page::Settings;
             }
             // It goes on in the background, which is to be seen from anywhere.
             let icon = if self.monitor.is_running() { icons::RUNNING } else { icons::MONITOR.glyph };
-            if window_tab(ui, self.page == Page::Monitor, icon, texts().monitor, None).is_some() {
+            if window_tab(ui, self.page == Page::Monitor, icon, texts().monitor, TabKind::Page).is_some() {
                 self.page = Page::Monitor;
             }
 
             ui.with_layout(Layout::left_to_right(Align::Max), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-
                 show_name(ui);
 
-                if window_tab(ui, self.page == Page::Home, icons::HOME, texts().projects, None).is_some() {
+                if window_tab(ui, self.page == Page::Home, icons::HOME, texts().projects, TabKind::Page).is_some() {
                     self.page = Page::Home;
                 }
+
+                // Many projects share what is left of the bar. It ends before
+                // the tabs at the right, which stay in reach in any case.
+                //
+                // TODO: Scroll the tabs once they are at their narrowest and
+                // still too many. Until then the start page leads to those
+                // that are cut off.
+                let left = ui.available_rect_before_wrap();
+                ui.set_clip_rect(left.intersect(ui.clip_rect()));
+                let count = self.projects.len().max(1) as f32;
+                let width = ((left.width() + TAB_GAP) / count - TAB_GAP).floor().clamp(NARROWEST_TAB, WIDEST_TAB);
 
                 let mut to_close = None;
                 for (index, project) in self.projects.iter().enumerate() {
@@ -591,7 +602,7 @@ impl App {
                         project.summary()
                     };
 
-                    match window_tab(ui, is_active, icons::PROJECT.glyph, &name, Some(summary)) {
+                    match window_tab(ui, is_active, icons::PROJECT.glyph, &name, TabKind::Project { summary, width }) {
                         Some(TabClick::Show) => self.page = Page::Project(index),
                         Some(TabClick::Close) => to_close = Some(index),
                         None => {}
@@ -634,20 +645,40 @@ fn show_name(ui: &mut Ui) {
     }
 }
 
+/// What lies between two tabs. The bar shows through and sets them apart.
+const TAB_GAP: f32 = 6.0;
+
+/// How wide the tab of a project is where there is room.
+const WIDEST_TAB: f32 = 230.0;
+/// Room for the button that closes it and the beginning of its name.
+const NARROWEST_TAB: f32 = 80.0;
+/// A tab narrower than this leaves its icon out in favour of its name.
+const NARROWEST_WITH_ICON: f32 = 150.0;
+
+enum TabKind {
+    /// A page that is always there, in a tab as wide as its name.
+    Page,
+    /// A project can be closed. Its tab says below its name what it shows.
+    Project { summary: String, width: f32 },
+}
+
 enum TabClick {
     Show,
     Close,
 }
 
-/// A tab in the bar at the top of the window. One with a `summary` is a
-/// project: it says below its name what it shows, and can be closed.
-fn window_tab(ui: &mut Ui, is_active: bool, icon: &str, name: &str, summary: Option<String>) -> Option<TabClick> {
+/// A tab in the bar at the top of the window.
+fn window_tab(ui: &mut Ui, is_active: bool, icon: &str, name: &str, kind: TabKind) -> Option<TabClick> {
     let palette = Palette::from_ui(ui);
     let name_width =
         || ui.painter().layout_no_wrap(name.to_owned(), FontId::new(13.0, bold_family()), palette.text).size().x;
     // Projects have names of any length. The other tabs are as wide as
     // their name, with room for the icon and the margins.
-    let width = if summary.is_some() { 230.0 } else { name_width() + 52.0 };
+    let (width, summary) = match kind {
+        TabKind::Page => (name_width() + 52.0, None),
+        TabKind::Project { summary, width } => (width, Some(summary)),
+    };
+    let has_icon = summary.is_none() || width >= NARROWEST_WITH_ICON;
 
     let (area, response) = ui.allocate_exact_size(vec2(width, 40.0), Sense::click());
     response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, name));
@@ -663,33 +694,33 @@ fn window_tab(ui: &mut Ui, is_active: bool, icon: &str, name: &str, summary: Opt
     ui.painter().rect(area, corners, fill, edge, StrokeKind::Inside);
 
     let builder = UiBuilder::new().max_rect(area.shrink2(vec2(10.0, 2.0)));
-    let is_closed = ui
-        .scope_builder(builder.layout(Layout::right_to_left(Align::Center)), |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-            ui.visuals_mut().widgets.inactive.fg_stroke.color = text;
-            let is_closed =
-                summary.is_some() && icon_button(ui, true, icons::CLOSE, &(texts().close_named)(name)).clicked();
+    let is_closed = draw_on(ui, builder.layout(Layout::right_to_left(Align::Center)), |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+        ui.visuals_mut().widgets.inactive.fg_stroke.color = text;
+        let is_closed =
+            summary.is_some() && icon_button(ui, true, icons::CLOSE, &(texts().close_named)(name)).clicked();
 
-            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+            if has_icon {
                 let colour = if is_active { palette.accent } else { palette.on_title };
                 ui.label(RichText::new(icon).size(18.0).color(colour));
+            }
 
-                let Some(summary) = &summary else {
-                    ui.label(strong(name).color(text));
-                    return;
-                };
+            let Some(summary) = &summary else {
+                ui.label(strong(name).color(text));
+                return;
+            };
 
-                ui.vertical(|ui| {
-                    ui.add_space(2.0);
-                    ui.add(Label::new(strong(name).color(text)).truncate());
-                    let summary = RichText::new(summary).small().color(text_weak);
-                    ui.add(Label::new(summary).truncate());
-                });
+            ui.vertical(|ui| {
+                ui.add_space(2.0);
+                ui.add(Label::new(strong(name).color(text)).truncate());
+                let summary = RichText::new(summary).small().color(text_weak);
+                ui.add(Label::new(summary).truncate());
             });
+        });
 
-            is_closed
-        })
-        .inner;
+        is_closed
+    });
 
     if is_closed {
         Some(TabClick::Close)

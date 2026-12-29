@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
-use crate::widgets::icon_button;
+use crate::widgets::{draw_on, icon_button};
 
 /// A project that was open, as it is stored between two runs.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,30 +113,29 @@ fn show_card(ui: &mut Ui, project: &RecentProject) -> Option<HomeAction> {
     ui.painter().rect_filled(area.with_max_y(area.top() + 4.0), 0.0, palette.accent);
 
     let inside = area.shrink(12.0);
-    let is_forgotten = ui
-        .scope_builder(UiBuilder::new().max_rect(inside).layout(Layout::top_down(Align::Min)), |ui| {
-            ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
+    let builder = UiBuilder::new().max_rect(inside).layout(Layout::top_down(Align::Min));
+    let is_forgotten = draw_on(ui, builder, |ui| {
+        ui.spacing_mut().item_spacing = vec2(8.0, 4.0);
 
-            let is_forgotten = ui
-                .with_layout(Layout::right_to_left(Align::Min), |ui| {
-                    let is_forgotten = icon_button(ui, true, icons::FORGET, texts().remove_from_list).clicked();
+        let is_forgotten = ui
+            .with_layout(Layout::right_to_left(Align::Min), |ui| {
+                let is_forgotten = icon_button(ui, true, icons::FORGET, texts().remove_from_list).clicked();
 
-                    ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
-                        ui.label(icons::PROJECT.text(&palette, 24.0));
-                        ui.add(Label::new(strong(&name).size(15.0)).truncate());
-                    });
+                ui.with_layout(Layout::left_to_right(Align::Min), |ui| {
+                    ui.label(icons::PROJECT.text(&palette, 24.0));
+                    ui.add(Label::new(strong(&name).size(15.0)).truncate());
+                });
 
-                    is_forgotten
-                })
-                .inner;
+                is_forgotten
+            })
+            .inner;
 
-            let devices = (texts().device_count)(project.devices);
-            ui.label(RichText::new(devices).small().color(palette.text_weak));
-            ui.add(Label::new(RichText::new(folder).small().color(palette.text_weak)).truncate());
+        let devices = (texts().device_count)(project.devices);
+        ui.label(RichText::new(devices).small().color(palette.text_weak));
+        ui.add(Label::new(RichText::new(folder).small().color(palette.text_weak)).truncate());
 
-            is_forgotten
-        })
-        .inner;
+        is_forgotten
+    });
 
     if is_forgotten {
         Some(HomeAction::Forget(project.path.clone()))

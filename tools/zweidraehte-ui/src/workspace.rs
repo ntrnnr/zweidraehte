@@ -51,7 +51,7 @@ use crate::table::RowAction;
 use crate::theme::{Palette, bold_family, strong};
 use crate::tree::{Node, TreeState, path_to};
 use crate::widgets::{
-    BAR_HEIGHT, ROUND_BUTTON, badge, bar, icon_button, message_bar, name_button, round_button, tab_button,
+    BAR_HEIGHT, ROUND_BUTTON, badge, bar, draw_on, icon_button, message_bar, name_button, round_button, tab_button,
 };
 
 // ================================================================================
@@ -2132,7 +2132,7 @@ impl Workspace {
         let (top, _) = ui.allocate_exact_size(Vec2::splat(BAR_HEIGHT), Sense::hover());
         ui.painter().hline(top.x_range(), top.bottom() - 0.5, palette.border_stroke());
         let builder = UiBuilder::new().max_rect(top.shrink((BAR_HEIGHT - ROUND_BUTTON) / 2.0));
-        ui.scope_builder(builder, |ui| {
+        draw_on(ui, builder, |ui| {
             if round_button(ui, icons::SHOW_AT_RIGHT, texts().expand_properties).clicked() {
                 self.shows_properties = true;
             }

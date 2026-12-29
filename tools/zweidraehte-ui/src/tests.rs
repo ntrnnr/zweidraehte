@@ -55,6 +55,7 @@ mod importing;
 mod lost_keys;
 mod monitor;
 mod operations;
+mod projects;
 mod several;
 mod status;
 
