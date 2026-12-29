@@ -342,6 +342,33 @@ fn the_other_theme_can_be_chosen_by_hand() {
     assert_eq!(harness.ctx.theme(), Theme::Dark);
 }
 
+/// The keys are those of egui, which could change or drop them.
+#[test]
+fn everything_can_be_zoomed_by_keys_and_in_the_settings() {
+    let mut harness = window(Theme::Light, None);
+    open_settings(&mut harness);
+    assert!(harness.query_by_label_contains("Reset zoom").is_none());
+
+    for (key, zoom) in [(Key::Plus, "110 %"), (Key::Plus, "120 %"), (Key::Minus, "110 %"), (Key::Num0, "100 %")] {
+        harness.key_press_modifiers(Modifiers::COMMAND, key);
+        harness.run();
+        harness.get_by_label(zoom);
+    }
+
+    for (button, zoom) in [("Zoom out", 0.9), ("Reset zoom", 1.0), ("Zoom in", 1.1)] {
+        harness.get_by_label_contains(button).click();
+        harness.run();
+        assert_eq!(harness.ctx.zoom_factor(), zoom, "{button}");
+    }
+
+    // It is kept with the other options of egui, as the theme is.
+    let options = harness.ctx.options(Clone::clone);
+    let mut storage = Memory::default();
+    eframe::set_value(&mut storage, "options", &options);
+    let restored: egui::Options = eframe::get_value(&storage, "options").expect("they can be read again");
+    assert_eq!(restored.zoom_factor, 1.1);
+}
+
 #[test]
 fn a_file_that_is_no_project_is_reported_and_opens_no_tab() {
     let directory = tempfile::tempdir().expect("a temporary directory can be made");

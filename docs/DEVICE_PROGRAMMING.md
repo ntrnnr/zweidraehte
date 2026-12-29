@@ -1587,7 +1587,8 @@ and state, as `knx-loader init` does.
 
 It shows the project and edits names, descriptions, addresses, rooms and the
 like in the properties at the right. `Ctrl+S` saves, `Ctrl+Z` and
-`Ctrl+Shift+Z` undo and redo.
+`Ctrl+Shift+Z` undo and redo. `Ctrl++` and `Ctrl+-` make everything larger and
+smaller, and `Ctrl+0` goes back to the normal size; the settings show the zoom.
 
 Each project is a tab with one or more panes. A pane shows the buildings, the
 topology, the group addresses, the trades or the catalog as a tree, and beside

@@ -5,14 +5,17 @@ use std::cell::Cell;
 use std::path::{Path, PathBuf};
 
 use eframe::egui::color_picker::{Alpha, color_picker_color32};
+use eframe::egui::gui_zoom::{self, kb_shortcuts};
 use eframe::egui::{
-    CentralPanel, Color32, Frame, Label, RichText, ScrollArea, Sense, ThemePreference, Ui, WidgetInfo, accesskit, vec2,
+    CentralPanel, Color32, Frame, KeyboardShortcut, Label, RichText, ScrollArea, Sense, ThemePreference, Ui,
+    WidgetInfo, accesskit, vec2,
 };
 use serde::{Deserialize, Serialize};
 
 use crate::icons;
 use crate::language::{Language, set_language, texts};
 use crate::theme::{self, COLOURS, DEFAULT_COLOUR, Palette, strong};
+use crate::widgets::icon_button;
 
 /// What the user chose, kept between runs. The theme is not among it, since
 /// egui keeps that itself.
@@ -101,6 +104,8 @@ impl Settings {
                             show_themes(ui);
                             ui.add_space(8.0);
                             self.show_colours(ui);
+                            ui.add_space(8.0);
+                            show_zoom(ui);
                         },
                     );
                     let expert = &mut columns[2 % in_a_row];
@@ -179,6 +184,33 @@ fn show_themes(ui: &mut Ui) {
             if ui.selectable_label(choice == chosen, format!("{icon}  {label}")).clicked() {
                 ui.ctx().set_theme(choice);
             }
+        }
+    });
+}
+
+/// egui itself zooms by these keys and keeps the zoom between two runs. This
+/// shows that it is there, and does the same with the mouse.
+fn show_zoom(ui: &mut Ui) {
+    let factor = ui.ctx().zoom_factor();
+
+    ui.label(strong(texts().zoom));
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+
+        let button = |ui: &mut Ui, icon: &str, name: &str, shortcut: &KeyboardShortcut| {
+            let name = format!("{name} ({})", ui.ctx().format_shortcut(shortcut));
+            icon_button(ui, true, icon, &name).clicked()
+        };
+
+        if button(ui, icons::REMOVE, texts().zoom_out, &kb_shortcuts::ZOOM_OUT) {
+            gui_zoom::zoom_out(ui.ctx());
+        }
+        ui.label(format!("{:.0} %", factor * 100.0));
+        if button(ui, icons::ADD, texts().zoom_in, &kb_shortcuts::ZOOM_IN) {
+            gui_zoom::zoom_in(ui.ctx());
+        }
+        if factor != 1.0 && button(ui, icons::RESET, texts().zoom_reset, &kb_shortcuts::ZOOM_RESET) {
+            ui.ctx().set_zoom_factor(1.0);
         }
     });
 }
