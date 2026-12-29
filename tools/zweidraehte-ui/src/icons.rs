@@ -69,6 +69,10 @@ pub const PROGRAM_DEVICE: &str = regular::DOWNLOAD;
 pub const UNLOAD_DEVICE: &str = regular::UPLOAD;
 pub const COMPARE: &str = regular::GIT_DIFF;
 pub const READ_DEVICE: &str = regular::SLIDERS_HORIZONTAL;
+pub const READ: &str = regular::BOOK_OPEN;
+pub const WRITE: &str = regular::PENCIL_SIMPLE;
+pub const CALL: &str = regular::PLAY;
+pub const PROGRAMMING_MODE: &str = regular::LIGHTBULB;
 pub const RESTART: &str = regular::POWER;
 pub const QUEUED: &str = regular::HOURGLASS;
 pub const STOP: &str = regular::STOP_CIRCLE;
@@ -148,6 +152,10 @@ pub const PARAMETER_PAGE: Icon = Icon::outline(regular::SLIDERS_HORIZONTAL, Tint
 pub const OBJECT: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
 /// An object that is linked and not there.
 pub const LOST_OBJECT: Icon = Icon::outline(regular::WARNING_CIRCLE, Tint::Amber);
+/// What a device says of itself.
+pub const OVERVIEW: Icon = Icon::outline(regular::IDENTIFICATION_CARD, Tint::Green);
+pub const PROPERTY_LIST: Icon = Icon::outline(regular::LIST_BULLETS, Tint::Blue);
+pub const DEVICE_SEARCH: Icon = Icon::outline(regular::MAGNIFYING_GLASS, Tint::Violet);
 pub const MEMORY: Icon = Icon::outline(regular::MEMORY, Tint::Slate);
 pub const TABLE: Icon = Icon::outline(regular::TABLE, Tint::Violet);
 pub const PROGRAM: Icon = Icon::outline(regular::BINARY, Tint::Slate);
@@ -162,6 +170,8 @@ pub const NOT_KNOWN: Icon = Icon::outline(regular::QUESTION, Tint::Slate);
 pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
 pub const CERTIFICATE: Icon = Icon::filled(fill::CERTIFICATE, Tint::Amber);
+/// The tab with the secured devices.
+pub const SECURED_DEVICES: Icon = Icon::outline(regular::SHIELD_CHECK, Tint::Amber);
 pub const SECURED: Icon = Icon::filled(fill::SHIELD_CHECK, Tint::Slate);
 
 pub const fn space(kind: SpaceKind) -> Icon {

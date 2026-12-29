@@ -39,9 +39,9 @@ use zweidraehte_client::{
     BusError, BusResult, BusTarget, CaptureConnection, CaptureMode, Captured, Direction, FoundInterface,
     IndividualAddress, InterfaceAccess, KnxBus, RoutingTarget, SecureCredentials, SecureTunnelTarget, SecurityStore,
 };
-use zweidraehte_inspect::Snapshot;
 #[cfg(any(test, feature = "test-fixtures"))]
-use zweidraehte_inspect::fixture::{Assumed, UNSIGNED_CHAR, UNSIGNED_LONG, families, held};
+use zweidraehte_inspect::fixture::{Assumed, AssumedBus, UNSIGNED_CHAR, UNSIGNED_LONG, families, held};
+use zweidraehte_inspect::{Findings, Snapshot};
 use zweidraehte_proto::encoding::cemi::CemiMessageCode;
 #[cfg(any(test, feature = "test-fixtures"))]
 use zweidraehte_proto::pid;
@@ -49,6 +49,7 @@ use zweidraehte_proto::pid;
 use crate::interface::target_label;
 use clock::InterfaceClock;
 use inspection::{Job, Shared as SharedInspection, inspect};
+use search::SearchedBus;
 use sequences::ProjectSequences;
 
 mod clock;
@@ -60,6 +61,7 @@ mod masks;
 mod openings;
 mod own;
 mod recording;
+mod search;
 mod sending;
 mod sequences;
 
@@ -73,6 +75,7 @@ pub use masks::Masks;
 pub use openings::Openings;
 pub use own::OwnTraffic;
 pub use recording::{Entry, Event, Frame, Recording, Source};
+pub use search::SearchRequest;
 pub use sending::{GroupCommand, GroupRequest, SendRefusal, SendRequest, Sending};
 
 /// How many entries a capture keeps. The oldest go first.
@@ -154,6 +157,7 @@ struct Run {
 enum Request {
     Send(SendRequest),
     Inspect(Job),
+    Search(SearchRequest),
 }
 
 impl Default for Capture {
@@ -194,6 +198,7 @@ impl Capture {
     }
 
     fn run(&mut self, target: BusTarget, mode: CaptureMode, is_known: bool, notify: impl Fn() + Send + 'static) {
+        self.inspection.stop();
         let previous = self.run.take().map(|run| {
             run.request_stop();
 
@@ -246,6 +251,7 @@ impl Capture {
     /// tells when it is done.
     pub fn stop(&mut self) {
         if let Some(run) = &self.run {
+            self.inspection.stop();
             run.request_stop();
         }
     }
@@ -281,6 +287,20 @@ impl Capture {
         request: InspectionRequest,
         known: Option<Snapshot>,
     ) -> Result<(), SendRefusal> {
+        self.ask(Request::Inspect(Job { device, request }), |inspection| inspection.begin(known))
+    }
+
+    /// Look for devices on the bus that is listened to, and add them to what is
+    /// `known`. [`inspection`](Self::inspection) tells how it goes.
+    ///
+    /// # Errors
+    ///
+    /// As for [`inspect`](Self::inspect), which there cannot be one of meanwhile.
+    pub fn search(&mut self, request: SearchRequest, known: Findings) -> Result<(), SendRefusal> {
+        self.ask(Request::Search(request), |inspection| inspection.begin_search(known))
+    }
+
+    fn ask(&self, request: Request, begin: impl FnOnce(&SharedInspection)) -> Result<(), SendRefusal> {
         let run = self.run.as_ref().ok_or(SendRefusal::NotConnected)?;
         if !matches!(self.state(), CaptureState::Receiving) {
             return Err(SendRefusal::NotConnected);
@@ -290,8 +310,8 @@ impl Capture {
             return Err(SendRefusal::Busy);
         }
 
-        self.inspection.begin(known);
-        requests.send(Request::Inspect(Job { device, request })).map_err(|_| {
+        begin(&self.inspection);
+        requests.send(request).map_err(|_| {
             self.inspection.abandon("the interface is not connected");
 
             SendRefusal::NotConnected
@@ -398,6 +418,7 @@ impl Capture {
 impl Drop for Capture {
     fn drop(&mut self) {
         let Some(run) = self.run.take() else { return };
+        self.inspection.stop();
         run.request_stop();
 
         // Either way there is nothing more to do: the thread is through, or
@@ -506,6 +527,20 @@ impl<N: Fn()> Listener<N> {
                     Request::Inspect(job) => {
                         let (progress, _progressing) = mpsc::unbounded_channel();
                         inspection::perform(&mut device, job, &self.inspection, &self.sequences, &progress).await;
+                        self.note_change();
+                        continue;
+                    }
+                    Request::Search(request) => {
+                        // The assumed bus never waits, so another thread has to
+                        // tell of what is found.
+                        let (progress, mut progressing) = mpsc::unbounded_channel();
+                        let has_changed = Arc::clone(&self.has_changed);
+                        std::thread::spawn(move || {
+                            while progressing.blocking_recv().is_some() {
+                                has_changed.store(true, Ordering::Relaxed);
+                            }
+                        });
+                        search::search(&mut assumed_bus(), request, &self.inspection, &progress).await;
                         self.note_change();
                         continue;
                     }
@@ -641,6 +676,13 @@ impl<N: Fn()> Listener<N> {
                     )));
                     continue;
                 }
+                Some(Request::Search(request)) => {
+                    let (inspection, progress, bus) = (self.inspection.clone(), progress.clone(), &bus);
+                    inspecting = Some(Box::pin(async move {
+                        search::search(&mut SearchedBus(bus), request, &inspection, &progress).await;
+                    }));
+                    continue;
+                }
                 None => {
                     // The bus ends its connection to the device as well.
                     drop(inspecting);
@@ -662,7 +704,9 @@ impl<N: Fn()> Listener<N> {
         while let Ok(request) = self.requested.try_recv() {
             match request {
                 Request::Send(_) => self.set_sending(Sending::Failed(Arc::new(BusError::Disconnected))),
-                Request::Inspect(_) => self.inspection.abandon("the connection to the interface was lost"),
+                Request::Inspect(_) | Request::Search(_) => {
+                    self.inspection.abandon("the connection to the interface was lost")
+                }
             }
         }
 
@@ -782,6 +826,28 @@ fn assumed_device() -> Assumed {
     }
 
     device
+}
+
+/// The devices that a search with a [stand-in](Capture::stand_in) finds. Two in
+/// programming mode still have the address they were delivered with.
+#[cfg(any(test, feature = "test-fixtures"))]
+fn assumed_bus() -> AssumedBus {
+    let device = |device| IndividualAddress::new(1, 1, device);
+    let factory = IndividualAddress::new(15, 15, 255);
+
+    AssumedBus {
+        devices: vec![
+            (device(5), Some(0x07B0), Some([0, 0xFA, 1, 2, 3, 4])),
+            (device(100), Some(0x0705), Some([0, 0xFA, 1, 2, 3, 5])),
+            (device(101), None, None),
+        ],
+        rounds: [vec![(factory, Some([0, 0xFA, 9, 9, 9, 1]))], vec![
+            (factory, Some([0, 0xFA, 9, 9, 9, 1])),
+            (factory, None),
+        ]]
+        .into(),
+        ..AssumedBus::default()
+    }
 }
 
 /// An open connection, by what it can do.

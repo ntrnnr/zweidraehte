@@ -312,8 +312,6 @@ pub struct Texts {
     pub inspect_help: &'static str,
     pub inspect_synchronize: &'static str,
     pub inspect_synchronize_help: &'static str,
-    pub inspect_our_number: &'static str,
-    pub inspect_its_number: &'static str,
     pub inspect_behind: fn(u64) -> String,
     pub inspect_device: &'static str,
     pub inspect_not_connected: &'static str,
@@ -362,9 +360,41 @@ pub struct Texts {
     pub inspect_no_area: &'static str,
     pub inspect_read_first: &'static str,
     pub inspect_gaps: fn(&str) -> String,
+
+    // Looking for devices
+    pub search: &'static str,
+    pub searching: &'static str,
+    pub search_from: &'static str,
+    pub search_scan: &'static str,
+    pub search_scan_help: &'static str,
+    pub search_programming_mode: &'static str,
+    pub search_programming_mode_help: &'static str,
+    pub search_find: &'static str,
+    /// How many of how many addresses were asked.
+    pub search_progress: fn(usize, usize) -> String,
+    pub search_nothing_yet: &'static str,
+    pub search_none_in_programming_mode: &'static str,
+    pub search_no_serial: fn(&str) -> String,
+    /// Address, name, mask, serial number and remark.
+    pub search_columns: [&'static str; 5],
+    pub search_open: &'static str,
+    pub search_ours: &'static str,
+    pub search_no_mask: &'static str,
+    pub search_no_answer: &'static str,
+    pub search_in_programming_mode: &'static str,
+    pub search_was_in_programming_mode: &'static str,
+    pub search_shared_address: &'static str,
+
     /// How many devices there are.
-    pub inspect_synchronize_all: fn(usize) -> String,
+    pub inspect_synchronize_all: &'static str,
     pub inspect_synchronize_all_help: &'static str,
+    /// Address, name, our next number, that of the device, and the result.
+    pub security_columns: [&'static str; 5],
+    pub security_synchronized: &'static str,
+    /// The number of the device is below one that it has already used.
+    pub security_behind: &'static str,
+    /// Leads to where that can be accepted.
+    pub security_open: &'static str,
     /// How many of how many devices went well.
     pub inspect_round: fn(usize, usize) -> String,
     pub inspect_overview: &'static str,

@@ -31,6 +31,8 @@ mod last_values;
 mod list;
 mod names;
 mod protection;
+mod search;
+mod security;
 mod sending;
 mod suggestions;
 
@@ -660,6 +662,11 @@ impl Monitor {
                     self.changed.push(device.address);
                 }
                 if let Err(refusal) = self.capture.inspect(device, request, known) {
+                    self.device.refuse(refusal_text(refusal, self.mode()).to_owned());
+                }
+            }
+            Wanted::Search { request, known } => {
+                if let Err(refusal) = self.capture.search(request, known) {
                     self.device.refuse(refusal_text(refusal, self.mode()).to_owned());
                 }
             }

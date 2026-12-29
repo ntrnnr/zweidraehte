@@ -6,7 +6,7 @@ use std::time::Instant;
 use zweidraehte_client::{BusMedium, Direction, GroupAddress, IndividualAddress, KnxBus, SecuredServices};
 use zweidraehte_dissect::{Dissector, Keys, Value};
 use zweidraehte_download::access::Credential;
-use zweidraehte_inspect::{MemoryService, Reading};
+use zweidraehte_inspect::{Findings, InProgrammingMode, MemoryService, Presence, Reading};
 use zweidraehte_project::ProjectStore;
 use zweidraehte_proto::crypto::ccm;
 use zweidraehte_proto::messages::apdu::secure::{self, SyncReqRef};
@@ -130,6 +130,9 @@ impl SecuredDevice {
     }
 }
 
+/// `A_IndividualAddress_Read`, a broadcast.
+const ADDRESS_READ: [u8; 2] = [0x01, 0x00];
+
 impl SmallDevice {
     /// What it says to a cEMI message with a standard frame.
     fn answer(&mut self, telegram: &[u8]) -> Vec<Vec<u8>> {
@@ -142,6 +145,10 @@ impl SmallDevice {
         let (control, data) = (telegram[9], telegram.get(11..).unwrap_or_default());
         if control == 0x80 {
             self.next = 0;
+        }
+        // Its programming mode is on. It is too old to give its serial number.
+        if telegram[9..] == ADDRESS_READ {
+            return vec![vec![0x29, 0x00, 0xB0, 0xE0, 0x11, 0x05, 0x00, 0x00, 0x01, 0x01, 0x40]];
         }
         if self.is_mute || control & 0xC0 != 0x40 {
             return Vec::new();
@@ -840,6 +847,68 @@ fn a_device_is_looked_into_over_the_connection_that_is_listened_to() {
 
     drop(capture);
     assert_eq!(serving.join().expect("the server ran"), [TunnelingLayer::LinkLayer]);
+}
+
+#[test]
+fn devices_are_searched_over_the_connection_that_is_listened_to() {
+    let (target, serving) = serve(vec![Answer::Converse(SmallDevice::default())]);
+    let mut capture = capture(200);
+    let [device, ours] = [249, 250].map(|device| IndividualAddress::new(1, 1, device));
+    let scan = SearchRequest::Addresses(device..=ours);
+    assert_eq!(capture.search(scan.clone(), Findings::default()), Err(SendRefusal::NotConnected));
+
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+    capture.search(scan, Findings::default()).expect("the interface is connected");
+    assert_eq!(capture.inspect(inspected(), InspectionRequest::Scan, None), Err(SendRefusal::Busy));
+
+    poll_until(&mut capture, &notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+    let inspection = capture.inspection();
+    assert_eq!(inspection.state, InspectionState::Done);
+    let findings = inspection.findings.expect("something was searched");
+    assert_eq!(findings.present.into_iter().collect::<Vec<_>>(), [
+        (device, Presence::Device { mask_version: Some(0x07B0) }),
+        (ours, Presence::Ours),
+    ]);
+    assert!(telegrams(&capture).iter().any(|(is_own, _)| !is_own), "it is recorded");
+
+    drop(capture);
+    serving.join().expect("the server ran");
+}
+
+/// The bus is to be left alone as far as possible: only a device that is new is
+/// asked for more than its address.
+#[test]
+fn the_programming_mode_is_watched_with_one_telegram_for_each_round() {
+    let (target, serving) = serve(vec![Answer::Converse(SmallDevice::default())]);
+    let mut capture = capture(200);
+    let notified = start(&mut capture, target, CaptureMode::Telegrams);
+    poll_until(&mut capture, &notified, |capture| matches!(capture.state(), CaptureState::Receiving));
+
+    let sent = |capture: &Capture, tpdu: &[u8]| {
+        telegrams(capture).iter().filter(|(is_own, octets)| *is_own && octets[9..].starts_with(tpdu)).count()
+    };
+    capture.search(SearchRequest::ProgrammingMode, Findings::default()).expect("the interface is connected");
+    poll_until(&mut capture, &notified, |capture| {
+        let findings = capture.inspection().findings.expect("something is searched");
+        findings.in_programming_mode.is_some_and(|devices| !devices.is_empty())
+    });
+    // It is there while its round still goes on.
+    let inspection = capture.inspection();
+    assert_eq!(inspection.state, InspectionState::UnderWay);
+    let findings = inspection.findings.expect("something is searched");
+    let address = IndividualAddress::new(1, 1, 5);
+    assert_eq!(findings.in_programming_mode, Some(vec![InProgrammingMode { address, serial: None, is_active: true }]));
+
+    poll_until(&mut capture, &notified, |capture| sent(capture, &ADDRESS_READ) == 2);
+    capture.stop_inspection();
+    poll_until(&mut capture, &notified, |capture| capture.inspection().state != InspectionState::UnderWay);
+    assert_eq!(capture.inspection().state, InspectionState::Stopped);
+    const SYSTEM_PARAMETER_READ: [u8; 2] = [0x01, 0xC8];
+    assert_eq!((sent(&capture, &ADDRESS_READ), sent(&capture, &SYSTEM_PARAMETER_READ)), (2, 1));
+
+    drop(capture);
+    serving.join().expect("the server ran");
 }
 
 /// Nobody is left who would end it otherwise, and the next one could never start.

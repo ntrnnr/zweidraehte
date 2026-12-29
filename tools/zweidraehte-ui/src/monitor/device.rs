@@ -3,7 +3,8 @@
 //! ```text
 //! +------------------------------------------+
 //! | address | security                       |
-//! | Overview  Properties  Memory | Scan  Read |
+//! / Search \/ Overview \/ Properties \/ Memory \/ Security \
+//! | Scan  Read  Write                        |
 //! +------------------------------------------+
 //! | how the device is doing, or its objects  |
 //! | and their properties, or octets, which   |
@@ -21,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::time::Duration;
 
 use eframe::egui::{
-    Align, Align2, Button, ComboBox, Event, EventFilter, Grid, Id, Key, Label, Layout, Margin, Modifiers, Panel,
+    Align, Align2, Button, ComboBox, Event, EventFilter, Frame, Grid, Id, Key, Label, Layout, Margin, Modifiers, Panel,
     RichText, ScrollArea, Sense, TextEdit, TextStyle, Ui, Widget, WidgetInfo, accesskit,
 };
 use egui_extras::{Column as TableColumn, TableBuilder};
@@ -31,9 +32,9 @@ use zweidraehte_download::AddressSpace;
 use zweidraehte_download::access::{Credential, PropertyDescription};
 use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent};
 use zweidraehte_editor::monitor::{
-    InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SequenceBehind, SynchronizedSequences,
+    InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SearchRequest,
 };
-use zweidraehte_inspect::{MemoryService, Object, Property, Reading, Snapshot};
+use zweidraehte_inspect::{Findings, MemoryService, Object, Property, Reading, Snapshot};
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::pid;
@@ -41,12 +42,15 @@ use zweidraehte_proto::pid;
 use super::composer::{read_octets, text_field};
 use super::names::Names;
 use super::protection::Protection;
+use super::search::SearchPanel;
+use super::security::{Choice, SecurityPanel};
 use crate::columns::MIN_WIDTH;
 use crate::expert::{connected, flag_text, table_label};
 use crate::hex::{Hex, IN_A_ROW, Owner};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
+use crate::widgets::{bar, tab_button};
 
 const ADDRESS_WIDTH: f32 = 80.0;
 /// The most that are read at once. A device gives a few hundred octets a second.
@@ -97,13 +101,20 @@ pub struct DevicePage {
     security: usize,
     tab: Tab,
 
+    search: SearchPanel,
+    secured: SecurityPanel,
+    /// The last request was a search.
+    is_searching: bool,
+    /// The last request was for sequence numbers.
+    is_synchronizing: bool,
+    /// The device to look into once the search has ended.
+    opens_next: Option<IndividualAddress>,
+
     known: BTreeMap<IndividualAddress, Snapshot>,
     /// The device that was asked last, and what became of it.
     asked: Option<IndividualAddress>,
     state: InspectionState,
     answer: Option<Vec<u8>>,
-    sequences: Option<SynchronizedSequences>,
-    behind: Option<SequenceBehind>,
     restart_time: Option<Duration>,
     /// The synchronisation of all devices of the project, until something else
     /// is asked.
@@ -156,8 +167,6 @@ struct Round {
     is_under_way: bool,
     count: usize,
     done: usize,
-    /// With the reason.
-    failed: Vec<(IndividualAddress, String)>,
 }
 
 struct Reset {
@@ -167,10 +176,13 @@ struct Reset {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Tab {
+    Search,
     Overview,
     #[default]
     Properties,
     Memory,
+    /// Only where devices have keys.
+    Security,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -183,6 +195,7 @@ struct Area {
 /// What the page wants from the monitor.
 pub enum Wanted {
     Ask { device: InspectedDevice, request: InspectionRequest, known: Option<Snapshot> },
+    Search { request: SearchRequest, known: Findings },
     Stop,
 }
 
@@ -215,15 +228,21 @@ impl DevicePage {
 
     /// Take what became of the last request.
     pub fn take(&mut self, inspection: Inspection) {
+        if self.is_searching {
+            self.state = inspection.state;
+            if let Some(findings) = inspection.findings {
+                self.search.findings = findings;
+            }
+            return;
+        }
         let Some(asked) = self.asked else { return };
 
+        self.secured.take(asked, &inspection, self.is_synchronizing);
         self.state = inspection.state;
         let is_in_round = self.round.as_ref().is_some_and(|round| round.is_under_way);
         // These are shown for the device that is entered, which a round goes past.
         if !is_in_round {
             self.answer = inspection.answer;
-            self.sequences = inspection.sequences;
-            self.behind = inspection.behind;
             self.restart_time = inspection.restart_time;
         }
         if let Some(snapshot) = inspection.snapshot {
@@ -258,9 +277,8 @@ impl DevicePage {
         if let Some(round) = self.round.as_mut().filter(|round| round.is_under_way) {
             match &self.state {
                 InspectionState::Done => round.done += 1,
-                InspectionState::Failed(reason) => {
-                    round.failed.push((self.asked.expect("a device was asked"), reason.clone()));
-                }
+                // Its row says why.
+                InspectionState::Failed(_) => {}
                 InspectionState::Stopped => self.queue.clear(),
                 _ => return None,
             }
@@ -300,6 +318,8 @@ impl DevicePage {
 
     fn ask(&mut self, device: InspectedDevice, request: InspectionRequest) -> Wanted {
         self.asked = Some(device.address);
+        self.is_searching = false;
+        self.is_synchronizing = matches!(request, InspectionRequest::Synchronize { .. });
         self.state = InspectionState::UnderWay;
         self.is_written = matches!(request, InspectionRequest::WriteProperty { .. });
         // One can go on typing in the octets once the answer is there.
@@ -316,51 +336,129 @@ impl DevicePage {
 
     /// Draw the page. Nothing can be asked unless `is_connected`.
     pub fn show(&mut self, ui: &mut Ui, protection: Protection<'_>, is_connected: bool) -> Option<Wanted> {
+        if !self.is_asking()
+            && let Some(address) = self.opens_next.take()
+        {
+            self.open(address);
+        }
+
         let credentials = self.show_device(ui, protection);
         let is_free = is_connected && !self.is_asking() && self.queue.is_empty();
         let can_ask = is_free && self.device.is_some();
-        let synchronizing = self.show_sequences(ui, can_ask && protection.has_numbers());
-        if self.show_round(ui, protection, is_free) {
-            return self.begin_round(protection);
+        self.secured.know(protection.keys.secured_devices());
+        if self.tab == Tab::Security && self.secured.count() == 0 {
+            self.tab = Tab::Overview;
         }
 
-        let bar = ui.horizontal_wrapped(|ui| {
-            let tabs = [
-                (Tab::Overview, texts().inspect_overview),
-                (Tab::Properties, texts().properties),
-                (Tab::Memory, texts().memory),
+        let palette = Palette::from_ui(ui);
+        bar(ui, palette.strip, |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let mut tabs = vec![
+                (Tab::Search, icons::DEVICE_SEARCH, texts().search),
+                (Tab::Overview, icons::OVERVIEW, texts().inspect_overview),
+                (Tab::Properties, icons::PROPERTY_LIST, texts().properties),
+                (Tab::Memory, icons::MEMORY, texts().memory),
             ];
-            for (tab, name) in tabs {
-                ui.selectable_value(&mut self.tab, tab, name);
+            if self.secured.count() > 0 {
+                tabs.push((Tab::Security, icons::SECURED_DEVICES, texts().security));
             }
-            ui.separator();
-            let requests: Vec<_> = match self.tab {
-                Tab::Overview => self.show_overview_bar(ui, can_ask).into_iter().collect(),
-                Tab::Properties => self.show_property_bar(ui, can_ask).into_iter().collect(),
-                Tab::Memory => self.show_memory_bar(ui, can_ask),
-            };
-            ui.separator();
-
-            (requests, self.show_state(ui, is_connected))
+            for (tab, icon, name) in tabs {
+                if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
+                    self.tab = tab;
+                }
+            }
         });
-        ui.separator();
-        let (mut requests, stops) = bar.inner;
+
+        // The active tab is open towards its tools.
+        ui.add_space(-ui.spacing().item_spacing.y);
+
+        // It takes more than one line where there is no room for all of it.
+        let toolbar = Frame::new().fill(palette.panel).inner_margin(Margin::symmetric(8, 5));
+        let tools = toolbar.show(ui, |ui| {
+            ui.set_width(ui.available_width());
+
+            ui.horizontal_wrapped(|ui| {
+                let mut searches = None;
+                let mut begins_round = false;
+                let requests: Vec<_> = match self.tab {
+                    Tab::Search => {
+                        self.search.suggest(self.device);
+                        searches = self.search.show_bar(ui, is_free);
+
+                        Vec::new()
+                    }
+                    Tab::Overview => self.show_overview_bar(ui, can_ask).into_iter().collect(),
+                    Tab::Properties => self.show_property_bar(ui, can_ask).into_iter().collect(),
+                    Tab::Memory => self.show_memory_bar(ui, can_ask),
+                    Tab::Security => {
+                        let has_numbers = protection.has_numbers();
+                        let one = Button::new(format!("{} {}", icons::RELOAD, texts().inspect_synchronize));
+                        let one = ui.add_enabled(can_ask && has_numbers && self.security > 0, one);
+                        let all = Button::new(format!("{} {}", icons::RELOAD, texts().inspect_synchronize_all));
+                        let all = ui.add_enabled(is_free && has_numbers, all);
+
+                        begins_round = all.on_hover_text(texts().inspect_synchronize_all_help).clicked();
+                        let begins_one = one.on_hover_text(texts().inspect_synchronize_help).clicked();
+
+                        begins_one.then_some(InspectionRequest::Synchronize { accepted: None }).into_iter().collect()
+                    }
+                };
+                ui.separator();
+
+                (requests, searches, begins_round, self.show_state(ui, is_connected))
+            })
+        });
+        let (mut requests, searches, begins_round, mut stops) = tools.inner.inner;
         match self.tab {
+            Tab::Search => {
+                let can_open = self.is_searching || !self.is_asking();
+                if let Some(address) = self.search.show(ui, protection.names, can_open) {
+                    // A search has found what was looked for, then.
+                    self.opens_next = Some(address);
+                    stops |= self.is_asking();
+                }
+            }
             Tab::Overview => requests.extend(self.show_overview(ui, can_ask, protection.names)),
             Tab::Properties => self.show_properties(ui),
             Tab::Memory => self.show_memory(ui, protection.names),
+            Tab::Security => {
+                let asked = self.asked.filter(|_| self.is_synchronizing && self.is_asking());
+                let can_accept = can_ask && protection.has_numbers() && self.security > 0;
+                match self.secured.show(ui, protection.names, self.device, asked, can_accept) {
+                    // The device does not change under a request.
+                    Some(Choice::Device(device)) if !self.is_asking() => self.address = device.to_string(),
+                    Some(Choice::Accept(behind)) => {
+                        requests.push(InspectionRequest::Synchronize { accepted: Some(behind) });
+                    }
+                    _ => {}
+                }
+            }
         }
 
+        if begins_round {
+            return self.begin_round(protection);
+        }
         if stops {
             self.queue.clear();
             return Some(Wanted::Stop);
         }
+        if let Some(request) = searches {
+            // What the last request to a device said is not what is shown.
+            self.asked = self.device;
+            self.is_searching = true;
+            self.is_synchronizing = false;
+            self.state = InspectionState::UnderWay;
+            self.round = None;
+            self.forget_result();
+
+            return Some(Wanted::Search { request, known: self.search.findings.clone() });
+        }
 
         let address = self.device?;
-        if synchronizing.is_some() || !requests.is_empty() {
+        if !requests.is_empty() {
             self.round = None;
         }
-        let mut requests: VecDeque<_> = synchronizing.into_iter().chain(requests).collect();
+        let mut requests = VecDeque::from(requests);
         let first = requests.pop_front()?;
         let credential = self.security.checked_sub(1).and_then(|key| credentials.into_iter().nth(key));
         let credential = credential.map(|(_, credential)| credential).unwrap_or_default();
@@ -433,86 +531,24 @@ impl DevicePage {
 
     fn forget_result(&mut self) {
         self.answer = None;
-        self.sequences = None;
-        self.behind = None;
         self.restart_time = None;
     }
 
-    /// The sequence numbers that are stored for a secured device: bring them up
-    /// to date, and say what came of it.
-    fn show_sequences(&self, ui: &mut Ui, can_ask: bool) -> Option<InspectionRequest> {
-        if self.security == 0 {
-            return None;
-        }
-        let palette = Palette::from_ui(ui);
-        let mut accepted = None;
-
-        let synchronize = Button::new(format!("{} {}", icons::RELOAD, texts().inspect_synchronize));
-        let synchronizes =
-            ui.add_enabled(can_ask, synchronize).on_hover_text(texts().inspect_synchronize_help).clicked();
-
-        if let Some(SynchronizedSequences { ours, device, .. }) = self.sequences {
-            for (name, numbers) in [(texts().inspect_our_number, Some(ours)), (texts().inspect_its_number, device)] {
-                let Some((before, after)) = numbers else { continue };
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(name);
-                    if before != after {
-                        ui.label(before.to_string());
-                        ui.label(icons::BECOMES);
-                    }
-                    ui.label(after.to_string());
-                });
-            }
-        }
-
-        if let Some(behind) = self.behind {
-            let question = (texts().inspect_behind)(behind.reported);
-            ui.add(Label::new(RichText::new(question).color(palette.warning)).wrap());
-            if ui.add_enabled(can_ask, Button::new(texts().accept_lower_number)).clicked() {
-                accepted = Some(behind);
-            }
-        }
-
-        (synchronizes || accepted.is_some()).then_some(InspectionRequest::Synchronize { accepted })
-    }
-
-    /// Offer to synchronize all devices, and say what came of it. Returns whether
-    /// to begin.
-    fn show_round(&self, ui: &mut Ui, protection: Protection<'_>, can_ask: bool) -> bool {
-        let count = protection.keys.secured_devices().len();
-        if count == 0 || !protection.has_numbers() {
-            return false;
-        }
-        let palette = Palette::from_ui(ui);
-
-        let begins = ui.horizontal_wrapped(|ui| {
-            let all = Button::new(format!("{} {}", icons::RELOAD, (texts().inspect_synchronize_all)(count)));
-            let begins = ui.add_enabled(can_ask, all).on_hover_text(texts().inspect_synchronize_all_help).clicked();
-
-            if let Some(round) = &self.round {
-                let progress = (texts().inspect_round)(round.done, round.count);
-                ui.label(if round.is_under_way { format!("{progress} …") } else { progress });
-            }
-
-            begins
-        });
-        if let Some(round) = self.round.as_ref().filter(|round| !round.failed.is_empty()) {
-            ScrollArea::vertical().id_salt("failed devices").max_height(80.0).show(ui, |ui| {
-                for (device, reason) in &round.failed {
-                    let text = format!("{}: {reason}", protection.names.individual(*device));
-                    ui.add(Label::new(RichText::new(text).color(palette.warning)).wrap());
-                }
-            });
-        }
-
-        begins.inner
-    }
-
     /// Say how it goes. Returns whether to end it.
-    fn show_state(&self, ui: &mut Ui, is_connected: bool) -> bool {
+    fn show_state(&mut self, ui: &mut Ui, is_connected: bool) -> bool {
         let palette = Palette::from_ui(ui);
+
+        // The rows of the devices say how it went for each of them.
+        if let Some(round) = self.round.as_ref().filter(|_| is_connected || self.is_asking()) {
+            let progress = (texts().inspect_round)(round.done, round.count);
+            ui.weak(if round.is_under_way { format!("{progress} …") } else { progress });
+
+            return self.is_asking() && ui.button(format!("{} {}", icons::STOP, texts().inspect_stop)).clicked();
+        }
+
         let (text, colour) = match &self.state {
             _ if !is_connected && !self.is_asking() => (texts().inspect_not_connected.to_owned(), palette.warning),
+            InspectionState::UnderWay if self.is_searching => (texts().searching.to_owned(), palette.text_weak),
             InspectionState::UnderWay => (texts().inspect_under_way.to_owned(), palette.text_weak),
             InspectionState::Done => (texts().inspect_done.to_owned(), palette.text_weak),
             InspectionState::Stopped => (texts().inspect_stopped.to_owned(), palette.text_weak),
@@ -521,6 +557,12 @@ impl DevicePage {
         };
 
         ui.add(Label::new(RichText::new(text).color(colour)).wrap());
+
+        // Whatever was asked, this is where it can be put right.
+        let is_behind = self.asked.is_some_and(|asked| self.asked == self.device && self.secured.is_behind(asked));
+        if is_behind && self.tab != Tab::Security && ui.button(texts().security_open).clicked() {
+            self.tab = Tab::Security;
+        }
 
         self.is_asking() && ui.button(format!("{} {}", icons::STOP, texts().inspect_stop)).clicked()
     }
@@ -539,7 +581,7 @@ impl DevicePage {
     fn show_overview_bar(&mut self, ui: &mut Ui, can_ask: bool) -> Option<InspectionRequest> {
         let mut request = None;
 
-        if ui.add_enabled(can_ask, Button::new(texts().send_read)).clicked() {
+        if ui.add_enabled(can_ask, Button::new(format!("{} {}", icons::READ, texts().send_read))).clicked() {
             request = Some(InspectionRequest::Overview);
         }
 
@@ -547,14 +589,14 @@ impl DevicePage {
         let is_on =
             self.about_device(pid::device::PROGMODE).is_some_and(|mode| mode.last().is_some_and(|it| it & 1 != 0));
         let name = if is_on { texts().inspect_programming_mode_off } else { texts().inspect_programming_mode_on };
-        if ui.add_enabled(can_ask, Button::new(name)).clicked() {
+        if ui.add_enabled(can_ask, Button::new(format!("{} {name}", icons::PROGRAMMING_MODE))).clicked() {
             request = Some(InspectionRequest::SetProgrammingMode(!is_on));
         }
 
         if ui.add_enabled(can_ask, Button::new(format!("{} {}", icons::RESTART, texts().restart_device))).clicked() {
             request = Some(InspectionRequest::Restart);
         }
-        let reset = Button::new(format!("{} …", texts().inspect_reset)).selected(self.reset.is_some());
+        let reset = Button::new(format!("{} {} …", icons::RESET, texts().inspect_reset)).selected(self.reset.is_some());
         if ui.add_enabled(self.device.is_some(), reset).clicked() {
             self.reset = match self.reset {
                 Some(_) => None,
@@ -609,7 +651,12 @@ impl DevicePage {
             text_field(ui, texts().inspect_channel, "reset channel", channel, "0", NUMBER_WIDTH);
 
             let channel = channel.trim().parse::<u8>().ok();
-            let is_sent = ui.add_enabled(can_ask && channel.is_some(), Button::new(texts().inspect_reset)).clicked();
+            let is_sent = ui
+                .add_enabled(
+                    can_ask && channel.is_some(),
+                    Button::new(format!("{} {}", icons::RESET, texts().inspect_reset)),
+                )
+                .clicked();
 
             channel.filter(|_| is_sent)
         });
@@ -659,7 +706,7 @@ impl DevicePage {
             let data = if text.trim().is_empty() { Some(Vec::new()) } else { read_octets(text).ok() };
 
             for (name, is_read) in [(texts().inspect_read_state, true), (texts().inspect_call, false)] {
-                if ui.add_enabled(can_ask && data.is_some(), Button::new(name)).clicked()
+                if ui.add_enabled(can_ask && data.is_some(), Button::new(format!("{} {name}", icons::CALL))).clicked()
                     && let Some(data) = data.clone()
                 {
                     request = Some(InspectionRequest::CallFunction { object, property: id, data, is_read });
@@ -671,14 +718,16 @@ impl DevicePage {
         let property = property.filter(|property| !property.is_function() && property.value != Reading::Withheld);
         let to_read = self.to_read();
         let name = if self.selection.is_empty() { texts().inspect_read_all } else { texts().send_read };
-        let read = ui.add_enabled(can_ask && !to_read.is_empty(), Button::new(name));
+        let read = ui.add_enabled(can_ask && !to_read.is_empty(), Button::new(format!("{} {name}", icons::READ)));
         if read.on_hover_text(texts().inspect_read_help).clicked() {
             request = Some(InspectionRequest::ReadProperties(to_read));
         }
 
         let change =
             property.zip(self.value.as_deref()).and_then(|(property, text)| Change::new(property, text).ok()?);
-        if ui.add_enabled(can_ask && change.is_some(), Button::new(texts().send_write)).clicked()
+        if ui
+            .add_enabled(can_ask && change.is_some(), Button::new(format!("{} {}", icons::WRITE, texts().send_write)))
+            .clicked()
             && let Some(Change { start, count, new, .. }) = change
         {
             request = Some(InspectionRequest::WriteProperty { object, property: id, start, count, data: new });
@@ -960,7 +1009,8 @@ impl DevicePage {
         let area = start.zip(length).map(|(address, length)| Area { service, address, length });
         let area = area.filter(|area| area.length <= MOST_OCTETS && last.is_some_and(|last| last < service.end()));
 
-        let read = ui.add_enabled(can_ask && area.is_some(), Button::new(texts().send_read));
+        let read =
+            ui.add_enabled(can_ask && area.is_some(), Button::new(format!("{} {}", icons::READ, texts().send_read)));
         if read.on_disabled_hover_text(texts().inspect_no_area).clicked()
             && let Some(area) = area
         {
@@ -988,8 +1038,16 @@ impl DevicePage {
         }
 
         let has_edits = !self.edits.is_empty();
-        let writes = ui.add_enabled(can_ask && has_edits, Button::new(texts().send_write)).clicked();
-        if ui.add_enabled(has_edits && !self.is_asking(), Button::new(texts().inspect_discard)).clicked() {
+        let writes = ui
+            .add_enabled(can_ask && has_edits, Button::new(format!("{} {}", icons::WRITE, texts().send_write)))
+            .clicked();
+        if ui
+            .add_enabled(
+                has_edits && !self.is_asking(),
+                Button::new(format!("{} {}", icons::UNDO, texts().inspect_discard)),
+            )
+            .clicked()
+        {
             self.edits.clear();
             self.is_low = false;
         }

@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zweidraehte_client::{BusDeviceManagement, IndividualAddress, KnxBus};
 use zweidraehte_download::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement};
-use zweidraehte_inspect::{Inspector, MemoryService, ScanEnd, Snapshot};
+use zweidraehte_inspect::{Findings, Inspector, MemoryService, ScanEnd, Snapshot};
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use super::sequences::ProjectSequences;
@@ -136,13 +136,16 @@ pub struct InspectedDevice {
     pub credential: Credential,
 }
 
-/// What became of the last request to a device, and all that is known of it.
+/// What became of the last request to a device or [search](super::Capture::search),
+/// and all that is known from it.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct Inspection {
     pub state: InspectionState,
     /// `None` until the device was connected to for the first time.
     pub snapshot: Option<Snapshot>,
+    /// The devices that searches found. `None` for a request to a device.
+    pub findings: Option<Findings>,
     /// What a function property returned, with the return code in front.
     pub answer: Option<Vec<u8>>,
     /// How long the device takes to restart, as it says itself.
@@ -196,6 +199,11 @@ impl Shared {
             Inspection { state: InspectionState::UnderWay, snapshot: known, ..Inspection::default() };
     }
 
+    pub(super) fn begin_search(&self, known: Findings) {
+        self.begin(None);
+        lock(&self.inspection).findings = Some(known);
+    }
+
     pub(super) fn stop(&self) {
         self.is_stopping.store(true, Ordering::Relaxed);
     }
@@ -209,16 +217,13 @@ impl Shared {
         }
     }
 
-    fn show(&self, snapshot: &Snapshot) {
-        lock(&self.inspection).snapshot = Some(snapshot.clone());
-    }
-
-    /// Whether to go on, asked after each step. Shows what there is now and then.
-    fn follow(
+    /// Whether to go on, asked after each step. Lets `show` put in what there is
+    /// now and then.
+    pub(super) fn follow(
         &self,
-        snapshot: &Snapshot,
         shown: &mut Instant,
         progress: &mpsc::UnboundedSender<()>,
+        show: impl FnOnce(&mut Inspection),
     ) -> ControlFlow<()> {
         if self.is_stopping.load(Ordering::Relaxed) {
             return ControlFlow::Break(());
@@ -226,12 +231,54 @@ impl Shared {
 
         if shown.elapsed() >= SHOW_INTERVAL {
             *shown = Instant::now();
-            self.show(snapshot);
+            show(&mut lock(&self.inspection));
             // The receiver outlives this.
             let _ = progress.send(());
         }
 
         ControlFlow::Continue(())
+    }
+
+    /// The same for what changes seldom: shows it whenever `present` is another
+    /// than `last`, and then at once.
+    pub(super) fn follow_changes<T: Clone + PartialEq>(
+        &self,
+        last: &mut Option<T>,
+        present: &T,
+        progress: &mpsc::UnboundedSender<()>,
+        show: impl FnOnce(&mut Inspection),
+    ) -> ControlFlow<()> {
+        if self.is_stopping.load(Ordering::Relaxed) {
+            return ControlFlow::Break(());
+        }
+
+        if last.as_ref() != Some(present) {
+            *last = Some(present.clone());
+            show(&mut lock(&self.inspection));
+            // The receiver outlives this.
+            let _ = progress.send(());
+        }
+
+        ControlFlow::Continue(())
+    }
+
+    /// Say how it ended, together with what `show` puts in.
+    pub(super) fn finish(&self, outcome: AccessResult<ScanEnd>, show: impl FnOnce(&mut Inspection)) {
+        let mut inspection = lock(&self.inspection);
+
+        show(&mut inspection);
+        inspection.state = match outcome {
+            Ok(ScanEnd::Complete) => InspectionState::Done,
+            Ok(ScanEnd::Stopped) => InspectionState::Stopped,
+            Ok(ScanEnd::Lost(error)) | Err(error) => {
+                if let AccessErrorKind::SequenceNumberBehind { serial, reported } = error.kind {
+                    inspection.behind = Some(SequenceBehind { serial, reported });
+                }
+
+                InspectionState::Failed(error.message)
+            }
+            Ok(other) => InspectionState::Failed(format!("{other:?}")),
+        };
     }
 }
 
@@ -269,19 +316,7 @@ pub(super) async fn perform<D: DeviceManagement>(
 ) {
     let outcome = fulfil(device, job, shared, sequences, progress).await;
 
-    let mut inspection = lock(&shared.inspection);
-    inspection.state = match outcome {
-        Ok(ScanEnd::Complete) => InspectionState::Done,
-        Ok(ScanEnd::Stopped) => InspectionState::Stopped,
-        Ok(ScanEnd::Lost(error)) | Err(error) => {
-            if let AccessErrorKind::SequenceNumberBehind { serial, reported } = error.kind {
-                inspection.behind = Some(SequenceBehind { serial, reported });
-            }
-
-            InspectionState::Failed(error.message)
-        }
-        Ok(other) => InspectionState::Failed(format!("{other:?}")),
-    };
+    shared.finish(outcome, |_| {});
 }
 
 async fn fulfil<D: DeviceManagement>(
@@ -318,7 +353,9 @@ async fn fulfil<D: DeviceManagement>(
     let mut snapshot = known.unwrap_or_else(|| Snapshot::new(mask_version));
 
     let mut shown = Instant::now();
-    let follow = |snapshot: &Snapshot| shared.follow(snapshot, &mut shown, progress);
+    let follow = |snapshot: &Snapshot| {
+        shared.follow(&mut shown, progress, |inspection| inspection.snapshot = Some(snapshot.clone()))
+    };
 
     let end = match request {
         InspectionRequest::Synchronize { .. } => {
@@ -374,7 +411,7 @@ async fn fulfil<D: DeviceManagement>(
     };
 
     // Also after a failure: what was read before it is still true.
-    shared.show(&snapshot);
+    lock(&shared.inspection).snapshot = Some(snapshot);
     if let Err(error) = inspector.close().await {
         log::debug!("The device did not confirm the end of the connection: {error}");
     }

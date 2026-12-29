@@ -1547,8 +1547,28 @@ fn ask_for(harness: &mut Harness<'_, App>, address: &str) {
     harness.run_steps(3);
 }
 
+/// The button with `name`. One with an icon in front counts if there is none
+/// without.
+fn button<'h>(harness: &'h Harness<'_, App>, name: &'h str) -> egui_kittest::Node<'h> {
+    if let Some(button) = harness.query_by_role_and_label(Role::Button, name) {
+        return button;
+    }
+
+    let is_icon = |letter: char| ('\u{E000}'..='\u{F8FF}').contains(&letter) || letter == ' ';
+    let has_name = |label: String| label.trim_start_matches(is_icon) == name;
+    let mut buttons = harness.query_all_by_role(Role::Button);
+    let found = buttons.find(|button| button.accesskit_node().label().is_some_and(has_name));
+
+    found.unwrap_or_else(|| panic!("there is no button {name}"))
+}
+
 fn press_button(harness: &mut Harness<'_, App>, name: &str) {
-    harness.get_by_role_and_label(Role::Button, name).click();
+    button(harness, name).click();
+    harness.run_steps(3);
+}
+
+fn press_tab(harness: &mut Harness<'_, App>, name: &str) {
+    harness.get_by_role_and_label(Role::Tab, name).click();
     harness.run_steps(3);
 }
 
@@ -1929,7 +1949,7 @@ fn type_value(harness: &mut Harness<'_, App>, text: &str) {
 }
 
 fn is_disabled(harness: &Harness<'_, App>, button: &str) -> bool {
-    harness.get_by_role_and_label(Role::Button, button).accesskit_node().is_disabled()
+    self::button(harness, button).accesskit_node().is_disabled()
 }
 
 #[test]
@@ -2117,7 +2137,7 @@ fn read_octets(harness: &mut Harness<'_, App>, start: &str, end: &str) {
 #[test]
 fn octets_of_the_memory_are_typed_over_and_only_those_are_written() {
     let mut harness = device_page();
-    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.get_by_role_and_label(Role::Tab, "Memory").click();
     harness.run_steps(3);
     read_octets(&mut harness, "4000", "402F");
     let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::ListItem, text);
@@ -2169,7 +2189,7 @@ fn octets_of_the_memory_are_typed_over_and_only_those_are_written() {
 #[test]
 fn octets_that_the_device_does_not_give_are_dashes_and_cannot_be_changed() {
     let mut harness = device_page();
-    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.get_by_role_and_label(Role::Tab, "Memory").click();
     harness.run_steps(3);
     read_octets(&mut harness, "3FFA", "4009");
     let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::ListItem, text);
@@ -2184,11 +2204,11 @@ fn octets_that_the_device_does_not_give_are_dashes_and_cannot_be_changed() {
 
 #[test]
 fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
-    let synchronize = format!("{} Synchronize sequence numbers", icons::RELOAD);
+    let synchronize = format!("{} Synchronize selected", icons::RELOAD);
 
     // Nothing is known of this one's keys, so it has no numbers.
     let harness = device_page();
-    assert!(harness.query_by_label(&synchronize).is_none());
+    assert!(harness.query_by_role_and_label(Role::Tab, "Security").is_none());
 
     // A keyring file has a key, and nowhere to keep numbers.
     let directory = tempfile::tempdir().expect("a temporary directory can be made");
@@ -2198,6 +2218,7 @@ fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
     enter(&mut harness, "Device address", "1.1.100");
     harness.get_by_label_contains("take the sequence numbers of a project");
+    press_tab(&mut harness, "Security");
     assert!(harness.get_by_role_and_label(Role::Button, &synchronize).accesskit_node().is_disabled());
 
     let (project, mut harness) = monitor_with_keys();
@@ -2207,11 +2228,18 @@ fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
-    enter(&mut harness, "Device address", "1.1.100");
+    press_tab(&mut harness, "Security");
+    assert!(
+        harness.get_by_role_and_label(Role::Button, &synchronize).accesskit_node().is_disabled(),
+        "none is selected"
+    );
+
+    // The row enters its device, whose key is chosen with that.
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
     press_button(&mut harness, &synchronize);
     wait_for_device(&mut harness);
-    harness.get_by_label("Our next number:");
-    harness.get_by_label(&next_number(&project).to_string());
+    assert_eq!(device_rows(&harness, Role::Row, &format!("{} synchronized", next_number(&project))), 1);
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Actuator"), 1);
 }
 
 /// A write to a device is not for everybody, and nothing asks a device without
@@ -2264,9 +2292,61 @@ const SYSTEM_B: &str = r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData
     </MaskVersions></MasterData></KNX>"#;
 
 #[test]
+fn devices_are_searched_by_address_programming_mode_and_serial_number() {
+    let (_project, mut harness) = house_with_masks();
+    look_into_actuator(&mut harness);
+    press_tab(&mut harness, "Search");
+    let rows = |harness: &Harness<'_, App>, text: &str| device_rows(harness, Role::Row, text);
+
+    // The line is that of the device that was open.
+    press_button(&mut harness, &format!("{} Scan addresses", icons::SEARCH));
+    wait_for_device(&mut harness);
+    harness.get_by_label("256 of 256 addresses asked");
+    assert_eq!(rows(&harness, "1.1.5 07B0"), 1);
+    assert_eq!(rows(&harness, "1.1.100 Actuator 0705"), 1);
+    assert_eq!(rows(&harness, "1.1.101 answers, but does not give its mask"), 1);
+    assert_eq!(rows(&harness, "1.1.9 Hall button does not answer"), 1);
+
+    // This one goes on, and shows what it has.
+    press_button(&mut harness, "In programming mode");
+    wait_until(&mut harness, |harness| rows(harness, "15.15.255") == 2);
+    assert_eq!(rows(&harness, "15.15.255 00FA09090901 in programming mode, several"), 1);
+    harness.get_by_label("Searching …");
+    assert!(is_disabled(&harness, "Scan addresses"));
+    press_button(&mut harness, "End request");
+    wait_until(&mut harness, |harness| harness.query_by_label("Stopped").is_some());
+
+    enter(&mut harness, "Serial number", "00FA01020305");
+    press_button(&mut harness, "Find");
+    wait_for_device(&mut harness);
+    assert_eq!(rows(&harness, "1.1.100 Actuator 0705 00FA01020305"), 1);
+
+    // A device can be opened during a search, which ends it.
+    press_button(&mut harness, "In programming mode");
+    wait_until(&mut harness, |harness| harness.query_by_label("Searching …").is_some());
+    click_property(&mut harness, "1.1.5 07B0");
+    wait_until(&mut harness, |harness| harness.query_by_label("Searching …").is_none());
+    harness.run_steps(3);
+    let address = harness.get_by_role_and_label(Role::TextInput, "Device address");
+    assert_eq!(address.accesskit_node().value().as_deref(), Some("1.1.5"));
+    harness.get_by_label_contains("asks the device what it is");
+}
+
+#[test]
+fn a_serial_number_that_nobody_has_is_said_to_be_missing() {
+    let mut harness = device_page();
+    press_tab(&mut harness, "Search");
+    assert!(is_disabled(&harness, "Find"));
+    enter(&mut harness, "Serial number", "FFFFFFFFFFFF");
+    press_button(&mut harness, "Find");
+    wait_for_device(&mut harness);
+    harness.get_by_label("No device has the serial number FFFFFFFFFFFF.");
+}
+
+#[test]
 fn the_overview_says_what_a_device_is_and_switches_its_programming_mode() {
     let mut harness = device_page();
-    press_button(&mut harness, "Overview");
+    press_tab(&mut harness, "Overview");
     harness.get_by_label_contains("asks the device what it is");
     press_button(&mut harness, "Read");
     wait_for_device(&mut harness);
@@ -2276,16 +2356,16 @@ fn the_overview_says_what_a_device_is_and_switches_its_programming_mode() {
     assert!(harness.query_by_label("Order information").is_none(), "the device has none");
 
     press_button(&mut harness, "Programming mode on");
-    wait_until(&mut harness, |harness| harness.query_by_label("Programming mode off").is_some());
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Programming mode off").is_some());
     harness.get_by_label("On");
     press_button(&mut harness, "Programming mode off");
-    wait_until(&mut harness, |harness| harness.query_by_label("Programming mode on").is_some());
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Programming mode on").is_some());
 }
 
 #[test]
 fn a_master_reset_names_what_is_lost_before_it_is_sent() {
     let mut harness = device_page();
-    press_button(&mut harness, "Overview");
+    press_tab(&mut harness, "Overview");
     press_button(&mut harness, "Read");
     wait_for_device(&mut harness);
     press_button(&mut harness, "Master reset …");
@@ -2357,12 +2437,12 @@ fn the_tables_of_a_device_are_found_and_marked_in_its_memory() {
     let find = format!("{} Find tables", icons::SEARCH);
     // Nothing says where they are without a project.
     let mut harness = device_page();
-    press_button(&mut harness, "Memory");
+    press_tab(&mut harness, "Memory");
     assert!(is_disabled(&harness, &find));
 
     let (_project, mut harness) = house_with_masks();
     look_into_actuator(&mut harness);
-    press_button(&mut harness, "Memory");
+    press_tab(&mut harness, "Memory");
     press_button(&mut harness, &find);
     wait_for_device(&mut harness);
 
@@ -2401,7 +2481,7 @@ fn a_write_by_hand_forgets_what_a_comparison_found() {
     harness.run_steps(5);
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
     enter(&mut harness, "Device address", "1.1.100");
-    press_button(&mut harness, "Memory");
+    press_tab(&mut harness, "Memory");
     wait_until(&mut harness, |harness| harness.query_by_label_contains("Receiving").is_some());
     read_octets(&mut harness, "4000", "400F");
     assert!(harness.state_mut().session_mut().reading(&actuator).is_some(), "reading changes nothing");
@@ -2413,9 +2493,9 @@ fn a_write_by_hand_forgets_what_a_comparison_found() {
     assert!(harness.state_mut().session_mut().reading(&actuator).is_none());
 }
 
-#[test]
-fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
-    let (_project, mut harness) = monitor_with_keys();
+/// The page for a device, with two devices of the project that have a key.
+fn monitor_with_two_keys<'a>() -> (Project, Harness<'a, App>) {
+    let (project, mut harness) = monitor_with_keys();
     let editor = harness.state_mut().editor_mut();
     for (device, key) in [("actuator", "11"), ("hall_button", "22")] {
         let key_of = EditableKey::DeviceToolKey(device.parse().expect("literal is an identifier"));
@@ -2426,10 +2506,19 @@ fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
     harness.run_steps(5);
     press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
 
+    (project, harness)
+}
+
+#[test]
+fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
+    let (_project, mut harness) = monitor_with_two_keys();
+    press_tab(&mut harness, "Security");
+
     // It does not take a device that is entered.
-    press_button(&mut harness, &format!("{} Synchronize 2 secured devices", icons::RELOAD));
+    press_button(&mut harness, &format!("{} Synchronize all", icons::RELOAD));
     wait_until(&mut harness, |harness| harness.query_by_label("2 of 2 synchronized").is_some());
-    assert!(harness.query_by_label("Our next number:").is_none(), "that is for the device that is shown");
+    harness.run_steps(3);
+    assert_eq!(device_rows(&harness, Role::Row, "synchronized"), 2, "each has its result");
 }
 
 #[test]
@@ -2458,7 +2547,7 @@ fn the_page_for_a_device_can_be_drawn() {
     wait_for_device(&mut harness);
     save_picture(&mut harness, "device-by-number");
 
-    harness.get_by_role_and_label(Role::Button, "Memory").click();
+    harness.get_by_role_and_label(Role::Tab, "Memory").click();
     harness.run_steps(3);
     read_octets(&mut harness, "3FF0", "4060");
     harness.key_press(Key::ArrowDown);
@@ -2476,7 +2565,15 @@ fn the_page_for_a_device_can_be_drawn() {
     harness.get_all_by_label("Parameters").last().expect("the list is open").click();
     harness.run_steps(3);
     save_picture(&mut harness, "device-overview");
-    press_button(&mut harness, "Memory");
+    press_tab(&mut harness, "Search");
+    press_button(&mut harness, &format!("{} Scan addresses", icons::SEARCH));
+    wait_for_device(&mut harness);
+    press_button(&mut harness, "In programming mode");
+    wait_until(&mut harness, |harness| device_rows(harness, Role::Row, "15.15.255") == 2);
+    save_picture(&mut harness, "device-search");
+    press_button(&mut harness, "End request");
+    wait_until(&mut harness, |harness| harness.query_by_label("Stopped").is_some());
+    press_tab(&mut harness, "Memory");
     press_button(&mut harness, &format!("{} Find tables", icons::SEARCH));
     wait_for_device(&mut harness);
     read_octets(&mut harness, "4070", "40CF");
@@ -2485,6 +2582,14 @@ fn the_page_for_a_device_can_be_drawn() {
     }
     harness.run_steps(3);
     save_picture(&mut harness, "device-tables");
+
+    let (_project, mut harness) = monitor_with_two_keys();
+    press_tab(&mut harness, "Security");
+    press_button(&mut harness, &format!("{} Synchronize all", icons::RELOAD));
+    wait_until(&mut harness, |harness| harness.query_by_label("2 of 2 synchronized").is_some());
+    click_property(&mut harness, "1.1.100 Actuator");
+    assert!(!is_disabled(&harness, &format!("{} Synchronize selected", icons::RELOAD)));
+    save_picture(&mut harness, "device-security");
 }
 
 fn save_picture(harness: &mut Harness<'_, App>, name: &str) {
