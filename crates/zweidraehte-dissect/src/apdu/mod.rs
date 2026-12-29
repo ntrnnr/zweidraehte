@@ -7,9 +7,12 @@
 
 use zweidraehte_proto::messages::apdu::auth::{AuthorizeRequest, KeyWrite};
 use zweidraehte_proto::messages::apdu::coupler::CouplerMemoryAccess;
-use zweidraehte_proto::messages::apdu::device::{AdcRead, AdcResult, DeviceDescriptorRead, UserManufacturerInfo};
+use zweidraehte_proto::messages::apdu::device::{
+    AdcRead, AdcResult, DeviceDescriptorRead, DomainAddressSelectiveRead, UserManufacturerInfo,
+};
 use zweidraehte_proto::messages::apdu::function_property::FunctionPropertyHeader;
 use zweidraehte_proto::messages::apdu::group_value::GroupValue;
+use zweidraehte_proto::messages::apdu::link::{LinkRead, LinkResponse, LinkWrite};
 use zweidraehte_proto::messages::apdu::memory::{
     MemoryAccess, MemoryBitWrite, MemoryExtendedAccess, MemoryExtendedResult, UserMemoryAccess,
 };
@@ -18,7 +21,9 @@ use zweidraehte_proto::messages::apdu::property::{PropertyDescriptionRead, Prope
 use zweidraehte_proto::messages::apdu::property_ext::{
     FunctionPropertyExtHeader, PropertyExtDescription, PropertyExtDescriptionHeader, PropertyExtValueHeader,
 };
-use zweidraehte_proto::messages::apdu::system_network_parameter::SystemNetworkParameterRead;
+use zweidraehte_proto::messages::apdu::system_network_parameter::{
+    SystemNetworkParameterRead, SystemNetworkParameterWrite,
+};
 use zweidraehte_proto::messages::knx::{ApciCode, decode_apci_code, offsets};
 use zweidraehte_proto::properties::PropertyDescriptionResponse;
 
@@ -42,6 +47,7 @@ mod access;
 mod address;
 mod device;
 mod function_property;
+mod group_links;
 mod group_value;
 mod memory;
 mod network_parameter;
@@ -120,6 +126,7 @@ impl Apdu {
             Code::DomainAddressSerialNumberRead => self.add::<SerialNumber>(scope),
             Code::DomainAddressSerialNumberResponse => self.add::<DomainAddressOfSerial>(scope),
             Code::DomainAddressSerialNumberWrite => self.add::<NewDomainAddressOfSerial>(scope),
+            Code::DomainAddressSelectiveRead => self.add::<DomainAddressSelectiveRead>(scope),
 
             Code::DeviceDescriptorRead => self.add::<DeviceDescriptorRead>(scope),
             Code::DeviceDescriptorResponse => self.add::<DeviceDescriptor<'_>>(scope),
@@ -137,7 +144,7 @@ impl Apdu {
             Code::MemoryRead => self.add::<Read<MemoryAccess<'_>>>(scope),
             Code::MemoryWrite => self.add::<Write<MemoryAccess<'_>>>(scope),
             Code::MemoryReadResponse => self.add::<Response<MemoryAccess<'_>>>(scope),
-            Code::MemoryBitWrite => self.add::<MemoryBitWrite<'_>>(scope),
+            Code::MemoryBitWrite | Code::UserMemoryBitWrite => self.add::<MemoryBitWrite<'_>>(scope),
             Code::UserMemoryRead => self.add::<Read<UserMemoryAccess<'_>>>(scope),
             Code::UserMemoryWrite => self.add::<Write<UserMemoryAccess<'_>>>(scope),
             Code::UserMemoryResponse => self.add::<Response<UserMemoryAccess<'_>>>(scope),
@@ -179,8 +186,14 @@ impl Apdu {
             // The request has the layout of the report, up to the test info.
             Code::NetworkParameterRead => self.add::<Read<NetworkParameterInfoReport>>(scope),
             Code::NetworkParameterInfoReport => self.add::<Response<NetworkParameterInfoReport>>(scope),
+            Code::NetworkParameterWrite => self.add::<Write<NetworkParameterInfoReport>>(scope),
             Code::SystemNetworkParameterRead => self.add::<Read<SystemNetworkParameterRead>>(scope),
             Code::SystemNetworkParameterResponse => self.add::<Response<SystemNetworkParameterRead>>(scope),
+            Code::SystemNetworkParameterWrite => self.add::<SystemNetworkParameterWrite>(scope),
+
+            Code::LinkRead => self.add::<LinkRead>(scope),
+            Code::LinkResponse => self.add::<LinkResponse<'_>>(scope),
+            Code::LinkWrite => self.add::<LinkWrite>(scope),
 
             Code::SecureService => self.add::<SecureService<'_>>(scope),
 
@@ -228,21 +241,15 @@ fn is_short(code: ApciCode) -> bool {
 }
 
 /// Services in 03/03/07 Table 1 that `proto` has no code for. They get their
-/// name, and their contents are shown as octets.
+/// name, and their contents are shown as octets. The table is all that the
+/// standard has about `A_RouterStatus_*`.
 fn name_without_parser(apci: u16) -> Option<&'static str> {
     Some(match apci {
-        0x1CA => "A_SystemNetworkParameter_Write",
-        0x2C4 => "A_UserMemoryBit_Write",
         0x2F8..=0x2FE => "A_UserMsg (manufacturer specific)",
         0x3CD => "A_RouterStatus_Read",
         0x3CE => "A_RouterStatus_Response",
         0x3CF => "A_RouterStatus_Write",
         0x3DF => "A_ServiceInformation_Indication",
-        0x3E3 => "A_DomainAddressSelective_Read",
-        0x3E4 => "A_NetworkParameter_Write",
-        0x3E5 => "A_Link_Read",
-        0x3E6 => "A_Link_Response",
-        0x3E7 => "A_Link_Write",
         0x3E8 => "A_GroupPropValue_Read",
         0x3E9 => "A_GroupPropValue_Response",
         0x3EA => "A_GroupPropValue_Write",

@@ -107,6 +107,12 @@ pub const SERVICES: &[(&str, &[&str])] = &[
         // The backbone key of KNX IP Secure.
         "03EE00FA12345678E000170C01000102030405060708090A0B0C0D0E0F",
     ]),
+    ("domain_address_selective", &[
+        "03E3002A1105FE",
+        "03E30100FA0000000000FA0000FFFF00",
+        // A type that is not defined.
+        "03E3020102",
+    ]),
     ("device_descriptor", &["4300", "434007B0", "43420001020304050607080910111213", "437F"]),
     ("adc", &["418401", "41C401012C"]),
     ("restart", &["4380", "43810200", "43A1000005", "43A1020000"]),
@@ -116,7 +122,7 @@ pub const SERVICES: &[(&str, &[&str])] = &[
     // Load controls of a System 7 device: start loading, and a data segment.
     ("memory_load_control", &["428B01041100000000000000000000", "428B010423000040000100FF030000"]),
     ("user_memory", &["42C0134000", "42C1124000AABB", "42C1004000", "42C2124000AABB"]),
-    ("memory_bit", &["43D0024000F0F00F01"]),
+    ("memory_bit", &["43D0024000F0F00F01", "42C4024000F0F00F01"]),
     ("memory_extended", &[
         "41FB02123456AABB",
         "41FC00123456",
@@ -179,8 +185,10 @@ pub const SERVICES: &[(&str, &[&str])] = &[
         "41D6000900104220010000",
         "41D60009001042A101",
     ]),
-    ("network_parameter", &["03DA000B4600", "03DB000B4600FF"]),
-    ("system_network_parameter", &["01C8000000B001", "01C9000000B00100FA12345678"]),
+    ("network_parameter", &["03DA000B4600", "03DB000B4600FF", "03E4000B4601"]),
+    ("system_network_parameter", &["01C8000000B001", "01C9000000B00100FA12345678", "01CA001303C0012C"]),
+    // The answers: two links, and a refusal.
+    ("group_links", &["03E50701", "03E607210A032506", "03E60700", "03E707010A03", "03E707020A03"]),
     ("secure", &[
         "03F110000000000001 0102030405 AABBCCDD",
         "03F100000000000001 008101 AABBCCDD",
@@ -190,7 +198,7 @@ pub const SERVICES: &[(&str, &[&str])] = &[
         "03F130000000000001 AABBCCDD",
     ]),
     ("transport", &["80", "81", "C6", "C7", "8000"]),
-    ("without_parser", &["01CA0000", "03E5", "03FF01"]),
+    ("without_parser", &["03CD", "03CF01", "03FF01"]),
 ];
 
 /// Whether the services are ones for groups and broadcasts.

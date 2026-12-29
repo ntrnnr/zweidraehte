@@ -206,6 +206,7 @@ create_protocol_enum!(
 
         SystemNetworkParameterRead,     0x48,   "A_SystemNetworkParameter_Read";
         SystemNetworkParameterResponse, 0x49,   "A_SystemNetworkParameter_Response";
+        SystemNetworkParameterWrite,    0x4a,   "A_SystemNetworkParameter_Write";
 
         // Extended property services (AN163). Wire bytes: 0x01C8–0x01D1.
         // Decoded via apci_raw=7 branch with & 0x7F mask, so stored codes
@@ -230,6 +231,7 @@ create_protocol_enum!(
         UserMemoryRead,             0x80,   "A_UserMemory_Read";
         UserMemoryResponse,         0x81,   "A_UserMemory_Response";
         UserMemoryWrite,            0x82,   "A_UserMemory_Write";
+        UserMemoryBitWrite,         0x84,   "A_UserMemoryBit_Write";
 
         UserManufacturerInfoRead,   0x85,   "A_UserManufacturerInfo_Read";
         UserManufacturerInfoResponse, 0x86, "A_UserManufacturerInfo_Response";
@@ -269,6 +271,14 @@ create_protocol_enum!(
         DomainAddressWrite,                     0xe0,   "A_DomainAddress_Write";
         DomainAddressRead,                      0xe1,   "A_DomainAddress_Read";
         DomainAddressResponse,                  0xe2,   "A_DomainAddress_Response";
+
+        DomainAddressSelectiveRead,             0xe3,   "A_DomainAddressSelective_Read";
+
+        NetworkParameterWrite,                  0xe4,   "A_NetworkParameter_Write";
+
+        LinkRead,                               0xe5,   "A_Link_Read";
+        LinkResponse,                           0xe6,   "A_Link_Response";
+        LinkWrite,                              0xe7,   "A_Link_Write";
 
         DomainAddressSerialNumberRead,          0xec,   "A_DomainAddressSerialNumber_Read";
         DomainAddressSerialNumberResponse,      0xed,   "A_DomainAddressSerialNumber_Response";
@@ -1884,6 +1894,11 @@ mod tests {
         assert_eq!(ApciCode::FilterTableOpen.wire10_base(), 0x3C0);
         assert_eq!(ApciCode::RouterMemoryWrite.wire10_base(), 0x3CA);
         assert_eq!(ApciCode::KeyWrite.wire10_base(), 0x3D3);
+        assert_eq!(ApciCode::SystemNetworkParameterWrite.wire10_base(), 0x1CA);
+        assert_eq!(ApciCode::UserMemoryBitWrite.wire10_base(), 0x2C4);
+        assert_eq!(ApciCode::DomainAddressSelectiveRead.wire10_base(), 0x3E3);
+        assert_eq!(ApciCode::NetworkParameterWrite.wire10_base(), 0x3E4);
+        assert_eq!(ApciCode::LinkWrite.wire10_base(), 0x3E7);
         assert_eq!(ApciCode::SecureService.wire10_base(), 0x3F1);
 
         assert_eq!(ApciCode::from_wire10(0x200), ApciCode::MemoryRead);
@@ -1918,6 +1933,7 @@ mod tests {
             ApciCode::Restart,
             ApciCode::SystemNetworkParameterRead,
             ApciCode::SystemNetworkParameterResponse,
+            ApciCode::SystemNetworkParameterWrite,
             ApciCode::PropertyExtValueRead,
             ApciCode::PropertyExtValueResponse,
             ApciCode::PropertyExtValueWriteCon,
@@ -1936,6 +1952,7 @@ mod tests {
             ApciCode::UserMemoryRead,
             ApciCode::UserMemoryResponse,
             ApciCode::UserMemoryWrite,
+            ApciCode::UserMemoryBitWrite,
             ApciCode::UserManufacturerInfoRead,
             ApciCode::UserManufacturerInfoResponse,
             ApciCode::FunctionPropertyCommand,
@@ -1958,6 +1975,11 @@ mod tests {
             ApciCode::PropertyValueWrite,
             ApciCode::PropertyDescriptionRead,
             ApciCode::PropertyDescriptionResponse,
+            ApciCode::DomainAddressSelectiveRead,
+            ApciCode::NetworkParameterWrite,
+            ApciCode::LinkRead,
+            ApciCode::LinkResponse,
+            ApciCode::LinkWrite,
             ApciCode::NetworkParameterInfoReport,
             ApciCode::IndividualAddressSerialNumberRead,
             ApciCode::IndividualAddressSerialNumberResponse,

@@ -3,12 +3,14 @@
 
 use zweidraehte_proto::address::IndividualAddress;
 use zweidraehte_proto::messages::apdu::device::{
-    DomainAddressSerialNumberResponse, DomainAddressSerialNumberWrite, IndividualAddressSerialNumberRead,
-    IndividualAddressSerialNumberResponse, IndividualAddressSerialNumberWrite, IndividualAddressWrite, IpDomainAddress,
+    DomainAddressSelectiveRead, DomainAddressSerialNumberResponse, DomainAddressSerialNumberWrite,
+    IndividualAddressSerialNumberRead, IndividualAddressSerialNumberResponse, IndividualAddressSerialNumberWrite,
+    IndividualAddressWrite, IpDomainAddress,
 };
 use zweidraehte_proto::messages::knx::offsets;
 
 use crate::dissect::{Dissect, Service};
+use crate::finding::FindingKind;
 use crate::scope::Scope;
 
 // ================================================================================
@@ -164,5 +166,39 @@ impl Service<'_> for NewDomainAddressOfSerial {
         let domain_address = DomainAddressSerialNumberWrite::domain_address(message);
 
         Some(Self { is_secure: domain_address.len() == IpDomainAddress::SECURE_LENGTH })
+    }
+}
+
+impl Dissect for DomainAddressSelectiveRead {
+    fn dissect(&self, scope: &mut Scope<'_>) {
+        const KEY: &str = "address.selection";
+        const LABEL: &str = "Type";
+
+        match *self {
+            Self::PowerLine { domain_address, start_address, range } => {
+                scope.named(KEY, LABEL, 8, Self::POWER_LINE, "PL110");
+                scope.hex("address.domain_low", "Domain address, low octet", 8, domain_address);
+                scope.individual("address.start", "Start address", start_address);
+                scope.number("address.range", "Range", 8, range);
+            }
+            Self::Rf { first, last } => {
+                scope.named(KEY, LABEL, 8, Self::RF, "RF");
+                scope.octets("address.domain_first", "First domain address", first.len());
+                scope.octets("address.domain_last", "Last domain address", last.len());
+                scope.reserved(8);
+            }
+            Self::Undefined { selection_type } => {
+                scope.number(KEY, LABEL, 8, selection_type);
+                scope.finding_here(FindingKind::UndefinedValue);
+                scope.octets("undissected", "Octets", scope.remaining().len());
+            }
+            _ => scope.undissected(FindingKind::NotUnderstood),
+        }
+    }
+}
+
+impl Service<'_> for DomainAddressSelectiveRead {
+    fn parse(message: &[u8]) -> Option<Self> {
+        Self::parse(message)
     }
 }

@@ -187,6 +187,21 @@ impl PropertyDescriptionResponse {
         })
     }
 
+    /// Write a response, as the inverse of [`parse`](Self::parse).
+    pub fn write(buf: &mut [u8], description: &properties::PropertyDescriptionResponse) {
+        let [elements_high, elements_low] = (description.max_elements & 0x0FFF).to_be_bytes();
+
+        buf[offsets::MSG_APCI + 2..Self::MSG_LEN].copy_from_slice(&[
+            description.object_idx as u8,
+            description.prop_id as u8,
+            description.prop_idx as u8,
+            if description.writeable { 0x80 } else { 0x00 } | description.pdt & 0x3F,
+            elements_high,
+            elements_low,
+            description.read_level << 4 | description.write_level & 0x0F,
+        ]);
+    }
+
     /// Encode a negative APCI-stripped response payload.
     pub const fn encode_error_payload(object_idx: u8, prop_id: u16, prop_idx: u8) -> [u8; Self::PAYLOAD_LEN] {
         [object_idx, prop_id as u8, prop_idx, 0, 0, 0, 0]
@@ -217,6 +232,11 @@ mod tests {
         assert_eq!((description.read_level, description.write_level), (3, 2));
 
         assert!(PropertyDescriptionResponse::parse(&buf[..buf.len() - 1]).is_none());
+
+        // Written again, they are 0.
+        let mut written = [0xFFu8; PropertyDescriptionResponse::MSG_LEN];
+        PropertyDescriptionResponse::write(&mut written, &description);
+        assert_eq!(written[offsets::MSG_APCI + 2..], [1, 23, 4, 0x84, 0x00, 0xFE, 0x32]);
     }
 
     #[test]

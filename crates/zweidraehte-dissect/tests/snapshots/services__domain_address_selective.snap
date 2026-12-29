@@ -1,0 +1,38 @@
+---
+source: crates/zweidraehte-dissect/tests/services.rs
+expression: shown
+---
+== A_DomainAddressSelective_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSelective_Read [9-15]
+  .... ..11 1110 0011 APCI: A_DomainAddressSelective_Read (0x3E3) [9-10]
+  Type: PL110 (0) [11]
+  Domain address, low octet: 0x2A [12]
+  Start address: 1.1.5 [13-14]
+  Range: 254 [15]
+
+== A_DomainAddressSelective_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSelective_Read [9-24]
+  .... ..11 1110 0011 APCI: A_DomainAddressSelective_Read (0x3E3) [9-10]
+  Type: RF (1) [11]
+  First domain address: 00 FA 00 00 00 00 [12-17]
+  Last domain address: 00 FA 00 00 FF FF [18-23]
+  Reserved: 0x00 [24]
+
+== A_DomainAddressSelective_Read ==
+Transport layer: T_Data_Group [9]
+  0... .... Type: Data (0) [9]
+  .0.. .... Numbering: Unnumbered (0) [9]
+  ..00 00.. Reserved: 0x0 [9]
+Application layer: A_DomainAddressSelective_Read [9-13]
+  .... ..11 1110 0011 APCI: A_DomainAddressSelective_Read (0x3E3) [9-10]
+  Type: 2 [11]
+  Octets: 01 02 [12-13]
+! The value is not defined [11]

@@ -19,7 +19,7 @@
 //!
 //! - [`property`] — `A_PropertyValue_*` and `A_PropertyDescription_*`
 //! - [`function_property`] — `A_FunctionPropertyCommand`, `A_FunctionPropertyState_*`
-//! - [`memory`] — `A_Memory_*`, `A_UserMemory_*`, `A_MemoryBit_Write`
+//! - [`memory`] — `A_Memory_*`, `A_UserMemory_*`, `A_MemoryBit_Write`, `A_UserMemoryBit_Write`
 //! - [`device`] — `A_DeviceDescriptor_*`, `A_IndividualAddress*`, `A_ADC_*`
 //! - [`auth`] — `A_Authorize_*`, `A_Key_*`
 //! - [`property_ext`] — `A_PropertyExtValue_*` (AN163 extended interface object addressing)
@@ -27,8 +27,9 @@
 //! - [`secure`] — Secure APDU (S-A_Data) frame parser and builder
 //! - [`group_value`] — `A_GroupValue_Read`, `A_GroupValue_Write`, `A_GroupValue_Response`
 //! - [`go_diagnostics`] — `PID_OPERATION_MODE` and `PID_GO_DIAGNOSTICS` function-property bodies
-//! - [`system_network_parameter`] — `A_SystemNetworkParameter_Read/Response`
-//! - [`network_parameter`] — `A_NetworkParameter_InfoReport`
+//! - [`system_network_parameter`] — `A_SystemNetworkParameter_*`
+//! - [`network_parameter`] — `A_NetworkParameter_*`
+//! - [`link`] — `A_Link_*`
 //! - [`coupler`] — legacy `A_FilterTable_*` and `A_RouterMemory_*` services
 
 pub mod auth;
@@ -38,6 +39,7 @@ pub mod function_property;
 pub mod go_diagnostics;
 pub mod group_value;
 pub mod limits;
+pub mod link;
 pub mod load_control;
 pub mod memory;
 pub mod network_parameter;

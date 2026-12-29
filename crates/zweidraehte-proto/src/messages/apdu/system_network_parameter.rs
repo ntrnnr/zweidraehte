@@ -1,4 +1,4 @@
-//! `A_SystemNetworkParameter_Read` / `Response` APDU layout.
+//! `A_SystemNetworkParameter_*` APDU layouts.
 //!
 //! Wire format (spec 03/05/02 §2.20 Figures 5–8, 03/03/07 §3.3.8 Fig 33):
 //!
@@ -14,6 +14,8 @@
 //!   +7..+N   test_info tail /    subsequent test_info octets (e.g.
 //!            test_result         random_wait_time) followed by test_result
 //! ```
+//!
+//! The write (0x01CA, 03/03/07 §3.3.9 Figure 35) has the value from +6 on.
 //!
 //! Offsets are relative to [`offsets::MSG_APCI`].
 
@@ -158,9 +160,68 @@ impl SystemNetworkParameterResponse {
     }
 }
 
+// ============================================================================
+// SystemNetworkParameter Write
+// ============================================================================
+
+/// Parsed header from `A_SystemNetworkParameter_Write`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SystemNetworkParameterWrite {
+    pub object_type: u16,
+    /// 12-bit Property Identifier.
+    pub pid: u16,
+}
+
+impl SystemNetworkParameterWrite {
+    const VALUE: usize = offsets::MSG_APCI + 6;
+
+    pub const MIN_MSG_LEN: usize = Self::VALUE;
+
+    pub const fn msg_len(value_len: usize) -> usize {
+        Self::VALUE + value_len
+    }
+
+    pub fn parse(buf: &[u8]) -> Option<Self> {
+        let &[type_high, type_low, pid_high, pid_low] = buf.get(offsets::MSG_APCI + 2..Self::VALUE)? else {
+            return None;
+        };
+
+        Some(Self {
+            object_type: u16::from_be_bytes([type_high, type_low]),
+            pid: u16::from_be_bytes([pid_high, pid_low]) >> 4,
+        })
+    }
+
+    /// Borrow the value that follows the PID.
+    pub fn value<'a>(&self, buf: &'a [u8]) -> &'a [u8] {
+        buf.get(Self::VALUE..).unwrap_or_default()
+    }
+
+    pub fn write(self, buf: &mut [u8], value: &[u8]) {
+        let base = offsets::MSG_APCI;
+        buf[base + 2..base + 4].copy_from_slice(&self.object_type.to_be_bytes());
+        // The four bits below the PID are reserved.
+        buf[base + 4..base + 6].copy_from_slice(&(self.pid << 4).to_be_bytes());
+        buf[Self::VALUE..Self::VALUE + value.len()].copy_from_slice(value);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_write_has_its_value_behind_the_pid() {
+        // The time-out of an RF device (03/05/02 §2.21.1.2).
+        let header = SystemNetworkParameterWrite { object_type: 0x0013, pid: 60 };
+        let mut buf = [0xFFu8; SystemNetworkParameterWrite::msg_len(2)];
+        header.write(&mut buf, &[0x01, 0x2C]);
+
+        assert_eq!(buf[offsets::MSG_APCI + 2..], [0x00, 0x13, 0x03, 0xC0, 0x01, 0x2C]);
+        assert_eq!(SystemNetworkParameterWrite::parse(&buf), Some(header));
+        assert_eq!(header.value(&buf), [0x01, 0x2C]);
+        assert_eq!(SystemNetworkParameterWrite::parse(&buf[..SystemNetworkParameterWrite::MIN_MSG_LEN - 1]), None);
+    }
 
     #[test]
     fn round_trip_read_serial_by_prog_mode() {

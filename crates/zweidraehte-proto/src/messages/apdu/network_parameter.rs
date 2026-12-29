@@ -1,4 +1,4 @@
-//! `A_NetworkParameter_InfoReport` APDU layout.
+//! `A_NetworkParameter_*` APDU layouts, all with that of the report.
 //!
 //! Wire format (spec 03/03/07 §3.2.8, Figure 18):
 //!
@@ -103,6 +103,28 @@ impl NetworkParameterRead {
     /// Write the request.
     pub fn write(buf: &mut [u8], object_type: u16, property_id: u8, test_info: &[u8]) {
         NetworkParameterInfoReport::write(buf, object_type, property_id, test_info);
+    }
+}
+
+// ============================================================================
+// NetworkParameter Write
+// ============================================================================
+
+/// `A_NetworkParameter_Write` (APCI 0x3E4, 03/03/07 §3.2.7 Figure 17): the
+/// layout of the report up to the PID, followed by the value.
+///
+/// [`NetworkParameterInfoReport`] parses it, with the value as its payload.
+pub struct NetworkParameterWrite;
+
+impl NetworkParameterWrite {
+    /// Total message length for a given value size.
+    pub const fn msg_len(value_len: usize) -> usize {
+        NetworkParameterInfoReport::msg_len(value_len)
+    }
+
+    /// Write the request.
+    pub fn write(buf: &mut [u8], object_type: u16, property_id: u8, value: &[u8]) {
+        NetworkParameterInfoReport::write(buf, object_type, property_id, value);
     }
 }
 

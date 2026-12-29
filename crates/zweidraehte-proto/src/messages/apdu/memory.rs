@@ -1,4 +1,5 @@
-//! Memory service APDUs (`A_Memory_*`, `A_UserMemory_*`, `A_MemoryBit_Write`).
+//! Memory service APDUs (`A_Memory_*`, `A_UserMemory_*`, `A_MemoryBit_Write`,
+//! `A_UserMemoryBit_Write`).
 //!
 //! Memory services use "short" APCIs where the data count shares bits with the
 //! APCI code in byte 1. The write functions preserve the APCI high bits while
@@ -288,12 +289,13 @@ impl UserMemoryResponse {
 // MemoryBitWrite
 // ============================================================================
 
-/// Parsed fields from `A_MemoryBit_Write`.
+/// Parsed fields from `A_MemoryBit_Write` or `A_UserMemoryBit_Write`, which
+/// differ in their APCI only (03/03/07 §3.5.6.4 Figure 83).
 ///
 /// ## Wire format
 ///
 /// ```text
-/// APDU[0-1]: APCI (escaped, 0x1D0)
+/// APDU[0-1]: APCI (0x3D0 or 0x2C4)
 /// APDU[2]:   Count (low 4 bits, 1-5)
 /// APDU[3-4]: Address (16-bit, big-endian)
 /// APDU[5..5+count]:         AND masks
@@ -326,6 +328,18 @@ impl<'a> MemoryBitWrite<'a> {
             return None;
         }
         Some(Self { count, address, and_masks: &buf[masks_start..and_end], xor_masks: &buf[and_end..xor_end] })
+    }
+
+    /// Write the request. Both masks have one octet for each octet of memory.
+    pub fn write(buf: &mut [u8], address: u16, and_masks: &[u8], xor_masks: &[u8]) {
+        debug_assert_eq!(and_masks.len(), xor_masks.len());
+
+        let masks_start = offsets::MSG_APCI + 5;
+        let and_end = masks_start + and_masks.len();
+        buf[offsets::MSG_APCI + 2] = and_masks.len() as u8 & 0x0F;
+        buf[offsets::MSG_APCI + 3..masks_start].copy_from_slice(&address.to_be_bytes());
+        buf[masks_start..and_end].copy_from_slice(and_masks);
+        buf[and_end..and_end + xor_masks.len()].copy_from_slice(xor_masks);
     }
 
     /// Whether count is in the legal range (1-5).
@@ -495,6 +509,16 @@ mod tests {
     }
 
     // ---- MemoryBitWrite ----
+
+    #[test]
+    fn memory_bit_write_round_trips() {
+        let mut buf = [0u8; MemoryBitWrite::expected_msg_len(2)];
+        MemoryBitWrite::write(&mut buf, 0x0060, &[0xFF, 0x0F], &[0x01, 0x02]);
+
+        let write = MemoryBitWrite::parse(&buf).expect("the request is complete");
+        assert_eq!((write.count, write.address), (2, 0x0060));
+        assert_eq!((write.and_masks, write.xor_masks), (&[0xFF, 0x0F][..], &[0x01, 0x02][..]));
+    }
 
     #[test]
     fn memory_bit_write_parse() {

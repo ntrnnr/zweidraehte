@@ -178,6 +178,11 @@ impl IndividualAddressSerialNumberResponse {
         buf[offsets::MSG_APCI + 2..offsets::MSG_APCI + 8].copy_from_slice(serial);
     }
 
+    /// Write the domain address, which stays 0 on TP1.
+    pub fn write_domain_address(buf: &mut [u8], domain_address: [u8; 2]) {
+        buf[offsets::MSG_APCI + 8..offsets::MSG_APCI + 10].copy_from_slice(&domain_address);
+    }
+
     /// Extract the serial number (6 bytes) from a received response (client
     /// side). The responding device's individual address is the frame's
     /// source address, not part of this payload.
@@ -563,6 +568,91 @@ impl DomainAddressResponse {
 }
 
 // ============================================================================
+// DomainAddressSelective (Read)
+// ============================================================================
+
+/// The devices that `A_DomainAddressSelective_Read` is for (03/03/07 §3.3.5).
+/// They answer with `A_DomainAddress_Response`.
+///
+/// The application layer leaves the data open. 03/05/02 §2.14 fills them in:
+/// the first octet is a type, and the others depend on it.
+///
+/// ```text
+///   Type 00h (Figure 1)            Type 01h (Figure 3)
+///   +2       type                  +2         type
+///   +3       domain_address        +3..+8     domain_address_start
+///   +4..+5   start_address         +9..+14    domain_address_end
+///   +6       range                 +15        reserved
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DomainAddressSelectiveRead {
+    /// Devices on PL110 in a domain, with an individual address from
+    /// `start_address` up to `start_address + range`.
+    PowerLine { domain_address: u8, start_address: IndividualAddress, range: u8 },
+    /// Devices on RF with a domain address from `first` up to `last`.
+    Rf { first: [u8; 6], last: [u8; 6] },
+    /// A type that the standard does not define. No device answers it.
+    Undefined { selection_type: u8 },
+}
+
+impl DomainAddressSelectiveRead {
+    pub const POWER_LINE: u8 = 0x00;
+    pub const RF: u8 = 0x01;
+
+    const DATA: usize = offsets::MSG_APCI + 2;
+
+    /// `None` if the message ends within its data.
+    pub fn parse(buf: &[u8]) -> Option<Self> {
+        let (&selection_type, data) = buf.get(Self::DATA..)?.split_first()?;
+
+        Some(match selection_type {
+            Self::POWER_LINE => {
+                let &[domain_address, ref start @ .., range] = data.first_chunk::<4>()?;
+
+                Self::PowerLine { domain_address, start_address: IndividualAddress::from_bytes(start), range }
+            }
+            Self::RF => {
+                let (addresses, _reserved) = data.first_chunk::<13>()?.split_at(12);
+                let (first, last) = addresses.split_at(6);
+
+                Self::Rf { first: first.try_into().ok()?, last: last.try_into().ok()? }
+            }
+            selection_type => Self::Undefined { selection_type },
+        })
+    }
+
+    pub const fn msg_len(self) -> usize {
+        Self::DATA
+            + match self {
+                Self::PowerLine { .. } => 5,
+                Self::Rf { .. } => 14,
+                Self::Undefined { .. } => 1,
+            }
+    }
+
+    pub fn write(self, buf: &mut [u8]) {
+        let data = &mut buf[Self::DATA..self.msg_len()];
+
+        match self {
+            Self::PowerLine { domain_address, start_address, range } => {
+                data[0] = Self::POWER_LINE;
+                data[1] = domain_address;
+                data[2..4].copy_from_slice(start_address.as_bytes());
+                data[4] = range;
+            }
+            Self::Rf { first, last } => {
+                data[0] = Self::RF;
+                data[1..7].copy_from_slice(&first);
+                data[7..13].copy_from_slice(&last);
+                data[13] = 0;
+            }
+            Self::Undefined { selection_type } => data[0] = selection_type,
+        }
+    }
+}
+
+// ============================================================================
 // ADC (Read / Response)
 // ============================================================================
 
@@ -653,6 +743,11 @@ impl UserManufacturerInfo {
 
         Some(Self { manufacturer, manufacturer_specific: [specific_0, specific_1] })
     }
+
+    pub fn write(self, buf: &mut [u8]) {
+        buf[offsets::MSG_APCI + 2] = self.manufacturer;
+        buf[offsets::MSG_APCI + 3..Self::MSG_LEN].copy_from_slice(&self.manufacturer_specific);
+    }
 }
 
 // ============================================================================
@@ -669,6 +764,33 @@ pub const APCI_ONLY_MSG_LEN: usize = offsets::MSG_APCI + 2;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_selective_read_round_trips_with_each_type() {
+        let requests: [(DomainAddressSelectiveRead, &[u8]); 3] = [
+            (
+                DomainAddressSelectiveRead::PowerLine {
+                    domain_address: 0x2A,
+                    start_address: IndividualAddress::from_bytes(&[0x11, 0x05]),
+                    range: 0xFE,
+                },
+                &[0x00, 0x2A, 0x11, 0x05, 0xFE],
+            ),
+            (DomainAddressSelectiveRead::Rf { first: [0, 1, 2, 3, 4, 5], last: [0, 1, 2, 3, 4, 9] }, &[
+                0x01, 0, 1, 2, 3, 4, 5, 0, 1, 2, 3, 4, 9, 0,
+            ]),
+            (DomainAddressSelectiveRead::Undefined { selection_type: 0x02 }, &[0x02]),
+        ];
+
+        for (request, data) in requests {
+            let mut buf = vec![0xFF; request.msg_len()];
+            request.write(&mut buf);
+
+            assert_eq!(&buf[offsets::MSG_APCI + 2..], data);
+            assert_eq!(DomainAddressSelectiveRead::parse(&buf), Some(request));
+            assert_eq!(DomainAddressSelectiveRead::parse(&buf[..buf.len() - 1]), None);
+        }
+    }
 
     #[test]
     fn device_descriptor_read_parse() {

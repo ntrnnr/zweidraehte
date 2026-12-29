@@ -612,6 +612,26 @@ impl PropertyExtDescription {
             write_level: buf[base + 16] & 0x0F,
         })
     }
+
+    /// Write the response, as the inverse of [`parse`](Self::parse).
+    /// [`PropertyExtDescriptionResponse::write`] is for a device, which has no
+    /// datapoint type to tell.
+    pub fn write(&self, buf: &mut [u8]) {
+        let base = offsets::MSG_APCI;
+        PropertyExtDescriptionRead::write(
+            buf,
+            self.object_type,
+            self.object_instance,
+            self.prop_id,
+            self.desc_type,
+            self.prop_idx,
+        );
+        buf[base + 9..base + 11].copy_from_slice(&self.dpt_main.to_be_bytes());
+        buf[base + 11..base + 13].copy_from_slice(&self.dpt_sub.to_be_bytes());
+        buf[base + 13] = if self.writeable { 0x80 } else { 0x00 } | self.pdt & 0x3F;
+        buf[base + 14..base + 16].copy_from_slice(&self.max_elements.to_be_bytes());
+        buf[base + 16] = self.read_level << 4 | self.write_level & 0x0F;
+    }
 }
 
 /// Shared prefix writer for the Extended Description request and
@@ -632,6 +652,28 @@ mod tests {
     use super::*;
 
     use crate::messages::knx::offsets;
+
+    #[test]
+    fn a_description_round_trips() {
+        let description = PropertyExtDescription {
+            object_type: 0x0011,
+            object_instance: 0x123,
+            prop_id: 0x456,
+            desc_type: 1,
+            prop_idx: 0x789,
+            dpt_main: 9,
+            dpt_sub: 1,
+            writeable: true,
+            pdt: 0x3F,
+            max_elements: 0x1234,
+            read_level: 3,
+            write_level: 2,
+        };
+        let mut buf = [0u8; PropertyExtDescriptionResponse::MSG_LEN];
+        description.write(&mut buf);
+
+        assert_eq!(PropertyExtDescription::parse(&buf), Some(description));
+    }
 
     #[test]
     fn header_parse_roundtrip() {
