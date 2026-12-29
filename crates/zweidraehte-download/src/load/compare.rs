@@ -477,7 +477,7 @@ async fn contents<D: ToolAccess>(
     let source = Source {
         image,
         procedure: Some(procedure),
-        device: configured,
+        device: Some(configured),
         profile: &target.profile,
         style: target.session.management_style(),
         association_entry_size,

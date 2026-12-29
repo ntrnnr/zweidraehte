@@ -34,6 +34,7 @@ pub mod fixture;
 mod inspector;
 mod memory;
 mod snapshot;
+mod tables;
 
 #[cfg(test)]
 mod tests;

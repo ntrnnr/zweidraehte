@@ -27,6 +27,10 @@ pub struct Snapshot {
     /// object. They are apart from the others, whose place is their index.
     pub(crate) by_number: Vec<(u16, Property)>,
     pub memory: Memory,
+    /// Whether longer frames than those of 15 octets get to the device and back.
+    /// `None` as long as nobody tried. It is about the way to it, and not about
+    /// the device, but costs a long wait to find out.
+    pub(crate) passes_long_frames: Option<bool>,
 }
 
 /// What became of asking for a value.
@@ -99,6 +103,7 @@ impl Snapshot {
             has_all_objects: false,
             by_number: Vec::new(),
             memory: Memory::default(),
+            passes_long_frames: None,
         }
     }
 
@@ -136,6 +141,20 @@ impl Snapshot {
     pub fn forget_objects(&mut self) {
         self.objects.clear();
         self.has_all_objects = false;
+    }
+
+    /// Forget what the properties and the memory hold, but not which properties
+    /// there are.
+    pub fn forget_contents(&mut self) {
+        let listed = self.objects.iter_mut().flat_map(|object| &mut object.properties);
+
+        for property in listed.chain(self.by_number.iter_mut().map(|(_, property)| property)) {
+            // That something is a key does not change.
+            if property.value != Reading::Withheld {
+                property.value = Reading::NotRead;
+            }
+        }
+        self.memory = Memory::default();
     }
 
     pub(crate) fn property_mut(&mut self, object: u16, property_id: u16) -> Option<&mut Property> {

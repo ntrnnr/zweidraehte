@@ -8,6 +8,7 @@
 
 mod bcu;
 pub(crate) mod decode;
+pub(super) mod found;
 pub(super) mod placed;
 pub(super) mod proxy;
 mod rf_multi;

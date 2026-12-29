@@ -5,9 +5,14 @@ use std::future::Future;
 use std::ops::ControlFlow;
 use std::pin::pin;
 use std::task::{Context, Poll, Waker};
+use std::time::Duration;
 
 use zweidraehte_download::access::{AccessErrorKind, Credential};
+use zweidraehte_download::build::{RowContent, TableKind};
+use zweidraehte_download::profile::DeviceProfile;
+use zweidraehte_ets_files::MasterData;
 use zweidraehte_proto::dpt::InterfaceObjectType;
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use crate::fixture::{Assumed, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table};
 use crate::{Inspector, MemoryService, Reading, ScanEnd, Snapshot};
@@ -330,7 +335,155 @@ fn a_gap_in_the_memory_does_not_end_the_reading() {
 }
 
 #[test]
+fn a_longer_reading_takes_long_frames_where_they_get_through() {
+    // How many requests, and on how many connections.
+    let effort = |max_apdu: u16, passes: u32, length: usize| {
+        let mut device = with_memory(0x100..0x500);
+        (device.max_apdu, device.passes) = (max_apdu, passes);
+        let mut snapshot = Snapshot::new(device.descriptor);
+
+        for _ in 0..2 {
+            let end = block_on(async {
+                let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+                inspector.read_memory(&mut snapshot, MemoryService::Memory, 0x100, length, go_on).await
+            });
+            assert_eq!(end, Ok(ScanEnd::Complete));
+            let read =
+                snapshot.memory.octets(MemoryService::Memory).filter(|(at, held)| held.value() == Some(&(*at as u8)));
+            assert_eq!(read.count(), length);
+        }
+
+        (device.requests, device.connections)
+    };
+
+    assert_eq!(effort(15, u32::MAX, 0x200), (2 * 52, 2));
+    assert_eq!(effort(254, u32::MAX, 0x200), (2 * 9, 4));
+    // A coupler drops them, which is found out only once.
+    assert_eq!(effort(254, 10, 0x200), (1 + 2 * 52, 4));
+    // It is not worth to try for a few octets.
+    assert_eq!(effort(254, u32::MAX, 0x40), (2 * 7, 2));
+}
+
+#[test]
+fn the_tables_are_found_without_a_scan() {
+    let reference = |object_type, address: u8| object(object_type, vec![held(7, 20, 1, &[0, 0, 0x40, address])]);
+    let mut device = Assumed::new(0x07B0, vec![device_object(), reference(1, 0x00), reference(2, 0x20)]);
+    let associations = held(23, 20, 254, &[]);
+    device.objects[2].push(associations);
+    let mut memory = [0u8; 0x40];
+    memory[..6].copy_from_slice(&[0, 2, 0x08, 0x01, 0x08, 0x02]);
+    memory[0x20..0x26].copy_from_slice(&[0, 1, 0x00, 0x02, 0x00, 0x05]);
+    device.memory = (0x4000..).zip(memory).collect();
+    let mut snapshot = Snapshot::new(device.descriptor);
+    let profile = system_b();
+
+    let end = block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+
+        inspector.read_tables(&mut snapshot, &profile, go_on).await
+    });
+    assert_eq!(end, Ok(ScanEnd::Complete));
+
+    let found = snapshot.tables(&profile);
+    assert_eq!(found.wanted, []);
+    let kinds: Vec<_> = found.tables.iter().map(|table| (table.kind, table.range.location.start())).collect();
+    assert_eq!(kinds, [(TableKind::GroupAddresses, 0x4000), (TableKind::Associations, 0x4020)]);
+    // Four octets each, as the device says by the type of its table.
+    assert!(matches!(found.tables[1].rows[0].content, RowContent::Association { connection: 2, object: 5, .. }));
+}
+
+fn system_b() -> DeviceProfile {
+    let resource = |name: &str, space: &str, object: u8, length: u8, flavour: &str| {
+        format!(
+            r#"<Resource Name="{name}" Access="remote">
+              <Location AddressSpace="{space}" InterfaceObjectRef="{object}" PropertyID="7" StartAddress="0" />
+              <ResourceType Length="{length}" Flavour="{flavour}" />
+              <AccessRights Read="Configuration" Write="Configuration" />
+            </Resource>"#
+        )
+    };
+    let resources = [
+        resource("GroupAddressTablePtr", "SystemProperty", 1, 4, "Ptr_StandardMemory"),
+        resource("GroupAddressTable", "RelativeMemory", 1, 2, "AddressTable_SystemB"),
+        resource("GroupAssociationTablePtr", "SystemProperty", 2, 4, "Ptr_StandardMemory"),
+        resource("GroupAssociationTable", "RelativeMemory", 2, 2, "AssociationTable_SystemB"),
+    ];
+    let master: MasterData = format!(
+        r#"<KNX xmlns="http://knx.org/xml/project/23"><MasterData Id="MD-1" Version="1"><MaskVersions>
+          <MaskVersion Id="MV-07B0" MaskVersion="1968" Name="System B" ManagementModel="SystemB">
+            <HawkConfigurationData><Resources>{}</Resources></HawkConfigurationData>
+          </MaskVersion>
+        </MaskVersions></MasterData></KNX>"#,
+        resources.concat()
+    )
+    .parse()
+    .expect("literal is Master Data");
+
+    DeviceProfile::from_master_data(&master, "MV-07B0", 0, Vec::new()).expect("the mask is in it")
+}
+
+#[test]
 fn the_service_to_begin_with_can_name_the_address() {
     assert_eq!(MemoryService::for_address(0xFFFF), MemoryService::Memory);
     assert_eq!(MemoryService::for_address(0x1_0000), MemoryService::MemoryExtended);
+}
+
+// ================================================================================
+// The device as a whole
+// ================================================================================
+
+#[test]
+fn an_overview_needs_no_scan_and_lists_only_what_is_there() {
+    let mut tables = vec![device_object(), table(1), table(2)];
+    tables[0].push(held(54, 17, 1, &[0]));
+    let mut device = Assumed::new(0x07B0, tables);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        assert_eq!(inspector.read_overview(&mut snapshot, go_on).await, Ok(ScanEnd::Complete));
+
+        inspector.set_programming_mode(&mut snapshot, true).await.expect("it has one");
+    });
+
+    let value = |object, id| snapshot.property(object, id).and_then(|it| it.value.value()).map(|it| it.octets.clone());
+    assert_eq!(value(0, 11), Some(vec![0, 0xFA, 1, 2, 3, 4]));
+    assert_eq!(value(0, 54), Some(vec![1]), "it was read again");
+    assert_eq!(value(2, 5), Some(vec![1]));
+    assert!(!snapshot.is_scanned());
+    assert!(snapshot.unlisted().all(|(_, property)| property.is_described), "nobody asked for the others");
+}
+
+#[test]
+fn a_reset_makes_what_was_read_worthless_and_a_restart_does_not() {
+    let mut device = with_memory(0x100..0x104);
+    device.objects = vec![device_object()];
+    let mut snapshot = Snapshot::new(device.descriptor);
+    assert_eq!(scan(&mut device, &mut snapshot), ScanEnd::Complete);
+    assert_eq!(read_all(&mut device, &mut snapshot), ScanEnd::Complete);
+
+    let serial = |snapshot: &Snapshot| snapshot.property(0, 11).expect("it was found").value.clone();
+    let reset = |device: &mut Assumed, snapshot: &mut Snapshot, erase_code| {
+        block_on(async {
+            let mut inspector = Inspector::open(device, Credential::Plain).await.expect("the device is there");
+
+            inspector.master_reset(snapshot, erase_code, 0).await.expect("it answers")
+        })
+    };
+
+    assert_eq!(reset(&mut device, &mut snapshot, EraseCode::Confirmed), Duration::from_secs(5));
+    assert!(matches!(serial(&snapshot), Reading::Read(_)));
+
+    reset(&mut device, &mut snapshot, EraseCode::ResetParam);
+    assert_eq!(serial(&snapshot), Reading::NotRead);
+    assert!(snapshot.memory.is_empty());
+    assert!(snapshot.is_scanned());
+    assert_eq!(device.resets, [(1, 0), (5, 0)]);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        inspector.restart().await.expect("it is sent");
+    });
+    assert_eq!(device.restarts, 1);
 }

@@ -9964,6 +9964,7 @@ name = "zweidraehte-inspect"
 version = "0.1.0"
 dependencies = [
  "zweidraehte-download",
+ "zweidraehte-ets-files",
  "zweidraehte-proto",
 ]
 

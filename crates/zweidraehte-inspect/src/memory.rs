@@ -41,6 +41,17 @@ impl MemoryService {
         }
     }
 
+    /// The most octets that one request can ask for, by the bits it has for
+    /// their number.
+    pub(crate) const fn most_octets(self) -> u32 {
+        match self {
+            Self::Memory => 63,
+            Self::UserMemory => 15,
+            // What is left of the longest APDU, which has 254 octets.
+            Self::MemoryExtended => 249,
+        }
+    }
+
     /// The service to begin with for `address`: the one all devices have, as
     /// long as it can name the address.
     pub const fn for_address(address: u32) -> Self {

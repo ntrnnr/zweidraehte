@@ -11,6 +11,8 @@ pub const CONTROL: u8 = 0;
 pub const UNSIGNED_INT: u8 = 4;
 pub const GENERIC_06: u8 = 22;
 pub const GENERIC_16: u8 = 32;
+pub const UNSIGNED_CHAR: u8 = 2;
+pub const UNSIGNED_LONG: u8 = 9;
 pub const FUNCTION: u8 = 62;
 
 /// A property of the assumed device: its number, type, room and value. Without a
@@ -50,8 +52,15 @@ pub struct Assumed {
     pub answers_left: Option<usize>,
     /// The request that goes unanswered once, by its number.
     pub loses: Option<usize>,
+    /// The longest APDU it announces.
+    pub max_apdu: u16,
+    /// The most octets of its memory that get through at once.
+    pub passes: u32,
     pub requests: usize,
     pub connections: usize,
+    pub restarts: usize,
+    /// The erase code and the channel of each master reset.
+    pub resets: Vec<(u8, u8)>,
 }
 
 impl Assumed {
@@ -65,8 +74,12 @@ impl Assumed {
             knows_properties: true,
             answers_left: None,
             loses: None,
+            max_apdu: 15,
+            passes: u32::MAX,
             requests: 0,
             connections: 0,
+            restarts: 0,
+            resets: Vec::new(),
         }
     }
 
@@ -103,7 +116,9 @@ fn refused(kind: AccessErrorKind) -> AccessError {
 fn width(pdt: u8) -> usize {
     match pdt {
         CONTROL => 1,
+        UNSIGNED_CHAR => 1,
         UNSIGNED_INT => 2,
+        UNSIGNED_LONG => 4,
         generic => usize::from(generic - 16),
     }
 }
@@ -116,7 +131,7 @@ impl DeviceManagement for Assumed {
         }
         self.is_open = true;
 
-        Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: 15 })
+        Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: self.max_apdu })
     }
 
     async fn disconnect(&mut self) -> AccessResult<()> {
@@ -139,7 +154,7 @@ impl DeviceManagement for Assumed {
         count: u32,
         _extended: bool,
     ) -> AccessResult<Vec<u8>> {
-        self.request(true)?;
+        self.request(count <= self.passes)?;
 
         (address..address + count)
             .map(|at| self.memory.get(&at).copied().ok_or_else(|| refused(AccessErrorKind::ResourceUnavailable)))
@@ -254,11 +269,19 @@ impl DeviceManagement for Assumed {
     }
 
     async fn restart(&mut self) -> AccessResult<()> {
+        self.request(true)?;
+        self.restarts += 1;
+        self.is_open = false;
+
         Ok(())
     }
 
-    async fn master_reset(&mut self, _erase_code: u8, _channel: u8) -> AccessResult<u16> {
-        unreachable!("nobody asked for a reset")
+    async fn master_reset(&mut self, erase_code: u8, channel: u8) -> AccessResult<u16> {
+        self.request(true)?;
+        self.resets.push((erase_code, channel));
+        self.is_open = false;
+
+        Ok(5)
     }
 
     async fn authorize(&mut self, _key: u32) -> AccessResult<u8> {

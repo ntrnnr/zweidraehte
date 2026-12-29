@@ -13,3 +13,6 @@ test-fixtures = []
 [dependencies]
 zweidraehte-download = { version = "0.1.0", path = "../zweidraehte-download" }
 zweidraehte-proto = { version = "0.1.0", path = "../zweidraehte-proto", features = ["std"] }
+
+[dev-dependencies]
+zweidraehte-ets-files = { path = "../zweidraehte-ets-files" }

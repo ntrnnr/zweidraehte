@@ -103,7 +103,9 @@ pub(crate) struct Source<'a> {
     /// An image read from a device has none: its tables lie where the
     /// device says, not where a procedure would put them.
     pub procedure: Option<&'a Procedure>,
-    pub device: &'a Device,
+    /// `None` where no project says what device it is. Tables that only its
+    /// product places are then not found.
+    pub device: Option<&'a Device>,
     pub profile: &'a DeviceProfile,
     pub style: Option<ManagementStyle>,
     /// The width of an association row where the mask leaves it open.
@@ -239,9 +241,10 @@ impl<'a> Source<'a> {
 
         // What the product says of its tables holds for the device too,
         // unless the device places the table itself.
-        let first = self.device.applications.first()?;
+        let device = self.device?;
+        let first = device.applications.first()?;
         let dynamic = first.options.dynamic_table_management()
-            && !self.device.quirks_of(first).has(crate::Quirk::StaticGroupCommunicationTables);
+            && !device.quirks_of(first).has(crate::Quirk::StaticGroupCommunicationTables);
 
         let placed = match table {
             ResourceName::GroupAssociationTable if !dynamic => first.tables.associations.as_ref(),
@@ -344,7 +347,7 @@ impl<'a> Source<'a> {
 
     /// The octets of a table's count, the octets between the count and
     /// the first row, and the octets of a row.
-    fn layout(&self, flavour: ResourceFlavour) -> Option<(usize, usize, usize)> {
+    pub(super) fn layout(&self, flavour: ResourceFlavour) -> Option<(usize, usize, usize)> {
         use ResourceFlavour as F;
         Some(match flavour {
             F::AddressTableBcu1 | F::AddressTableBcu1Pl => (1, 0, 2),

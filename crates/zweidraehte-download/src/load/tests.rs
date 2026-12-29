@@ -8035,7 +8035,7 @@ fn the_tables_of_an_image_are_found_where_its_own_pointers_say() {
         Source {
             image,
             procedure: None,
-            device: &configured,
+            device: Some(&configured),
             profile: &profile,
             style: None,
             association_entry_size: None,

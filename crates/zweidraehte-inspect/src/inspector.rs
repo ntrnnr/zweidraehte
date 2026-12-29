@@ -1,15 +1,19 @@
 //! Asks a device, and keeps what it says in a [`Snapshot`].
 
 use std::ops::ControlFlow;
+use std::time::Duration;
 
 use zweidraehte_download::access::{
     AccessError, AccessErrorKind, AccessResult, ConnectionFacts, Credential, DeviceManagement, ObjectSelector,
     PropertyDescription,
 };
+use zweidraehte_download::profile::DeviceProfile;
 use zweidraehte_proto::dpt::InterfaceObjectType;
+use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::pid;
 
 use crate::snapshot::is_refusal;
+use crate::tables::association_table;
 use crate::{MemoryService, Object, Property, Reading, Snapshot, Value};
 
 /// The highest index a device is asked for, of objects and of properties. The
@@ -24,13 +28,30 @@ const ELEMENT_COUNT: u16 = 0x0FFF;
 /// What `A_MemoryExtended_Read` needs besides the octets of the memory. It is
 /// the most that any of the memory services needs.
 const MEMORY_HEADER: u16 = 5;
-/// Octets that one service can read, whatever the frame could carry: the least
-/// that all connections have, and the most that all services can count.
-const FEWEST_OCTETS: u16 = 10;
-const MOST_COUNTED: u16 = 63;
+/// The octets of the memory that a standard frame has room for.
+const FEWEST_OCTETS: u16 = SHORT_FRAME_APDU - MEMORY_HEADER;
 
 /// The longest APDU of a standard frame, which all devices and couplers take.
 const SHORT_FRAME_APDU: u16 = 15;
+/// From this many octets on it is worth to try longer frames. It takes another
+/// connection to the device, and a wait if they do not get through.
+const LONG_READING: usize = 128;
+
+/// What the first object, that of the device itself, says about it.
+const ABOUT_DEVICE: [u16; 10] = [
+    pid::SERIAL_NUMBER,
+    pid::MANUFACTURER_ID,
+    pid::ORDER_INFO,
+    pid::device::HARDWARE_TYPE,
+    pid::FIRMWARE_REVISION,
+    pid::VERSION,
+    pid::device::MAX_APDU_LENGTH,
+    pid::device::PROGMODE,
+    pid::device::SUBNET_ADDRESS,
+    pid::device::DEVICE_ADDRESS,
+];
+/// What the other objects say of what was loaded into them.
+const ABOUT_LOADED: [u16; 3] = [pid::LOAD_STATE_CONTROL, pid::RUN_STATE_CONTROL, pid::PROGRAM_VERSION];
 
 /// How a scan or a longer reading ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -55,14 +76,18 @@ pub struct Inspector<'d, D> {
     device: &'d mut D,
     credential: Credential,
     facts: ConnectionFacts,
+    /// The longest APDU that the interface and the device say they take.
+    offered: u16,
+    /// Whether the connection may use longer frames than standard ones.
+    is_long: bool,
 }
 
 impl<'d, D: DeviceManagement> Inspector<'d, D> {
     /// Connect to the device, and secure the connection if `credential` says so.
     pub async fn open(device: &'d mut D, credential: Credential) -> AccessResult<Self> {
-        let facts = connect(device, &credential).await?;
+        let (facts, offered) = connect(device, &credential, false).await?;
 
-        Ok(Self { device, credential, facts })
+        Ok(Self { device, credential, facts, offered, is_long: false })
     }
 
     /// What the device said when it was connected to.
@@ -80,7 +105,7 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
     async fn reconnect(&mut self) -> AccessResult<()> {
         // It fails if the connection is gone, which is why we are here.
         let _ = self.device.disconnect().await;
-        self.facts = connect(self.device, &self.credential).await?;
+        (self.facts, self.offered) = connect(self.device, &self.credential, self.is_long).await?;
 
         Ok(())
     }
@@ -230,19 +255,8 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
     /// a function.
     pub async fn find_property(&mut self, snapshot: &mut Snapshot, object: u16, property_id: u16) -> AccessResult<()> {
         if snapshot.property(object, property_id).is_none() {
-            let property = match self.device.describe_property(ObjectSelector::Index(object), property_id).await {
-                Ok(mut description) => {
-                    description.max_elements &= ELEMENT_COUNT;
-
-                    Property::new(description)
-                }
-                Err(error) => {
-                    self.recover(&error).await?;
-
-                    Property::undescribed(property_id)
-                }
-            };
-            snapshot.by_number.push((object, property));
+            let described = self.described(object, property_id).await?;
+            snapshot.by_number.push((object, described.unwrap_or_else(|| Property::undescribed(property_id))));
         }
 
         let property = snapshot.property(object, property_id).expect("it was added if it was missing");
@@ -251,6 +265,22 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         }
 
         Ok(())
+    }
+
+    /// The property as the device describes it, if it does.
+    async fn described(&mut self, object: u16, property_id: u16) -> AccessResult<Option<Property>> {
+        match self.device.describe_property(ObjectSelector::Index(object), property_id).await {
+            Ok(mut description) => {
+                description.max_elements &= ELEMENT_COUNT;
+
+                Ok(Some(Property::new(description)))
+            }
+            Err(error) => {
+                self.recover(&error).await?;
+
+                Ok(None)
+            }
+        }
     }
 
     /// Whether the property is a key. Without a scan the type of its object has
@@ -318,6 +348,105 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         }
 
         Ok(ScanEnd::Complete)
+    }
+
+    // ================================================================================
+    // The device as a whole
+    // ================================================================================
+
+    /// Read what tells which device it is and how it is doing: the few properties
+    /// that most devices have for it. It needs no scan, and finds the objects
+    /// if there was none.
+    ///
+    /// Reads them again if they were read before. `follow` is called after each
+    /// step, as for [`scan`](Self::scan).
+    ///
+    /// TODO: Devices without interface objects have some of it at fixed places
+    /// in their memory, which depends on the mask.
+    ///
+    /// # Errors
+    ///
+    /// The device is lost. What was read until then is in the snapshot.
+    pub async fn read_overview(
+        &mut self,
+        snapshot: &mut Snapshot,
+        mut follow: impl FnMut(&Snapshot) -> ControlFlow<()>,
+    ) -> AccessResult<ScanEnd> {
+        while !snapshot.has_all_objects {
+            let next = snapshot.objects.len() as u16;
+            match self.find_object(next).await? {
+                Some(object) => snapshot.objects.push(object),
+                None => snapshot.has_all_objects = true,
+            }
+            if follow(snapshot).is_break() {
+                return Ok(ScanEnd::Stopped);
+            }
+        }
+
+        for object in 0..snapshot.objects.len() as u16 {
+            let about: &[u16] = if object == 0 { &ABOUT_DEVICE } else { &ABOUT_LOADED };
+
+            for &property in about {
+                // A device that lists its properties does not have the others.
+                // One that it does not describe is not worth to be kept, as
+                // nobody asked for it.
+                match snapshot.property(object, property) {
+                    Some(known) if known.is_described => {}
+                    Some(_) => continue,
+                    None if snapshot.object(object).is_some_and(|object| object.has_all_properties) => continue,
+                    None => match self.described(object, property).await? {
+                        Some(described) => snapshot.by_number.push((object, described)),
+                        None => continue,
+                    },
+                }
+                self.read_property(snapshot, object, property).await?;
+
+                if follow(snapshot).is_break() {
+                    return Ok(ScanEnd::Stopped);
+                }
+            }
+        }
+
+        Ok(ScanEnd::Complete)
+    }
+
+    /// Switch the programming mode, as the button on the device does.
+    ///
+    /// TODO: Devices without `PID_PROGMODE` have a bit of their memory for it,
+    /// and which one is up to the mask.
+    ///
+    /// # Errors
+    ///
+    /// The device has no such property or does not take it.
+    pub async fn set_programming_mode(&mut self, snapshot: &mut Snapshot, is_on: bool) -> AccessResult<()> {
+        self.find_property(snapshot, 0, pid::device::PROGMODE).await?;
+
+        self.write_property(snapshot, 0, pid::device::PROGMODE, 1, 1, &[u8::from(is_on)]).await
+    }
+
+    /// Restart the device. It does not answer, and ends the connection.
+    pub async fn restart(&mut self) -> AccessResult<()> {
+        self.device.restart().await
+    }
+
+    /// Let the device erase what `erase_code` says and restart (03/05/02 §3.7.1.2).
+    /// Returns how long it says that this takes. `channel` is 0 for all of the
+    /// device.
+    ///
+    /// Forgets what `snapshot` has of values and memory, as they are not the same
+    /// any more. The list of the objects stays.
+    pub async fn master_reset(
+        &mut self,
+        snapshot: &mut Snapshot,
+        erase_code: EraseCode,
+        channel: u8,
+    ) -> AccessResult<Duration> {
+        let seconds = self.device.master_reset(u8::from(erase_code), channel).await?;
+        if erase_code != EraseCode::Confirmed {
+            snapshot.forget_contents();
+        }
+
+        Ok(Duration::from_secs(u64::from(seconds)))
     }
 
     async fn value_or_reason(
@@ -442,10 +571,17 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         let (space, is_extended) = service.space();
         let mut at = range.start;
 
+        // The couplers on the way are not known here, and one that does not pass
+        // on long frames says nothing: the device only seems not to answer. So
+        // it is tried, where a few more requests in short ones do not do.
+        let is_offered = self.offered > SHORT_FRAME_APDU && length > LONG_READING;
+        if is_offered && !self.is_long && snapshot.passes_long_frames != Some(false) {
+            self.is_long = true;
+            self.reconnect().await?;
+        }
         // One service for each part, so that a refusal costs as little as
         // possible.
-        let longest = self.facts.max_apdu.saturating_sub(MEMORY_HEADER).clamp(FEWEST_OCTETS, MOST_COUNTED);
-        let longest = u32::from(longest);
+        let mut longest = self.longest_part(service);
         let mut part = longest;
 
         while at < range.end {
@@ -453,6 +589,9 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
 
             match self.device.read_memory(space, at, count, is_extended).await {
                 Ok(octets) => {
+                    if count > u32::from(FEWEST_OCTETS) {
+                        snapshot.passes_long_frames = Some(true);
+                    }
                     snapshot.memory.keep(service, at, octets.into_iter().map(Reading::Read));
                     part = (part * 2).min(longest);
                 }
@@ -462,10 +601,31 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
                 // each octet.
                 Err(error) if is_refusal(&error) && count > 1 => {
                     part = count / 2;
+                    // Some devices announce long frames, and give memory in
+                    // short ones only. That is no gap to look for.
+                    if count > u32::from(FEWEST_OCTETS) && snapshot.passes_long_frames.is_none() {
+                        longest = part.max(u32::from(FEWEST_OCTETS));
+                    }
 
                     if follow(snapshot).is_break() {
                         return Ok(ScanEnd::Stopped);
                     }
+                    continue;
+                }
+                // It may be the long frame that did not get through, or that the
+                // device has no answer for although it announces such frames.
+                Err(error)
+                    if !is_refusal(&error)
+                        && count > u32::from(FEWEST_OCTETS)
+                        && snapshot.passes_long_frames.is_none() =>
+                {
+                    snapshot.passes_long_frames = Some(false);
+                    self.is_long = false;
+                    if let Err(error) = self.reconnect().await {
+                        return Ok(ScanEnd::Lost(error));
+                    }
+                    longest = self.longest_part(service);
+                    part = longest;
                     continue;
                 }
                 // Without an answer it is not asked for in parts. Each of them
@@ -486,6 +646,62 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         }
 
         Ok(ScanEnd::Complete)
+    }
+
+    fn longest_part(&self, service: MemoryService) -> u32 {
+        let room = self.facts.max_apdu.saturating_sub(MEMORY_HEADER).max(FEWEST_OCTETS);
+
+        u32::from(room).min(service.most_octets())
+    }
+
+    /// Read the group tables and what leads to them, as far as `profile`, that of
+    /// the mask, says where they are. [`Snapshot::tables`] has them afterwards.
+    ///
+    /// # Errors
+    ///
+    /// The device is lost. What was read until then is in the snapshot.
+    pub async fn read_tables(
+        &mut self,
+        snapshot: &mut Snapshot,
+        profile: &DeviceProfile,
+        mut follow: impl FnMut(&Snapshot) -> ControlFlow<()>,
+    ) -> AccessResult<ScanEnd> {
+        if let Some((object, property)) = association_table(profile)
+            && snapshot.property(object, property).is_none()
+            && let Some(described) = self.described(object, property).await?
+        {
+            snapshot.by_number.push((object, described));
+        }
+
+        // Each step leads to the next one. What was asked for before is known
+        // by then, or known not to be given.
+        let mut asked = Vec::new();
+        loop {
+            let mut wanted = snapshot.tables(profile).wanted;
+            wanted.retain(|range| !asked.contains(range));
+            if wanted.is_empty() {
+                return Ok(ScanEnd::Complete);
+            }
+
+            for range in wanted {
+                let location = range.location;
+
+                if location.space().is_property() {
+                    self.find_property(snapshot, location.object(), location.property_id()).await?;
+                    if follow(snapshot).is_break() {
+                        return Ok(ScanEnd::Stopped);
+                    }
+                } else {
+                    let service = MemoryService::for_address(location.start() + range.size);
+                    let end =
+                        self.read_memory(snapshot, service, location.start(), range.size as usize, &mut follow).await?;
+                    if end != ScanEnd::Complete {
+                        return Ok(end);
+                    }
+                }
+                asked.push(range);
+            }
+        }
     }
 
     /// Write `data` to the memory from `address` on, and read it back.
@@ -542,16 +758,21 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
     }
 }
 
-async fn connect<D: DeviceManagement>(device: &mut D, credential: &Credential) -> AccessResult<ConnectionFacts> {
+/// Returns what the connection has, and the longest APDU it could have.
+async fn connect<D: DeviceManagement>(
+    device: &mut D,
+    credential: &Credential,
+    is_long: bool,
+) -> AccessResult<(ConnectionFacts, u16)> {
     let mut facts = device.connect(false, credential).await?;
     device.synchronize().await?;
+    let offered = facts.max_apdu;
 
-    // The couplers on the way are not known here, and one that does not pass on
-    // long frames says nothing: the device would only seem not to answer.
-    // TODO: ask them, as a load does, to read long memory in less time.
-    facts.max_apdu = device.limit_apdu(SHORT_FRAME_APDU);
+    if !is_long {
+        facts.max_apdu = device.limit_apdu(SHORT_FRAME_APDU);
+    }
 
-    Ok(facts)
+    Ok((facts, offered))
 }
 
 fn unknown(object: u16, property_id: u16) -> AccessError {

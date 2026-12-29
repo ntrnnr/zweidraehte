@@ -103,7 +103,7 @@ pub fn placed_tables(input: &BuildInput<'_>, build: &Build) -> Vec<PlacedTable> 
     let source = Source {
         image,
         procedure: build.procedure.as_ref(),
-        device: input.device,
+        device: Some(input.device),
         profile: input.profile,
         style: Some(input.profile.build_management_style(input.access, first.load_style)),
         association_entry_size: input.online.association_entry_size,
@@ -133,7 +133,7 @@ pub(crate) fn group_and_filter_tables(source: &Source<'_>) -> Vec<PlacedTable> {
     tables
 }
 
-fn group_tables(source: &Source<'_>, tables: &mut Vec<PlacedTable>) {
+pub(super) fn group_tables(source: &Source<'_>, tables: &mut Vec<PlacedTable>) {
     let flavour = source.object_flavour();
     let found = |table, pointer| {
         let mut ranges = Vec::new();
