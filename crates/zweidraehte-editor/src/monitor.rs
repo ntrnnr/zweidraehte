@@ -98,6 +98,8 @@ pub struct Capture {
     records_own: Arc<AtomicBool>,
     run: Option<Run>,
     retry_pause: Duration,
+    /// Open no interface, and look as if one was.
+    stands_in: bool,
 }
 
 /// One start of the capture, with the thread that serves it.
@@ -127,6 +129,7 @@ impl Capture {
             records_own: Arc::new(AtomicBool::new(true)),
             run: None,
             retry_pause: RETRY_PAUSE,
+            stands_in: false,
         }
     }
 
@@ -136,6 +139,16 @@ impl Capture {
     /// A capture that runs is stopped first. The new one opens its interface
     /// only after the old one gave its own back, as both may be the same.
     pub fn start(&mut self, target: BusTarget, mode: CaptureMode, notify: impl Fn() + Send + 'static) {
+        self.run(target, mode, false, notify);
+    }
+
+    /// The same for an interface that was listened to before. One that does not
+    /// answer yet is tried again: it may have been programmed, and restart.
+    pub fn resume(&mut self, target: BusTarget, mode: CaptureMode, notify: impl Fn() + Send + 'static) {
+        self.run(target, mode, true, notify);
+    }
+
+    fn run(&mut self, target: BusTarget, mode: CaptureMode, is_known: bool, notify: impl Fn() + Send + 'static) {
         let previous = self.run.take().map(|run| {
             run.request_stop();
 
@@ -155,15 +168,21 @@ impl Capture {
             has_changed: has_changed.clone(),
             inbox: self.inbox.clone(),
             retry_pause: self.retry_pause,
+            is_known,
             notify,
         };
+        let stands_in = self.stands_in;
         let thread = std::thread::spawn(move || {
             // A thread that panicked has dropped its connection already.
             if let Some(previous) = previous {
                 let _ = previous.join();
             }
 
-            listener.run(finishing);
+            if stands_in {
+                listener.stand_in(finishing);
+            } else {
+                listener.run(finishing);
+            }
         });
 
         self.run = Some(Run { stop, state, has_changed, finished, thread });
@@ -220,6 +239,12 @@ impl Capture {
     /// What was recorded up to the last [`poll`](Self::poll).
     pub fn recording(&self) -> &Recording {
         &self.recording
+    }
+
+    /// Open no interface from now on, and look as if one was.
+    #[cfg(any(test, feature = "test-fixtures"))]
+    pub fn stand_in(&mut self) {
+        self.stands_in = true;
     }
 
     /// Record `event` as if an interface had delivered it.
@@ -300,6 +325,8 @@ struct Listener<N> {
     has_changed: Arc<AtomicBool>,
     inbox: Arc<Mutex<Recording>>,
     retry_pause: Duration,
+    /// It had a connection to this interface before.
+    is_known: bool,
     notify: N,
 }
 
@@ -318,8 +345,17 @@ impl<N: Fn()> Listener<N> {
         });
     }
 
+    /// Be connected until told to stop, without an interface.
+    fn stand_in(mut self, _finishing: Sender<()>) {
+        self.set_state(CaptureState::Receiving);
+
+        let runtime = tokio::runtime::Builder::new_current_thread().build().expect("no driver is needed");
+        let _ = runtime.block_on(self.stopped.wait_for(|stopped| *stopped));
+        self.set_state(CaptureState::Stopped);
+    }
+
     async fn listen(&mut self) -> BusResult<()> {
-        let mut had_connection = false;
+        let mut had_connection = self.is_known;
 
         while !self.is_stopped() {
             // Opening is not interrupted by a stop. Half of it would leave a

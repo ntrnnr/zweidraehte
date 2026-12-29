@@ -2,15 +2,19 @@
 //! interface or searches for one.
 
 use std::path::Path;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use zweidraehte_client::connector::{BusMedium, FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, Direction};
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::monitor::{Event, Frame, Source};
+use zweidraehte_editor::worker::{ProgrammingOperation, WorkerMessage};
 use zweidraehte_ets_files::keyring::{Keyring, KeyringDevice};
 use zweidraehte_proto::crypto::ccm;
 use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_plaintext};
 
+use super::operations::{Bus, choose, program, window_on_bus};
 use super::*;
 
 /// `A_GroupValue_Write` of `value` from 1.1.5 to 1/2/3.
@@ -924,4 +928,115 @@ fn our_own_operations_are_recorded_and_marked() {
     harness.run_steps(3);
     harness.run();
     assert_eq!(rows(&harness).len(), 1);
+}
+
+// ================================================================================
+// Together with operations
+// ================================================================================
+
+/// The open house while the monitor listens through a USB interface, and the
+/// program has just been told to program the actuator.
+fn ask_beside_the_monitor<'a>(mode: CaptureMode, interface: FoundInterface) -> (Project, Harness<'a, App>, Bus) {
+    let (project, bus) = (plain_house(), Bus::default());
+    let mut harness = window_on_bus(&project, &bus);
+    harness.state_mut().monitor_mut().listen_to(interface, mode);
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+    harness.run_steps(3);
+
+    click_row(&mut harness, "1.1.100 Actuator", Modifiers::NONE);
+    choose(&mut harness, "Program address and application");
+
+    (project, harness, bus)
+}
+
+#[test]
+#[ignore = "needs a graphics adapter; run with --ignored"]
+fn the_question_about_the_monitor_draws_in_both_languages() {
+    let Some(directory) = std::env::var_os("ZWEIDRAEHTE_UI_PICTURES").map(PathBuf::from) else { return };
+
+    let (_project, mut harness, _bus) = ask_beside_the_monitor(CaptureMode::Telegrams, stick());
+    for (language, name) in [(Language::English, "english"), (Language::German, "german")] {
+        set_language(language);
+        harness.run_steps(3);
+        let picture = harness.render().expect("the adapter draws");
+        picture.save(directory.join(format!("monitor-pause-{name}.png"))).expect("the directory can be written to");
+    }
+
+    harness.get_by_label(texts().monitor_pause).click();
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(5);
+    let picture = harness.render().expect("the adapter draws");
+    picture.save(directory.join("monitor-paused.png")).expect("the directory can be written to");
+}
+
+fn stick() -> FoundInterface {
+    FoundInterface::new("Stick", InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: "1".into() })
+}
+
+fn wait_until(harness: &mut Harness<'_, App>, is_reached: impl Fn(&mut Harness<'_, App>) -> bool) {
+    let end = Instant::now() + Duration::from_secs(10);
+
+    while !is_reached(harness) {
+        assert!(Instant::now() < end, "it does not come to that");
+        thread::sleep(Duration::from_millis(5));
+        harness.step();
+    }
+}
+
+#[test]
+fn an_operation_takes_the_interface_from_the_monitor_and_gives_it_back() {
+    let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::Telegrams, stick());
+    harness.get_by_label_contains("The monitor listens through Stick");
+    assert!(bus.requests().is_empty(), "it asks first");
+
+    harness.get_by_label("Pause monitor").click();
+    wait_until(&mut harness, |_| !bus.requests().is_empty());
+    assert_eq!(bus.requests(), [program("actuator", ProgrammingOperation::All)]);
+    assert!(!harness.state_mut().monitor_mut().is_running(), "the interface is free before the operation starts");
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Paused for an operation");
+
+    // It goes on also after a failure.
+    bus.say(WorkerMessage::Done(Err("there is no bus".into())));
+    wait_until(&mut harness, |harness| harness.state_mut().monitor_mut().is_running());
+    harness.run_steps(3);
+    assert!(harness.query_by_label_contains("Paused for an operation").is_none());
+}
+
+#[test]
+fn a_paused_monitor_that_is_stopped_stays_so() {
+    let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::BusMonitor, server("Line", false));
+    harness.get_by_label("Pause monitor").click();
+    wait_until(&mut harness, |_| !bus.requests().is_empty());
+
+    harness.get_by_role_and_label(Role::Tab, "Monitor").click();
+    harness.run_steps(3);
+    harness.get_by_label_contains("Stop").click();
+    harness.run_steps(3);
+    bus.say(WorkerMessage::Done(Err("there is no bus".into())));
+    wait_until(&mut harness, |harness| harness.state_mut().session_mut().running().is_none());
+    harness.run_steps(5);
+    assert!(!harness.state_mut().monitor_mut().is_running());
+}
+
+#[test]
+fn the_monitor_goes_on_where_another_interface_does_or_the_user_gives_up() {
+    // Whoever watches with one interface programs with another.
+    let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::BusMonitor, server("Line", false));
+    harness.get_by_label("Do not pause").click();
+    harness.run_steps(3);
+    assert_eq!(bus.requests().len(), 1);
+    assert!(harness.state_mut().monitor_mut().is_running());
+
+    let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::Telegrams, stick());
+    harness.get_by_label("Cancel").click();
+    harness.run_steps(3);
+    assert!(bus.requests().is_empty() && harness.state_mut().monitor_mut().is_running());
+
+    // A server has more tunnels than that of the monitor.
+    let (_project, mut harness, bus) = ask_beside_the_monitor(CaptureMode::Telegrams, server("Line", false));
+    assert_eq!(bus.requests().len(), 1);
+    assert!(harness.state_mut().monitor_mut().is_running());
 }

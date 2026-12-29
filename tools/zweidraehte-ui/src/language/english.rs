@@ -136,6 +136,16 @@ pub const TEXTS: Texts = Texts {
     last_value: "Last value",
     monitor_own: "Own operations",
     monitor_own_help: "Also record what this program exchanges with devices, such as while programming. An interface does not pass that on to others, except in bus monitor mode",
+    monitor_in_the_way: "The monitor uses an interface",
+    monitor_occupies: |name| {
+        format!(
+            "The monitor listens through {name}. Meanwhile it may not be possible to use that interface for anything else. A paused monitor goes on by itself when the operations are done."
+        )
+    },
+    monitor_pause: "Pause monitor",
+    monitor_is_leaving: "The operations start once the monitor has left its interface.",
+    monitor_leave: "Do not pause",
+    monitor_paused: "Paused for an operation",
     monitor_stopped: "Stopped",
     monitor_connecting: "Connecting",
     monitor_receiving: "Receiving",

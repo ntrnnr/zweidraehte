@@ -138,6 +138,16 @@ pub const TEXTS: Texts = Texts {
     last_value: "Letzter Wert",
     monitor_own: "Eigene Vorgänge",
     monitor_own_help: "Auch aufzeichnen, was dieses Programm mit Geräten austauscht, etwa beim Programmieren. Außer im Busmonitor gibt eine Schnittstelle das nicht an andere weiter",
+    monitor_in_the_way: "Der Monitor benutzt eine Schnittstelle",
+    monitor_occupies: |name| {
+        format!(
+            "Der Monitor hört über {name} mit. Währenddessen lässt sich diese Schnittstelle möglicherweise für nichts anderes benutzen. Ein unterbrochener Monitor läuft von selbst weiter, sobald die Vorgänge beendet sind."
+        )
+    },
+    monitor_pause: "Monitor unterbrechen",
+    monitor_is_leaving: "Die Vorgänge starten, sobald der Monitor seine Schnittstelle freigegeben hat.",
+    monitor_leave: "Nicht unterbrechen",
+    monitor_paused: "Für einen Vorgang unterbrochen",
     monitor_stopped: "Angehalten",
     monitor_connecting: "Verbindung wird aufgebaut",
     monitor_receiving: "Empfang läuft",

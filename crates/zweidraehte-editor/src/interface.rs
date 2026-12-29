@@ -50,6 +50,26 @@ pub enum InterfaceSelection {
 }
 
 impl InterfaceSelection {
+    /// Whether an operation may want to open `found`. One that is chosen when
+    /// the operation starts may be any.
+    pub fn may_use(&self, found: &FoundInterface) -> bool {
+        let is_server =
+            |server: SocketAddrV4| matches!(&found.access, InterfaceAccess::Ip { control, .. } if *control == server);
+
+        match self {
+            Self::Automatic => true,
+            Self::Pinned(pinned) => pinned.is(found),
+            Self::Fixed(BusTarget::Ip(server)) => is_server(*server),
+            Self::Fixed(BusTarget::IpSecureTunnel(target)) => is_server(target.server),
+            Self::Fixed(BusTarget::IpDeviceManagement(target)) => is_server(target.server()),
+            // Which one that is shows only once it is opened.
+            Self::Fixed(BusTarget::Usb(_)) => matches!(found.access, InterfaceAccess::Usb { .. }),
+            Self::Fixed(_) | Self::Routing(_) => false,
+        }
+    }
+}
+
+impl InterfaceSelection {
     /// The selection in the operator's words.
     pub fn label(&self) -> String {
         match self {

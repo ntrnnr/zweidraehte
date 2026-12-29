@@ -15,6 +15,7 @@ use eframe::egui::{
     Ui, UiBuilder, Vec2, WidgetInfo, accesskit, pos2, vec2,
 };
 use rfd::AsyncFileDialog;
+use zweidraehte_client::FoundInterface;
 use zweidraehte_editor::keys::EditableKey;
 use zweidraehte_editor::worker::OperationRequest;
 use zweidraehte_editor::{DeviceLoad, OperationId, OperationPoll, ProjectEditor, Session, StatusPoll, error_message};
@@ -23,10 +24,10 @@ use zweidraehte_project::{AuthoredProject, NetId, ProjectDeviceId, SegmentRef};
 use crate::adding::AddForm;
 use crate::catalog::{import_report, unreadable_report};
 use crate::certificates::{CertificateForm, IMAGE_FILES, device_of};
-use crate::connection::Interfaces;
+use crate::connection::{Interfaces, name_of};
 use crate::contents::{self, Content, Entry, Tab, by_address, linked_nets, segments};
 use crate::details::default_line;
-use crate::dialog::{Question, Reason, ask};
+use crate::dialog::{self, Choice, Heading, Question, Reason, ask};
 use crate::drag::{self, Dropped};
 use crate::expert::{self, PlanView, ShowOctets};
 use crate::files::FilePicker;
@@ -350,6 +351,20 @@ enum Dialog {
         wanted: NeedsKeys,
         question: Question,
     },
+    /// The operations may need the interface that the monitor has.
+    PauseMonitor {
+        requests: Vec<OperationRequest>,
+        interface: String,
+    },
+}
+
+/// What to do about the monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MonitorAnswer {
+    Pause,
+    /// There is another interface for the operation, as the user knows.
+    Leave,
+    Cancel,
 }
 
 /// What saves the project, and with that makes the keys it lacks.
@@ -429,6 +444,10 @@ pub struct Workspace {
     /// The language of the texts in the panes.
     shown_language: Language,
     shown_expert_mode: bool,
+    /// The interface that the monitor lets nobody else use.
+    monitored: Option<FoundInterface>,
+    /// What starts once the monitor has given its interface back.
+    held: Option<Vec<OperationRequest>>,
     /// What status and plans were asked for last, and at which revision.
     planned: Option<(u64, BTreeSet<ProjectDeviceId>)>,
     panes: BTreeMap<PaneId, Pane>,
@@ -513,6 +532,8 @@ impl Workspace {
             edited_at: 0.0,
             shown_language: language(),
             shown_expert_mode: expert_mode(),
+            monitored: None,
+            held: None,
             planned: None,
             session,
             next_pane: panes.len(),
@@ -1318,6 +1339,32 @@ impl Workspace {
                 (None, wanted) => self.dialog = Some(Dialog::ReplaceKeys { wanted, question }),
             },
 
+            Some(Dialog::PauseMonitor { requests, interface }) => {
+                let heading = Heading {
+                    id: "monitor",
+                    icon: icons::MONITOR.glyph,
+                    title: texts().monitor_in_the_way,
+                    width: dialog::WIDTH,
+                };
+                let choices = [
+                    Choice::new(texts().monitor_pause, MonitorAnswer::Pause),
+                    Choice::new(texts().monitor_leave, MonitorAnswer::Leave),
+                ];
+                let answer = dialog::show(ui, &heading, &choices, MonitorAnswer::Cancel, |ui| {
+                    ui.add(Label::new((texts().monitor_occupies)(&interface)).wrap());
+                });
+
+                match answer {
+                    Some(MonitorAnswer::Pause) => {
+                        self.held = Some(requests);
+                        self.message = Some(Message::Notice(texts().monitor_is_leaving.into()));
+                    }
+                    Some(MonitorAnswer::Leave) => self.begin(requests),
+                    Some(MonitorAnswer::Cancel) => {}
+                    None => self.dialog = Some(Dialog::PauseMonitor { requests, interface }),
+                }
+            }
+
             None => {}
         }
     }
@@ -1350,6 +1397,41 @@ impl Workspace {
     }
 
     fn enqueue_with_new_keys(&mut self, requests: Vec<OperationRequest>) {
+        if let Some(held) = &mut self.held {
+            held.extend(requests);
+            return;
+        }
+
+        let monitored = self.monitored.as_ref().filter(|found| self.session.settings().interface.may_use(found));
+
+        match monitored {
+            Some(found) => self.dialog = Some(Dialog::PauseMonitor { requests, interface: name_of(found) }),
+            None => self.begin(requests),
+        }
+    }
+
+    /// Agree with `monitor` on who has the interface. This is called with every
+    /// frame, whether the project is in front or not.
+    pub fn share_interface(&mut self, monitor: &mut Monitor, context: &Context) {
+        self.monitored = monitor.occupied().cloned();
+        let Some(requests) = self.held.take() else { return };
+
+        monitor.pause();
+        if monitor.is_running() {
+            // It has to be left properly first, which takes a moment.
+            self.held = Some(requests);
+            context.request_repaint_after(OPERATION_POLL);
+        } else {
+            self.begin(requests);
+        }
+    }
+
+    /// Whether the monitor has to leave the interface alone.
+    pub fn needs_interface(&self) -> bool {
+        self.held.is_some() || self.has_running_operation()
+    }
+
+    fn begin(&mut self, requests: Vec<OperationRequest>) {
         self.message = None;
 
         // An operation works on the project as it is on disk, so it is saved

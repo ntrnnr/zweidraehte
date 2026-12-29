@@ -392,3 +392,22 @@ fn a_request_is_recorded_once_and_only_if_that_is_wanted() {
     exchange();
     assert!(!capture.poll());
 }
+
+/// An interface that was just programmed restarts, and refuses until it is
+/// ready.
+#[test]
+fn a_capture_that_goes_on_waits_for_its_interface() {
+    let refuse = || Answer::Refuse(ConnectionStatus::NoMoreConnections);
+    let (target, serving) = serve(vec![refuse(), refuse(), Answer::Stay(vec![TELEGRAM.to_vec()])]);
+
+    let mut capture = capture(10);
+    let (notify, notified) = channel();
+    capture.resume(target, CaptureMode::Telegrams, move || {
+        let _ = notify.send(());
+    });
+
+    poll_until(&mut capture, &notified, |capture| capture.recording().len() == 2);
+    assert_eq!(described(&capture), ["connected, Telegrams", "frame 29"]);
+    drop(capture);
+    serving.join().expect("the server ran");
+}

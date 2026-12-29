@@ -71,6 +71,8 @@ pub struct Monitor {
     names: Names,
     keys: MonitorKeys,
     capture: Capture,
+    /// It was stopped for an operation, and goes on after that.
+    is_paused: bool,
     openings: Openings,
     last_values: LastValues,
     /// Whether every telegram was tried with the keys there are now, and its
@@ -176,6 +178,15 @@ impl Monitor {
         events.into_iter().for_each(|event| self.capture.record(event));
     }
 
+    /// Look as if `interface` was listened to in `mode`.
+    #[cfg(test)]
+    pub fn listen_to(&mut self, interface: FoundInterface, mode: CaptureMode) {
+        self.capture.stand_in();
+        self.interface = Some(interface);
+        self.mode = Some(mode);
+        self.start(&Context::default());
+    }
+
     #[cfg(test)]
     pub fn limit(&mut self, limit: usize) {
         self.capture = Capture::with_limit(limit);
@@ -201,7 +212,45 @@ impl Monitor {
         self.mode.unwrap_or(CaptureMode::Telegrams)
     }
 
+    // ================================================================================
+    // Making room for operations
+    // ================================================================================
+
+    /// The interface that nobody else can use meanwhile: a USB interface has
+    /// one user, one in bus monitor mode may give no other service (03/08/04
+    /// §2.2.4), and a server may have a single tunnel.
+    pub fn occupied(&self) -> Option<&FoundInterface> {
+        let interface = self.interface.as_ref().filter(|_| self.capture.state().is_running())?;
+        let is_usb = matches!(interface.access, InterfaceAccess::Usb { .. });
+        let has_one_tunnel = interface.tunnels.is_some_and(|tunnels| tunnels.total == 1);
+
+        (is_usb || self.mode() == CaptureMode::BusMonitor || has_one_tunnel).then_some(interface)
+    }
+
+    /// Give the interface back until [`resume`](Self::resume). One that is
+    /// being stopped by the user already does not go on afterwards.
+    pub fn pause(&mut self) {
+        if self.is_running() && !matches!(self.capture.state(), CaptureState::Stopping) {
+            self.capture.stop();
+            self.is_paused = true;
+        }
+    }
+
+    /// Go on where the monitor was paused, and not where the user stopped it.
+    pub fn resume(&mut self, context: &Context) {
+        if std::mem::take(&mut self.is_paused) {
+            self.listen(context, true);
+        }
+    }
+
+    // TODO: Ask also when the monitor is started while an operation runs that
+    // may need the same interface.
     fn start(&mut self, context: &Context) {
+        self.listen(context, false);
+    }
+
+    /// `is_known` for an interface that was listened to before.
+    fn listen(&mut self, context: &Context, is_known: bool) {
         let Some(interface) = &self.interface else { return };
 
         // Whether credentials are right shows only when they are used.
@@ -219,14 +268,20 @@ impl Monitor {
         };
 
         let (context, is_in_sight) = (context.clone(), self.is_in_sight.clone());
-        self.capture.start(target, self.mode(), move || {
+        let notify = move || {
             // The thread is in no window, so it has to name the one it means.
             if is_in_sight.load(Ordering::Relaxed) {
                 context.request_repaint_of(ViewportId::ROOT);
             } else {
                 context.request_repaint_after_for(HIDDEN_POLL, ViewportId::ROOT);
             }
-        });
+        };
+
+        if is_known {
+            self.capture.resume(target, self.mode(), notify);
+        } else {
+            self.capture.start(target, self.mode(), notify);
+        }
     }
 
     // ================================================================================
@@ -345,7 +400,7 @@ impl Monitor {
         // A narrow pane needs several lines for it.
         ui.horizontal_wrapped(|ui| {
             // What is listened to does not change under the recording.
-            let can_choose = !state.is_running();
+            let can_choose = !state.is_running() && !self.is_paused;
             ui.add_enabled_ui(can_choose, |ui| {
                 if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
                     self.interface = Some(chosen);
@@ -370,10 +425,11 @@ impl Monitor {
                 self.capture.set_records_own(records_own);
             }
 
-            if state.is_running() {
+            if !can_choose {
                 let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
                 if ui.add_enabled(!matches!(state, CaptureState::Stopping), stop).clicked() {
                     self.capture.stop();
+                    self.is_paused = false;
                 }
             } else {
                 let start = Button::new(format!("{} {}", icons::RUNNING, texts().monitor_start));
@@ -398,6 +454,7 @@ impl Monitor {
             }
 
             let state = match state {
+                _ if self.is_paused => texts().monitor_paused,
                 CaptureState::Connecting => texts().monitor_connecting,
                 CaptureState::Receiving => texts().monitor_receiving,
                 CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
@@ -442,6 +499,7 @@ impl Monitor {
                     None => return,
                 }
             }
+            CaptureState::Stopped if self.is_paused => return,
             // It may try nevertheless: some do more than the standard asks for.
             CaptureState::Stopped
                 if mode == CaptureMode::BusMonitor && self.interface.as_ref().is_some_and(is_router) =>

@@ -467,6 +467,10 @@ impl App {
         self.guard_window(&ui.ctx().clone());
         for project in &mut self.projects {
             project.poll_operations(ui.ctx());
+            project.share_interface(&mut self.monitor, ui.ctx());
+        }
+        if !self.projects.iter().any(Workspace::needs_interface) {
+            self.monitor.resume(ui.ctx());
         }
         self.show_running_question(ui);
         self.show_closing_question(ui);

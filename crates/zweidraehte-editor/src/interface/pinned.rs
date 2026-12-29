@@ -353,4 +353,23 @@ mod tests {
             assert_eq!(entered("192.0.2.9", port).check(), Err(ServerProblem::Port), "{port}");
         }
     }
+
+    /// Whether something else has to give an interface back before.
+    #[test]
+    fn a_selection_tells_which_interfaces_it_may_open() {
+        use crate::interface::InterfaceSelection;
+
+        let (chosen, other) = (server("Chosen", 9, Some(SERIAL)), server("Other", 10, None));
+        let usb = InterfaceAccess::Usb { vendor_id: 0x147B, product_id: 0x5120, path: "1".into() };
+        let usb = FoundInterface::new("Stick", usb);
+        let may_use = |selection: InterfaceSelection| [&chosen, &other, &usb].map(|found| selection.may_use(found));
+
+        assert_eq!(may_use(InterfaceSelection::Automatic), [true; 3]);
+        let pinned = PinnedInterface::of(&chosen).expect("a server can be kept");
+        assert_eq!(may_use(InterfaceSelection::Pinned(pinned)), [true, false, false]);
+        let target = other.target().expect("it has tunnels");
+        assert_eq!(may_use(InterfaceSelection::Fixed(target)), [false, true, false]);
+        let target = usb.target().expect("it is an interface");
+        assert_eq!(may_use(InterfaceSelection::Fixed(target)), [false, false, true]);
+    }
 }
