@@ -6,6 +6,13 @@
 //! 03/06/03 §4.1.4.3.3). It says how much time was between two frames, and not
 //! what time it was. So the times of arrival tell the latter, and the counter
 //! the former.
+//!
+//! The short timestamp (04h) is left out on purpose. The length of its tick
+//! would have to be measured, as an interface cannot say it, and it starts again
+//! after 2^16 ticks, which can be half a second. Two interfaces that send it on
+//! TP1 were compared with the arrival: the delays differ by some 3 ms at
+//! most, once it is considered that one interface counts at the start of a frame
+//! and the other at its end. That is not worth a guess.
 
 use std::time::{Duration, SystemTime};
 
