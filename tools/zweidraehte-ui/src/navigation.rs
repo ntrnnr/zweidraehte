@@ -7,6 +7,7 @@ use zweidraehte_proto::address::IndividualAddress;
 
 use crate::icons::{self, Icon};
 use crate::language::texts;
+use crate::monitor::Page;
 
 /// The ways to look at a project. Each arranges it as a tree of its own.
 ///
@@ -22,11 +23,31 @@ pub enum View {
     Catalog,
     /// The traffic on the bus. It is no part of the project, and has no tree.
     Monitor,
+    /// What the monitor has beside the telegrams, see [`Page`].
+    Page(Page),
 }
 
 impl View {
-    pub const ALL: [Self; 6] =
-        [Self::Buildings, Self::Topology, Self::GroupAddresses, Self::Trades, Self::Catalog, Self::Monitor];
+    pub const ALL: [Self; 8] = [
+        Self::Buildings,
+        Self::Topology,
+        Self::GroupAddresses,
+        Self::Trades,
+        Self::Catalog,
+        Self::Monitor,
+        Self::Page(Page::Device),
+        Self::Page(Page::Keyring),
+    ];
+
+    /// Whether it is about the bus, and has nothing of the project in a tree.
+    pub const fn is_of_monitor(self) -> bool {
+        matches!(self, Self::Monitor | Self::Page(_))
+    }
+
+    /// Whether to offer it, wherever it may be open already.
+    pub fn is_offered(self) -> bool {
+        if let Self::Page(page) = self { page.is_offered() } else { true }
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -36,10 +57,11 @@ impl View {
             Self::Trades => texts().trades,
             Self::Catalog => texts().catalog,
             Self::Monitor => texts().monitor,
+            Self::Page(page) => page.look().1,
         }
     }
 
-    pub const fn icon(self) -> Icon {
+    pub fn icon(self) -> Icon {
         match self {
             Self::Buildings => icons::BUILDINGS,
             Self::Topology => icons::TOPOLOGY,
@@ -47,6 +69,7 @@ impl View {
             Self::Trades => icons::TRADE,
             Self::Catalog => icons::CATALOG,
             Self::Monitor => icons::MONITOR,
+            Self::Page(page) => page.look().0,
         }
     }
 }

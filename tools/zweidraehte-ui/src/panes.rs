@@ -10,7 +10,7 @@ use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::layout::{Direction, Divider, Layout, PaneId};
 use crate::theme::{Palette, bold_family};
-use crate::widgets::{BAR_HEIGHT, icon_button};
+use crate::widgets::{BAR_HEIGHT, bar, icon_button};
 
 /// A pane smaller than twice this cannot be split further.
 const MIN_PANE: Vec2 = vec2(300.0, 150.0);
@@ -85,6 +85,27 @@ pub fn show_pane_buttons(ui: &mut Ui, size: Vec2, has_others: bool) -> Option<Pa
     }
 
     button
+}
+
+/// The head of a pane that is no tree, right of the selector: `tabs`, and the
+/// buttons at its right edge. `size` is that of the pane.
+pub fn show_head(ui: &mut Ui, size: Vec2, has_others: bool, tabs: impl FnOnce(&mut Ui)) -> Option<PaneButton> {
+    let strip = Palette::from_ui(ui).strip;
+
+    bar(ui, strip, |ui| {
+        ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
+            let button = show_pane_buttons(ui, size, has_others);
+
+            ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
+                // A narrow pane cuts them off before the buttons.
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                tabs(ui);
+            });
+
+            button
+        })
+        .inner
+    })
 }
 
 /// The head of a tree: what it shows, and all across it the menu for the

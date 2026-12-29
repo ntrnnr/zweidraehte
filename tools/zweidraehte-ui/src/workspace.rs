@@ -36,11 +36,11 @@ use crate::icons::{self, Icon};
 use crate::key_change::{Consequences, secured_nets};
 use crate::language::{Language, language, texts};
 use crate::layout::{Direction, Layout, PaneId, SPLITTER};
-use crate::monitor::{Monitor, MonitorView};
+use crate::monitor::{Monitor, MonitorView, Page};
 use crate::navigation::{History, Item, Place, View};
 use crate::network::AddressForm;
 use crate::operations::{self, Command, CurrentAddressForm, ListAction, OperationsView};
-use crate::panes::{PaneButton, show_dividers, show_pane_buttons, show_selector, splitter, within};
+use crate::panes::{PaneButton, show_dividers, show_head, show_pane_buttons, show_selector, splitter, within};
 use crate::parameters::{ParameterAction, ParameterView};
 use crate::properties::{self, Change, Form, Properties, Request, Section, TextField, changed_by, shared_properties};
 use crate::renumber::renumbered;
@@ -500,6 +500,8 @@ pub struct Workspace {
 }
 
 const MIN_TREE_WIDTH: f32 = 120.0;
+/// What a page of the monitor gets of the height when it is opened.
+const SHARE_OF_PAGE: f32 = 0.45;
 /// The most of a pane that its tree takes.
 const TREE_SHARE: f32 = 0.45;
 
@@ -1561,18 +1563,45 @@ impl Workspace {
         self.next_pane += 1;
 
         // A view that is not on screen yet is most likely what the room is
-        // for. With all of them there, show the same place twice.
-        let is_shown = |view: &View| self.panes.values().any(|pane| pane.place.view == *view);
-        let place = View::ALL
-            .into_iter()
-            .find(|view| !is_shown(view))
-            .map_or_else(|| self.panes[&pane].place.clone(), Place::start);
+        // for, unless it is a page of the monitor. With all of them there, show
+        // the same place twice.
+        let present = &self.panes[&pane].place;
+        let mut others = View::ALL.into_iter().filter(|view| !matches!(view, View::Page(_)));
+        let place = match (others.find(|view| self.pane_with(*view).is_none()), present.view) {
+            (Some(view), _) => Place::start(view),
+            (None, View::Page(_)) => Place::start(View::Monitor),
+            (None, _) => present.clone(),
+        };
 
         let mut added = Pane::new(&self.session, place.view);
         added.go_to(&self.session, place);
 
         self.panes.insert(new, added);
         self.layout.split(pane, direction, 0.5, new);
+        self.focused = new;
+    }
+
+    fn pane_with(&self, view: View) -> Option<PaneId> {
+        self.layout.panes().into_iter().find(|pane| self.panes[pane].place.view == view)
+    }
+
+    /// Show `page` in a pane, a new one unless there is one already.
+    pub fn open_page(&mut self, page: Page) {
+        if let Some(pane) = self.pane_with(View::Page(page)) {
+            self.focused = pane;
+            return;
+        }
+
+        let new = self.next_pane;
+        self.next_pane += 1;
+        self.panes.insert(new, Pane::new(&self.session, View::Page(page)));
+
+        // Its tables need the width, and what it was opened from stays where it
+        // is. Three on top of each other would all be too low.
+        match Page::ALL.into_iter().find_map(|other| self.pane_with(View::Page(other))) {
+            Some(other) => self.layout.split(other, Direction::Beside, 0.5, new),
+            None => self.layout.put_below(new, SHARE_OF_PAGE),
+        }
         self.focused = new;
     }
 
@@ -1610,6 +1639,14 @@ impl Workspace {
     }
 
     fn move_to(&mut self, pane: PaneId, place: Place) {
+        // There is one of each page. The way back can lead to one that is open
+        // in another pane by now.
+        if let View::Page(page) = place.view
+            && self.pane_with(place.view).is_some_and(|other| other != pane)
+        {
+            return self.open_page(page);
+        }
+
         // The pane forgets what is typed in it when it leaves the place.
         self.finish_typing();
         self.focused = pane;
@@ -1639,6 +1676,10 @@ impl Workspace {
     /// Where what was visited is now, if it is still in the project. What has
     /// left a search folder is where it belongs.
     fn still_there(&self, place: Place) -> Option<Place> {
+        if !place.view.is_offered() {
+            return None;
+        }
+
         let nodes = contents::tree(&self.session, place.view);
         let found = place.item.found();
 
@@ -1690,9 +1731,13 @@ impl Workspace {
             item => item,
         };
 
-        // The monitor stays where it is, if there is another pane.
+        // The monitor stays where it is, if there is a pane for the project.
         let pane = match self.panes[&pane].place.view {
-            View::Monitor => self.layout.panes().into_iter().find(|other| *other != pane).unwrap_or(pane),
+            view if view.is_of_monitor() => {
+                let is_of_project = |other: &PaneId| !self.panes[other].place.view.is_of_monitor();
+
+                self.layout.panes().into_iter().find(is_of_project).unwrap_or(pane)
+            }
             _ => pane,
         };
 
@@ -2291,6 +2336,18 @@ impl Workspace {
     }
 
     fn show_panes(&mut self, ui: &mut Ui, interfaces: &mut Interfaces, monitor: &mut Monitor) {
+        // What is no longer offered goes, and the pane stays with something else.
+        for pane in self.layout.panes() {
+            if !self.panes[&pane].place.view.is_offered() {
+                self.move_to(pane, Place::start(View::Buildings));
+            }
+        }
+        // The monitor has the connection. Without it the first page says how it
+        // is.
+        let is_monitored = self.pane_with(View::Monitor).is_some();
+        let is_page = |pane: &PaneId| matches!(self.panes[pane].place.view, View::Page(_));
+        let with_connection = self.layout.panes().into_iter().find(is_page).filter(|_| !is_monitored);
+
         let (panes, dividers) = self.layout.arrange(ui.available_rect_before_wrap());
         let mut action = None;
 
@@ -2300,8 +2357,10 @@ impl Workspace {
                 self.focused = pane;
             }
 
-            let done = if self.panes[&pane].place.view == View::Monitor {
-                self.show_monitor(ui, pane, area, panes.len() > 1, interfaces, monitor)
+            let has_others = panes.len() > 1;
+            let done = if self.panes[&pane].place.view.is_of_monitor() {
+                let has_connection = with_connection == Some(pane);
+                self.show_monitor(ui, pane, area, (has_others, has_connection), interfaces, monitor)
             } else {
                 if let Some(shown) = self.panes.get_mut(&pane)
                     && let Some(tab) = shown.tabs.get_mut(shown.active_tab)
@@ -2309,7 +2368,7 @@ impl Workspace {
                     tab.show_values(&self.session, monitor);
                 }
 
-                self.show_pane(ui, pane, area, panes.len() > 1)
+                self.show_pane(ui, pane, area, has_others)
             };
             if let Some(done) = done {
                 action = Some((pane, done));
@@ -2317,6 +2376,14 @@ impl Workspace {
         }
 
         show_dividers(ui, &mut self.layout, &dividers);
+
+        let [device, keyring] = [Page::Device, Page::Keyring].map(|page| self.pane_with(View::Page(page)).is_some());
+        monitor.set_shown(device, keyring, ui.ctx());
+        if let Some(does) = monitor.take_keyring_use()
+            && let Some(problem) = self.pick_keyring(ui, does)
+        {
+            self.message = Some(problem);
+        }
 
         // A click beside a field ends the typing in it and does something of
         // its own as well, which may leave the place that was typed in.
@@ -2392,6 +2459,7 @@ impl Workspace {
     }
 
     fn show_pane(&mut self, ui: &mut Ui, id: PaneId, area: Rect, has_others: bool) -> Option<PaneAction> {
+        let choices = self.choices(id);
         let pane = self.panes.get_mut(&id)?;
 
         let widest = (area.width() * TREE_SHARE).max(MIN_TREE_WIDTH);
@@ -2400,7 +2468,7 @@ impl Workspace {
         let table_area = area.with_min_x(divide_x + SPLITTER);
 
         let from_tree = within(ui, ("tree", id), tree_area, |ui| {
-            let switched = show_selector(ui, pane.place.view, &View::ALL, |view| (view.icon(), view.label()));
+            let switched = show_selector(ui, pane.place.view, &choices, |view| (view.icon(), view.label()));
             let view = pane.place.view;
             let mut asked = None;
 
@@ -2430,36 +2498,62 @@ impl Workspace {
         from_tree.or(from_table)
     }
 
-    /// A pane that shows the monitor, all across it. Only its head is that of
-    /// the others.
+    /// The views that `pane` can switch to. There is one of each page.
+    fn choices(&self, pane: PaneId) -> Vec<View> {
+        let is_elsewhere =
+            |view: View| matches!(view, View::Page(_)) && self.pane_with(view).is_some_and(|other| other != pane);
+
+        View::ALL.into_iter().filter(|view| view.is_offered() && !is_elsewhere(*view)).collect()
+    }
+
+    /// A pane that shows something of the monitor, all across it. Only its head
+    /// is like that of the others. It `has_connection` if it has to say how the
+    /// connection of the monitor is.
     fn show_monitor(
         &mut self,
         ui: &mut Ui,
         id: PaneId,
         area: Rect,
-        has_others: bool,
+        (has_others, has_connection): (bool, bool),
         interfaces: &mut Interfaces,
         monitor: &mut Monitor,
     ) -> Option<PaneAction> {
+        let choices = self.choices(id);
         let pane = self.panes.get_mut(&id)?;
+        let view = pane.place.view;
 
         let widest = (area.width() * TREE_SHARE).max(MIN_TREE_WIDTH);
         let divide_x = area.left() + self.tree_width.clamp(MIN_TREE_WIDTH, widest);
         let head = area.with_max_y(area.top() + BAR_HEIGHT);
 
         let switched = within(ui, ("tree", id), head.with_max_x(divide_x), |ui| {
-            show_selector(ui, View::Monitor, &View::ALL, |view| (view.icon(), view.label()))
+            show_selector(ui, view, &choices, |view| (view.icon(), view.label()))
         });
         let from_head = within(ui, ("table", id), head.with_min_x(divide_x), |ui| {
-            show_tabs(ui, &self.session, pane, area.size(), has_others)
+            show_head(ui, area.size(), has_others, |ui| {
+                if let View::Page(page) = view {
+                    monitor.show_page_tabs(ui, page);
+                }
+            })
         });
         let found = within(ui, ("monitor", id), area.with_min_y(head.bottom()), |ui| {
             // The panes have no gaps between their rows, but this has a bar
             // that may take several lines.
             ui.spacing_mut().item_spacing.y = 4.0;
-            monitor.show(ui, &mut pane.monitor, interfaces)
+
+            let View::Page(page) = view else { return monitor.show(ui, &mut pane.monitor, interfaces) };
+            if has_connection {
+                monitor.show_short_connection(ui, interfaces);
+            }
+            monitor.show_page(ui, page);
+            None
         });
         self.mark_focused(ui, id, area, has_others);
+
+        let from_head = from_head.map(|button| match button {
+            PaneButton::Split(direction) => PaneAction::Split(direction),
+            PaneButton::Close => PaneAction::Close,
+        });
 
         switched.map(PaneAction::Switch).or(from_head).or(found.map(PaneAction::Open))
     }

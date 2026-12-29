@@ -7,7 +7,8 @@
 
 use std::collections::BTreeMap;
 
-use eframe::egui::{Align, Frame, Layout as Arrangement, Rect, Ui, vec2};
+use eframe::egui::{Rect, Ui};
+use serde::{Deserialize, Serialize};
 
 use super::{Monitor, MonitorView, Page};
 use crate::connection::Interfaces;
@@ -15,17 +16,16 @@ use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::layout::{Direction, Layout, PaneId};
 use crate::navigation::Item;
-use crate::panes::{PaneButton, show_dividers, show_pane_buttons, show_selector, within};
+use crate::panes::{PaneButton, show_dividers, show_head, show_selector, within};
 use crate::settings::expert_mode;
-use crate::theme::Palette;
-use crate::widgets::{BAR_HEIGHT, bar};
+use crate::widgets::BAR_HEIGHT;
 
 const SELECTOR_WIDTH: f32 = 160.0;
 /// What a page gets of the height. Its tables need the width, so it goes above
 /// the telegrams.
 const SHARE_OF_PAGE: f32 = 0.45;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum Content {
     Telegrams,
     Page(Page),
@@ -43,12 +43,19 @@ pub struct MonitorPanes {
     next_pane: PaneId,
 }
 
+/// Which panes there were, kept between runs. What they were showing is not, as
+/// a filter is for one recording.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Arrangement {
+    layout: Layout,
+    contents: BTreeMap<PaneId, Content>,
+}
+
 impl Content {
     fn look(self) -> (Icon, &'static str) {
         match self {
             Self::Telegrams => (icons::MONITOR, texts().monitor),
-            Self::Page(Page::Device) => (icons::DEVICE, texts().inspect),
-            Self::Page(Page::Keyring) => (icons::KEYRING, texts().keyring_pane),
+            Self::Page(page) => page.look(),
         }
     }
 }
@@ -79,9 +86,7 @@ impl MonitorPanes {
 
     /// The pages that no pane shows. A device is for the expert mode.
     fn missing_pages(&self) -> impl Iterator<Item = Page> {
-        let pages = [Page::Device, Page::Keyring].into_iter();
-
-        pages.filter(|page| self.pane_of(*page).is_none() && (*page != Page::Device || expert_mode()))
+        Page::ALL.into_iter().filter(|page| self.pane_of(*page).is_none() && page.is_offered())
     }
 
     fn add(&mut self, content: Content) -> PaneId {
@@ -99,7 +104,7 @@ impl MonitorPanes {
         }
 
         // Three on top of each other would all be too low.
-        let other = [Page::Device, Page::Keyring].into_iter().find_map(|other| self.pane_of(other));
+        let other = Page::ALL.into_iter().find_map(|other| self.pane_of(other));
         let new = self.add(Content::Page(page));
         match other {
             Some(other) => self.layout.split(other, Direction::Beside, 0.5, new),
@@ -118,14 +123,36 @@ impl MonitorPanes {
         }
     }
 
+    /// The new pane has the telegrams, which are all that there can be several
+    /// times. The selector has the rest.
     fn split(&mut self, pane: PaneId, direction: Direction) {
-        // What is not on screen yet is most likely what the room is for.
-        // The keys have a button, and are not what somebody splits a pane for.
-        let is_device_missing = self.missing_pages().any(|page| page == Page::Device);
-        let content = if is_device_missing { Content::Page(Page::Device) } else { Content::Telegrams };
+        let new = self.add(Content::Telegrams);
 
-        let new = self.add(content);
         self.layout.split(pane, direction, 0.5, new);
+    }
+
+    pub fn arrangement(&self) -> Arrangement {
+        let contents = self.panes.iter().map(|(id, pane)| (*id, pane.content)).collect();
+
+        Arrangement { layout: self.layout.clone(), contents }
+    }
+
+    /// The panes as they were in `stored`. One that makes no sense, such as from
+    /// another version, is left out.
+    pub fn from_arrangement(stored: Arrangement) -> Option<Self> {
+        let Arrangement { layout, contents } = stored;
+        let ids = layout.panes();
+        let is_once = |page| contents.values().filter(|content| **content == Content::Page(page)).count() <= 1;
+
+        let is_complete = ids.len() == contents.len() && ids.iter().all(|id| contents.contains_key(id));
+        if !is_complete || !layout.is_sound() || !Page::ALL.into_iter().all(is_once) {
+            return None;
+        }
+
+        let next = contents.keys().max()?.checked_add(1)?;
+        let panes = contents.into_iter().map(|(id, content)| (id, Pane { content, view: MonitorView::default() }));
+
+        Some(Self { layout, panes: panes.collect(), next_pane: next })
     }
 
     fn close(&mut self, pane: PaneId) {
@@ -138,12 +165,7 @@ impl MonitorPanes {
     /// Draw the bar and the panes. Returns what to go to in the project that the
     /// names are from.
     pub fn show(&mut self, ui: &mut Ui, monitor: &mut Monitor, interfaces: &mut Interfaces) -> Option<Item> {
-        if let Some(page) = monitor.show_connection(ui, interfaces) {
-            match self.pane_of(page) {
-                Some(_) => self.hide(page),
-                None => self.open(page),
-            }
-        }
+        monitor.show_connection(ui, interfaces);
         if !expert_mode() {
             self.hide(Page::Device);
         }
@@ -182,7 +204,6 @@ impl MonitorPanes {
     ) -> (Option<PaneButton>, Option<Item>) {
         let missing: Vec<_> = self.missing_pages().map(Content::Page).collect();
         let Some(pane) = self.panes.get_mut(&id) else { return (None, None) };
-        let palette = Palette::from_ui(ui);
 
         let head = area.with_max_y((area.top() + BAR_HEIGHT).min(area.bottom()));
         let divide_x = area.left() + SELECTOR_WIDTH.min(area.width() * 0.5);
@@ -194,23 +215,10 @@ impl MonitorPanes {
             show_selector(ui, pane.content, &choices, Content::look)
         });
         let button = within(ui, ("head", id), head.with_min_x(divide_x), |ui| {
-            bar(ui, palette.strip, |ui| {
-                ui.with_layout(Arrangement::right_to_left(Align::Center), |ui| {
-                    let button = show_pane_buttons(ui, area.size(), has_others);
-
-                    ui.with_layout(Arrangement::left_to_right(Align::Center), |ui| {
-                        // A narrow pane cuts them off before the buttons.
-                        ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
-                        match pane.content {
-                            Content::Telegrams => {}
-                            Content::Page(Page::Device) => monitor.show_device_tabs(ui),
-                            Content::Page(Page::Keyring) => monitor.show_keyring_tabs(ui),
-                        }
-                    });
-
-                    button
-                })
-                .inner
+            show_head(ui, area.size(), has_others, |ui| {
+                if let Content::Page(page) = pane.content {
+                    monitor.show_page_tabs(ui, page);
+                }
             })
         });
 
@@ -222,14 +230,7 @@ impl MonitorPanes {
             match pane.content {
                 Content::Telegrams => monitor.show_telegrams(ui, &mut pane.view, has_others),
                 Content::Page(page) => {
-                    Frame::new().fill(palette.surface).show(ui, |ui| {
-                        ui.set_min_size(vec2(ui.available_width(), ui.available_height()));
-                        match page {
-                            Page::Device => monitor.show_device(ui),
-                            Page::Keyring => monitor.show_keyring(ui),
-                        }
-                    });
-
+                    monitor.show_page(ui, page);
                     None
                 }
             }
@@ -240,5 +241,61 @@ impl MonitorPanes {
         }
 
         (button, item)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Default)]
+    struct Stored(BTreeMap<String, String>);
+
+    impl eframe::Storage for Stored {
+        fn get_string(&self, key: &str) -> Option<String> {
+            self.0.get(key).cloned()
+        }
+
+        fn set_string(&mut self, key: &str, value: String) {
+            self.0.insert(key.to_owned(), value);
+        }
+
+        fn remove_string(&mut self, key: &str) {
+            self.0.remove(key);
+        }
+
+        fn flush(&mut self) {}
+    }
+
+    #[test]
+    fn the_panes_are_the_same_in_the_next_run() {
+        let mut panes = MonitorPanes::default();
+        panes.open(Page::Device);
+        panes.open(Page::Keyring);
+
+        let mut storage = Stored::default();
+        eframe::set_value(&mut storage, "panes", &panes.arrangement());
+        let arrangement = eframe::get_value(&storage, "panes").expect("it was stored like that");
+        let mut restored = MonitorPanes::from_arrangement(arrangement).expect("it makes sense");
+        assert_eq!(restored.layout.panes(), panes.layout.panes());
+        assert_eq!(restored.pane_of(Page::Device), panes.pane_of(Page::Device));
+
+        // A new pane does not take the number of another.
+        restored.split(0, Direction::Beside);
+        assert_eq!(restored.panes.len(), 4);
+    }
+
+    #[test]
+    fn panes_that_make_no_sense_are_not_restored() {
+        let mut panes = MonitorPanes::default();
+        panes.open(Page::Keyring);
+
+        let mut stored = panes.arrangement();
+        stored.contents.remove(&0);
+        assert!(MonitorPanes::from_arrangement(stored).is_none(), "one shows nothing");
+
+        let mut stored = panes.arrangement();
+        stored.contents.insert(0, Content::Page(Page::Keyring));
+        assert!(MonitorPanes::from_arrangement(stored).is_none(), "there is one keyring");
     }
 }

@@ -49,7 +49,7 @@ use crate::hex::{Hex, IN_A_ROW, Owner};
 use crate::icons;
 use crate::language::texts;
 use crate::theme::{Palette, strong};
-use crate::widgets::tab_button;
+use crate::widgets::choose_tab;
 
 const ADDRESS_WIDTH: f32 = 80.0;
 /// The most that are read at once. A device gives a few hundred octets a second.
@@ -379,11 +379,7 @@ impl DevicePage {
             (Tab::Properties, icons::PROPERTY_LIST, texts().properties),
             (Tab::Memory, icons::MEMORY, texts().memory),
         ];
-        for (tab, icon, name) in tabs {
-            if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
-                self.tab = tab;
-            }
-        }
+        choose_tab(ui, &mut self.tab, &tabs);
     }
 
     /// Draw the page below its tabs. Nothing can be asked unless `is_connected`.

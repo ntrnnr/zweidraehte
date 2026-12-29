@@ -29,6 +29,7 @@ use crate::{dialog, icons, theme};
 
 const RECENT_PROJECTS: &str = "recent_projects";
 const SETTINGS: &str = "settings";
+const MONITOR_PANES: &str = "monitor_panes";
 
 const BAR_HEIGHT: f32 = 46.0;
 
@@ -111,7 +112,10 @@ impl App {
             recent: storage.and_then(|storage| get_value(storage, RECENT_PROJECTS)).unwrap_or_default(),
             interfaces: Interfaces::default(),
             monitor: Monitor::default(),
-            monitor_panes: MonitorPanes::default(),
+            monitor_panes: storage
+                .and_then(|storage| get_value(storage, MONITOR_PANES))
+                .and_then(MonitorPanes::from_arrangement)
+                .unwrap_or_default(),
             picker: FilePicker::default(),
             creation: Creation::default(),
             import: Import::default(),
@@ -140,6 +144,12 @@ impl App {
         &mut self.monitor
     }
 
+    /// Open `page` in the tab of the monitor, as what leads to it does.
+    #[cfg(test)]
+    pub fn open_monitor_page(&mut self, page: crate::monitor::Page) {
+        self.monitor_panes.open(page);
+    }
+
     #[cfg(test)]
     pub fn save_shown_telegrams(&mut self, file: &Path, format: zweidraehte_editor::monitor::CaptureFormat) {
         self.monitor.save_shown(self.monitor_panes.first_view(), file, format);
@@ -165,6 +175,7 @@ impl App {
     pub fn save(&self, storage: &mut dyn Storage) {
         set_value(storage, RECENT_PROJECTS, &self.recent);
         set_value(storage, SETTINGS, self.settings.chosen());
+        set_value(storage, MONITOR_PANES, &self.monitor_panes.arrangement());
     }
 
     // ================================================================================
@@ -499,8 +510,14 @@ impl App {
             }
         }
         if let Some(page) = self.monitor.take_wanted() {
-            self.monitor_panes.open(page);
-            self.page = Page::Monitor;
+            // It opens where it was asked for.
+            match self.page {
+                Page::Project(index) => self.projects[index].open_page(page),
+                _ => {
+                    self.monitor_panes.open(page);
+                    self.page = Page::Monitor;
+                }
+            }
         }
 
         let palette = Palette::from_ui(ui);

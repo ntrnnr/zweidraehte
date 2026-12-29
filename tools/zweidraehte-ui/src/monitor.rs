@@ -45,8 +45,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime};
 
 use eframe::egui::{
-    Align, Button, CentralPanel, Context, Frame, Label, Layout, Panel, RadioButton, RichText, Ui, ViewportId, vec2,
+    Align, Button, CentralPanel, Context, Frame, Label, Layout, Margin, Panel, RadioButton, RichText, Ui, ViewportId,
+    vec2,
 };
+use serde::{Deserialize, Serialize};
 use zweidraehte_client::connector::{FoundInterface, InterfaceAccess};
 use zweidraehte_client::{BusError, CaptureMode, GroupAddress, IndividualAddress, SecureCredentials};
 use zweidraehte_editor::monitor::{
@@ -57,7 +59,7 @@ use zweidraehte_editor::{Session, error_message};
 
 use crate::connection::{CredentialForm, Interfaces, name_of, takes_secure_tunnels};
 use crate::dialog::{self, Choice, Heading};
-use crate::icons;
+use crate::icons::{self, Icon};
 use crate::language::texts;
 use crate::navigation::Item;
 use crate::secrets::KeyringUse;
@@ -160,10 +162,26 @@ pub struct Monitor {
 }
 
 /// What the monitor shows beside the telegrams, in panes of its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Page {
     Device,
     Keyring,
+}
+
+impl Page {
+    pub const ALL: [Self; 2] = [Self::Device, Self::Keyring];
+
+    pub fn look(self) -> (Icon, &'static str) {
+        match self {
+            Self::Device => (icons::DEVICE, texts().inspect),
+            Self::Keyring => (icons::KEYRING, texts().keyring_pane),
+        }
+    }
+
+    /// Whether to offer it. A write to a device is not for everybody.
+    pub fn is_offered(self) -> bool {
+        self != Self::Device || expert_mode()
+    }
 }
 
 /// Reading and writing one group address.
@@ -678,8 +696,8 @@ impl Monitor {
         }
     }
 
-    /// Which panes there are.
-    fn set_shown(&mut self, device: bool, keyring: bool, context: &Context) {
+    /// Which pages there are on screen.
+    pub fn set_shown(&mut self, device: bool, keyring: bool, context: &Context) {
         if (device, keyring) != (self.shows_device, self.shows_keyring) {
             (self.shows_device, self.shows_keyring) = (device, keyring);
             // The keys are read for it.
@@ -687,12 +705,27 @@ impl Monitor {
         }
     }
 
-    fn show_device_tabs(&mut self, ui: &mut Ui) {
-        self.device.show_tabs(ui);
+    /// Draw the tabs of `page`, which are in the head of its pane.
+    pub fn show_page_tabs(&mut self, ui: &mut Ui, page: Page) {
+        match page {
+            Page::Device => self.device.show_tabs(ui),
+            Page::Keyring => self.keyring.show_tabs(ui),
+        }
     }
 
-    fn show_keyring_tabs(&mut self, ui: &mut Ui) {
-        self.keyring.show_tabs(ui);
+    pub fn show_page(&mut self, ui: &mut Ui, page: Page) {
+        self.was_drawn = true;
+        self.is_in_sight.store(true, Ordering::Relaxed);
+
+        let surface = Palette::from_ui(ui).surface;
+
+        Frame::new().fill(surface).show(ui, |ui| {
+            ui.set_min_size(ui.available_size());
+            match page {
+                Page::Device => self.show_device(ui),
+                Page::Keyring => self.show_keyring(ui),
+            }
+        });
     }
 
     fn can_ask_devices(&self) -> bool {
@@ -842,32 +875,45 @@ impl Monitor {
     /// Draw the monitor in a pane of a project, with what `view` shows of it.
     /// Returns what to go to in the project that the names are from.
     pub fn show(&mut self, ui: &mut Ui, view: &mut MonitorView, interfaces: &mut Interfaces) -> Option<Item> {
-        // TODO: A project has no panes for these yet.
-        match self.show_connection(ui, interfaces) {
-            Some(Page::Device) => self.is_wanted = true,
-            Some(Page::Keyring) => self.wants_keyring = true,
-            None => {}
-        }
-
+        self.show_connection(ui, interfaces);
         self.show_telegrams(ui, view, false)
     }
 
     /// Draw what is the same for all panes: the interface, where names and keys
-    /// are from, and what went wrong. Returns the page whose button was pressed.
-    fn show_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> Option<Page> {
+    /// are from, and what went wrong.
+    fn show_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         self.was_drawn = true;
         self.is_in_sight.store(true, Ordering::Relaxed);
 
         let bar = Frame::new().fill(Palette::from_ui(ui).panel).inner_margin(8);
-        let pressed = Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces)).inner;
+        Panel::top("monitor bar").frame(bar).show(ui, |ui| self.show_bar(ui, interfaces));
         self.files.show_outcome(ui);
         // They are looked at again only when there is something to open.
         if !self.capture.recording().is_empty() {
             self.keys.show_problem(ui);
         }
         self.show_notice(ui);
+    }
 
-        pressed
+    /// Draw what a page of a project needs of the connection, where nothing else
+    /// on screen has it.
+    pub fn show_short_connection(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
+        let bar = Frame::new().fill(Palette::from_ui(ui).panel).inner_margin(Margin::symmetric(8, 5));
+
+        Panel::top("connection").frame(bar).show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                self.show_interface_choice(ui, interfaces);
+                // Nobody asks a device through a bus monitor, and the choice of
+                // the mode is not here.
+                if self.show_start_button(ui) {
+                    self.mode = Some(CaptureMode::Telegrams);
+                    self.start(ui.ctx());
+                }
+                // How many telegrams there are does not matter here.
+                ui.weak(self.capture_state());
+            });
+        });
+        self.show_notice(ui);
     }
 
     /// Draw the telegrams, the fields of the selected one, and the bar for
@@ -1041,22 +1087,12 @@ impl Monitor {
         }
     }
 
-    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) -> Option<Page> {
-        let palette = Palette::from_ui(ui);
-        let mut pressed = None;
-        let state = self.capture.state();
-
+    fn show_bar(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
         // A narrow pane needs several lines for it.
         ui.horizontal_wrapped(|ui| {
-            // What is listened to does not change under the recording.
-            let can_choose = !state.is_running() && self.waits.is_none();
-            ui.add_enabled_ui(can_choose, |ui| {
-                if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
-                    self.interface = Some(chosen);
-                    self.credentials = None;
-                }
-            });
+            self.show_interface_choice(ui, interfaces);
 
+            let can_choose = self.can_choose();
             for (mode, name, help) in [
                 (CaptureMode::Telegrams, texts().monitor_telegrams, texts().monitor_telegrams_help),
                 (CaptureMode::BusMonitor, texts().monitor_bus, texts().monitor_bus_help),
@@ -1074,61 +1110,76 @@ impl Monitor {
                 self.capture.set_records_own(records_own);
             }
 
-            if !can_choose {
-                let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
-                if ui.add_enabled(!matches!(state, CaptureState::Stopping), stop).clicked() {
-                    self.capture.stop();
-                    self.waits = None;
-                }
-            } else {
-                let start = Button::new(format!("{} {}", icons::RUNNING, texts().monitor_start));
-                let start = ui.add_enabled(self.interface.is_some(), start);
-                if start.on_disabled_hover_text(texts().choose_monitor_interface).clicked() {
-                    self.start(ui.ctx());
-                }
-            }
-
-            let pages = [
-                (Page::Device, icons::DEVICE, texts().inspect, texts().inspect_help, self.shows_device),
-                (Page::Keyring, icons::KEYRING, texts().keyring_pane, texts().keyring_help, self.shows_keyring),
-            ];
-            for (page, icon, name, help, is_shown) in pages {
-                if page == Page::Device && !expert_mode() {
-                    continue;
-                }
-                let button = Button::new(format!("{} {name}", icon.glyph)).selected(is_shown);
-                if ui.add(button).on_hover_text(help).clicked() {
-                    pressed = Some(page);
-                }
+            if self.show_start_button(ui) {
+                self.start(ui.ctx());
             }
 
             self.names.show_menu(ui);
             self.keys.show_menu(ui, self.names.source());
-
-            let state = match state {
-                _ if self.waits == Some(Wait::ToGoOn) => texts().monitor_paused,
-                _ if self.waits == Some(Wait::ToStart) => texts().monitor_waits,
-                CaptureState::Connecting => texts().monitor_connecting,
-                CaptureState::Receiving => texts().monitor_receiving,
-                CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
-                CaptureState::Stopping => texts().monitor_stopping,
-                _ => texts().monitor_stopped,
-            };
-            let recording = self.capture.recording();
-            let count = (texts().monitor_count)(recording.len(), recording.dropped());
-            let text = RichText::new(format!("{state} · {count}")).color(palette.text_weak);
-
-            // It gets longer with the recording. In a place of its own size it
-            // is on the same line from the start, and does not move the panes
-            // when it no longer fits behind the menus.
-            let size = vec2(STATE_WIDTH.min(ui.max_rect().width()), ui.spacing().interact_size.y);
-            ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
-                ui.set_min_width(size.x);
-                ui.add(Label::new(text).truncate());
-            });
+            self.show_capture_state(ui);
         });
+    }
 
-        pressed
+    /// What is listened to does not change under the recording.
+    fn can_choose(&self) -> bool {
+        !self.capture.state().is_running() && self.waits.is_none()
+    }
+
+    fn show_interface_choice(&mut self, ui: &mut Ui, interfaces: &mut Interfaces) {
+        ui.add_enabled_ui(self.can_choose(), |ui| {
+            if let Some(chosen) = interfaces.show_monitor_menu(ui, self.interface.as_ref()) {
+                self.interface = Some(chosen);
+                self.credentials = None;
+            }
+        });
+    }
+
+    /// The button that starts, or the one that stops while it runs. Returns
+    /// whether to start.
+    fn show_start_button(&mut self, ui: &mut Ui) -> bool {
+        if self.can_choose() {
+            let start = Button::new(format!("{} {}", icons::RUNNING, texts().monitor_start));
+            let start = ui.add_enabled(self.interface.is_some(), start);
+
+            return start.on_disabled_hover_text(texts().choose_monitor_interface).clicked();
+        }
+
+        let is_stopping = matches!(self.capture.state(), CaptureState::Stopping);
+        let stop = Button::new(format!("{} {}", icons::STOP, texts().monitor_stop));
+        if ui.add_enabled(!is_stopping, stop).clicked() {
+            self.capture.stop();
+            self.waits = None;
+        }
+
+        false
+    }
+
+    fn capture_state(&self) -> &'static str {
+        match self.capture.state() {
+            _ if self.waits == Some(Wait::ToGoOn) => texts().monitor_paused,
+            _ if self.waits == Some(Wait::ToStart) => texts().monitor_waits,
+            CaptureState::Connecting => texts().monitor_connecting,
+            CaptureState::Receiving => texts().monitor_receiving,
+            CaptureState::Reconnecting(_) => texts().monitor_reconnecting,
+            CaptureState::Stopping => texts().monitor_stopping,
+            _ => texts().monitor_stopped,
+        }
+    }
+
+    fn show_capture_state(&self, ui: &mut Ui) {
+        let state = self.capture_state();
+        let recording = self.capture.recording();
+        let count = (texts().monitor_count)(recording.len(), recording.dropped());
+        let text = RichText::new(format!("{state} · {count}")).color(Palette::from_ui(ui).text_weak);
+
+        // It gets longer with the recording. In a place of its own size it is on
+        // the same line from the start, and does not move the panes when it no
+        // longer fits behind the menus.
+        let size = vec2(STATE_WIDTH.min(ui.max_rect().width()), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(size, Layout::left_to_right(Align::Center), |ui| {
+            ui.set_min_width(size.x);
+            ui.add(Label::new(text).truncate());
+        });
     }
 
     /// The bar for the telegrams in a pane.

@@ -19,6 +19,7 @@ use zweidraehte_proto::messages::apdu::secure::{OVERHEAD, SecureApduRef, wrap_pl
 
 use super::operations::{Bus, choose, differing_dimmer, program, window_on_bus};
 use super::*;
+use crate::monitor::Page;
 
 /// `A_GroupValue_Write` of `value` from 1.1.5 to 1/2/3.
 fn switch(value: u8) -> Event {
@@ -1909,7 +1910,7 @@ fn the_forms_for_sending_draw_in_both_languages() {
 /// The page for a device, with the address of the one that the stand-in has.
 fn device_page<'a>() -> Harness<'a, App> {
     let mut harness = expert_monitor([]);
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    open_page(&mut harness, Page::Device);
     enter(&mut harness, "Device address", "1.1.5");
 
     harness
@@ -2023,7 +2024,7 @@ fn a_function_property_is_called() {
 #[test]
 fn the_telegrams_and_their_fields_are_in_sight_below_a_device() {
     let mut harness = expert_monitor([secured_key_write(&TOOL_KEY, 1), key_write_on_rf()]);
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    open_page(&mut harness, Page::Device);
     harness.run_steps(3);
     click_entry(&mut harness, "1");
 
@@ -2066,50 +2067,90 @@ fn the_telegrams_and_their_fields_are_in_sight_below_a_device() {
     assert!(harness.query_by_label_contains("Message code").is_some_and(|it| it.rect().bottom() < bottom));
 }
 
-#[test]
-fn the_panes_of_the_monitor_are_split_and_closed() {
-    let views = |harness: &Harness<'_, App>, name: &str| {
-        let name = (texts().view_named)(name);
+/// How many panes show the view `name`.
+fn views(harness: &Harness<'_, App>, name: &str) -> usize {
+    let name = (texts().view_named)(name);
 
-        harness.query_all_by_role(Role::Button).filter(|it| it.accesskit_node().label().as_ref() == Some(&name)).count()
-    };
-    let press_first = |harness: &mut Harness<'_, App>, name: &str| {
-        harness.query_all_by_role_and_label(Role::Button, name).next().expect("a pane has it").click();
-        harness.run_steps(3);
-    };
-
-    // Without the expert mode there is nothing but telegrams, also twice.
-    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1)]);
-    press_first(&mut harness, texts().split_pane_beside);
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
-    assert_eq!(harness.query_all_by_role(Role::Row).count(), 2, "each pane has the telegram");
-    press_first(&mut harness, texts().close_pane);
-    assert_eq!(views(&harness, texts().monitor), 1);
-
-    // There is one device at most.
-    set_expert_mode(true);
-    harness.run_steps(3);
-    press_first(&mut harness, texts().split_pane_below);
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (1, 1));
-    press_first(&mut harness, texts().split_pane_below);
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 1));
-
-    // The button in the bar closes its pane again, wherever it is.
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
-    // So does the one for the keys, which stays without the expert mode.
-    press_button(&mut harness, &keyring_button());
-    set_expert_mode(false);
-    harness.run_steps(3);
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().inspect)), (2, 0));
-    assert_eq!(views(&harness, texts().keyring_pane), 1);
-    press_button(&mut harness, &keyring_button());
-    assert_eq!((views(&harness, texts().monitor), views(&harness, texts().keyring_pane)), (2, 0));
+    harness.query_all_by_role(Role::Button).filter(|it| it.accesskit_node().label().as_ref() == Some(&name)).count()
 }
 
-fn keyring_button() -> String {
-    format!("{} {}", icons::KEYRING.glyph, texts().keyring_pane)
+fn press_first(harness: &mut Harness<'_, App>, name: &str) {
+    harness.query_all_by_role_and_label(Role::Button, name).next().expect("a pane has it").click();
+    harness.run_steps(3);
+}
+
+/// Have the first pane that shows `from` show `to`.
+fn switch_view(harness: &mut Harness<'_, App>, from: &str, to: &str) {
+    press_first(harness, &(texts().view_named)(from));
+    harness.get_all_by_label_contains(to).last().expect("the menu is open").click();
+    harness.run_steps(5);
+}
+
+fn open_page(harness: &mut Harness<'_, App>, page: Page) {
+    harness.state_mut().open_monitor_page(page);
+    harness.run_steps(3);
+}
+
+#[test]
+fn the_panes_of_the_monitor_are_split_and_closed() {
+    let (monitor_view, device, keyring) = (texts().monitor, texts().inspect, texts().keyring_pane);
+    let mut harness = monitor(Theme::Light, [secured_key_write(&TOOL_KEY, 1)]);
+    press_first(&mut harness, texts().split_pane_beside);
+    assert_eq!(views(&harness, monitor_view), 2);
+    assert_eq!(harness.query_all_by_role(Role::Row).count(), 2, "each pane has the telegram");
+
+    // Without the expert mode there is no device to choose.
+    press_first(&mut harness, &(texts().view_named)(monitor_view));
+    assert_eq!(harness.query_all_by_label_contains(device).count(), 0);
+    harness.key_press(Key::Escape);
+    harness.run_steps(3);
+
+    // There is one page of each kind, which no other pane offers.
+    set_expert_mode(true);
+    harness.run_steps(3);
+    switch_view(&mut harness, monitor_view, device);
+    assert_eq!((views(&harness, monitor_view), views(&harness, device)), (1, 1));
+    press_first(&mut harness, texts().split_pane_below);
+    assert_eq!((views(&harness, monitor_view), views(&harness, device)), (2, 1), "a split has telegrams");
+    switch_view(&mut harness, monitor_view, keyring);
+    assert_eq!([monitor_view, device, keyring].map(|name| views(&harness, name)), [1, 1, 1]);
+
+    // The keys stay without the expert mode.
+    set_expert_mode(false);
+    harness.run_steps(3);
+    assert_eq!([monitor_view, device, keyring].map(|name| views(&harness, name)), [1, 0, 1]);
+    press_first(&mut harness, texts().close_pane);
+    assert_eq!(views(&harness, monitor_view) + views(&harness, keyring), 1);
+}
+
+/// The way from the project to a device stays in the project, and has what it
+/// needs of the connection with it.
+#[test]
+fn the_pages_of_the_monitor_are_views_of_a_project() {
+    let (device, keyring) = (texts().inspect, texts().keyring_pane);
+    let (_project, mut harness) = house_with_masks();
+    look_into_actuator(&mut harness);
+    assert_eq!((views(&harness, texts().buildings), views(&harness, device)), (1, 1));
+    harness.get_by_label_contains("Receiving");
+    assert!(harness.query_by_label("Bus monitor").is_none(), "that is not for a device");
+
+    // The keys go beside it, and the connection is there once.
+    press_first(&mut harness, texts().split_pane_beside);
+    switch_view(&mut harness, texts().topology, keyring);
+    assert_eq!((views(&harness, device), views(&harness, keyring)), (1, 1));
+    assert_eq!(harness.query_all_by_label_contains("Receiving").count(), 1);
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Actuator"), 1);
+
+    // Each tab is within reach, also where its title has no room.
+    let end = harness.query_all_by_role_and_label(Role::Button, texts().close_pane).map(|it| it.rect().left());
+    let end = end.fold(0.0, f32::max);
+    for tab in [texts().properties, texts().memory, texts().ip_security] {
+        assert!(harness.get_all_by_role_and_label(Role::Tab, tab).all(|it| it.rect().right() < end));
+    }
+
+    set_expert_mode(false);
+    harness.run_steps(5);
+    assert_eq!((views(&harness, device), views(&harness, keyring)), (0, 1));
 }
 
 /// It need not be in the list, and there need not be one.
@@ -2271,10 +2312,10 @@ fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
     let directory = tempfile::tempdir().expect("a temporary directory can be made");
     let file = keyring(&directory);
     let mut harness = expert_monitor([]);
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
     harness.get_by_label(texts().keyring_empty);
     open_keyring(&mut harness, &file, "secret");
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    open_page(&mut harness, Page::Device);
     enter(&mut harness, "Device address", "1.1.100");
     harness.get_by_label_contains("take the sequence numbers of a project");
     click_property(&mut harness, "1.1.100 ••••••••••••");
@@ -2285,7 +2326,7 @@ fn the_sequence_numbers_of_a_secured_device_are_synchronised_on_request() {
     harness.state_mut().editor_mut().replace_key(&key, &"11".repeat(16)).expect("the key can be stored");
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
     assert!(is_disabled(&harness, &synchronize), "none is selected");
 
     click_property(&mut harness, "1.1.100 Actuator");
@@ -2306,7 +2347,7 @@ fn keys_are_hidden_until_they_are_asked_for() {
     let file = keyring(&directory);
     let mut harness = monitor(Theme::Light, []);
     open_keyring(&mut harness, &file, "secret");
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 ••••••••••••"), 1);
     assert!(harness.query_by_label_contains(&key).is_none());
 
@@ -2332,7 +2373,7 @@ fn the_page_for_the_keys_lists_all_that_a_keyring_file_has() {
 
     let mut harness = monitor(Theme::Light, []);
     open_keyring(&mut harness, &file, "secret");
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
     // The file has the last number that was seen.
     assert_eq!(device_rows(&harness, Role::Row, "1.1.100 00FA12345678 •••••••••••• 4712"), 1);
 
@@ -2381,7 +2422,7 @@ fn the_keys_of_a_project_with_unsaved_edits_are_not_exported() {
 
     // Without a project there is nothing to export.
     let mut harness = monitor(Theme::Light, []);
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
     assert!(is_disabled(&harness, &export));
 }
 
@@ -2403,14 +2444,13 @@ fn a_replaced_key_has_a_row_of_its_own() {
 /// a connection.
 #[test]
 fn the_page_for_a_device_needs_the_expert_mode_and_a_connection() {
-    let harness = monitor(Theme::Light, []);
-    let button = format!("{} Device", icons::DEVICE.glyph);
-    assert!(harness.query_by_role_and_label(Role::Button, &button).is_none());
-
     let mut harness = monitor(Theme::Light, []);
+    open_page(&mut harness, Page::Device);
+    assert_eq!(views(&harness, texts().inspect), 0);
+
     set_expert_mode(true);
     harness.run_steps(3);
-    press_button(&mut harness, &button);
+    open_page(&mut harness, Page::Device);
     enter(&mut harness, "Device address", "1.1.5");
     harness.get_by_label("Start the monitor for telegrams to ask a device");
     let scan = format!("{} Scan", icons::SEARCH);
@@ -2636,7 +2676,7 @@ fn a_write_by_hand_forgets_what_a_comparison_found() {
     harness.state_mut().monitor_mut().listen_to(server("Line", false), CaptureMode::Telegrams);
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    open_page(&mut harness, Page::Device);
     enter(&mut harness, "Device address", "1.1.100");
     press_tab(&mut harness, "Memory");
     wait_until(&mut harness, |harness| harness.query_by_label_contains("Receiving").is_some());
@@ -2661,7 +2701,7 @@ fn monitor_with_two_keys<'a>() -> (Project, Harness<'a, App>) {
     set_expert_mode(true);
     harness.get_by_role_and_label(Role::Tab, "Monitor").click();
     harness.run_steps(5);
-    press_button(&mut harness, &keyring_button());
+    open_page(&mut harness, Page::Keyring);
 
     (project, harness)
 }
@@ -2682,7 +2722,7 @@ fn the_numbers_of_all_secured_devices_are_synchronized_one_after_the_other() {
 fn the_page_for_a_device_can_be_drawn() {
     let mut harness = expert_monitor((1..9).map(|sequence| secured_key_write(&TOOL_KEY, sequence)));
     click_entry(&mut harness, "3");
-    press_button(&mut harness, &format!("{} Device", icons::DEVICE.glyph));
+    open_page(&mut harness, Page::Device);
     enter(&mut harness, "Device address", "1.1.5");
     press_button(&mut harness, &format!("{} Scan", icons::SEARCH));
     wait_for_device(&mut harness);
@@ -2738,6 +2778,10 @@ fn the_page_for_a_device_can_be_drawn() {
     }
     harness.run_steps(3);
     save_picture(&mut harness, "device-tables");
+    press_tab(&mut harness, "Overview");
+    harness.state_mut().workspace_mut().open_page(Page::Keyring);
+    harness.run_steps(3);
+    save_picture(&mut harness, "project-pages");
 
     let (_project, mut harness) = monitor_with_two_keys();
     press_button(&mut harness, &format!("{} Synchronize all", icons::RELOAD));

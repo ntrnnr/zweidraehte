@@ -249,7 +249,6 @@ pub const TEXTS: Texts = Texts {
     send_edit_impossible: "The telegram is damaged, is encrypted, or has something that no form has",
 
     inspect: "Device",
-    inspect_help: "Read and change the properties and the memory of a device",
     inspect_synchronize: "Synchronize selected",
     inspect_synchronize_help: "Asks the device for its numbers, and raises those stored in the project if they are lower",
     inspect_behind: |reported| {
@@ -325,7 +324,6 @@ pub const TEXTS: Texts = Texts {
     inspect_synchronize_all: "Synchronize all",
     inspect_synchronize_all_help: "Asks one secured device of the project after the other for its sequence numbers, and raises those stored in the project if they are lower",
     keyring_pane: "Keyring",
-    keyring_help: "Shows the keys and sequence numbers that are known",
     ip_security: "IP security",
     keyring_devices: ["Address", "Name", "Serial number", "Tool key", "FDSK", "Next number", "Result"],
     keyring_groups: ["Address", "Name", "Secured", "Key"],

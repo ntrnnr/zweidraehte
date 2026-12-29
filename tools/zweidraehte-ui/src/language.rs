@@ -310,7 +310,6 @@ pub struct Texts {
 
     // Looking into a device
     pub inspect: &'static str,
-    pub inspect_help: &'static str,
     pub inspect_synchronize: &'static str,
     pub inspect_synchronize_help: &'static str,
     pub inspect_behind: fn(u64) -> String,
@@ -390,7 +389,6 @@ pub struct Texts {
     pub inspect_synchronize_all: &'static str,
     pub inspect_synchronize_all_help: &'static str,
     pub keyring_pane: &'static str,
-    pub keyring_help: &'static str,
     pub ip_security: &'static str,
     /// Address, name, serial number, tool key, FDSK, next number, and the
     /// result.

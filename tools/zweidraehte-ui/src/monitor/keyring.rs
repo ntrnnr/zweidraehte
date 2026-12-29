@@ -26,7 +26,7 @@ use crate::icons;
 use crate::language::texts;
 use crate::secrets::KeyringUse;
 use crate::theme::Palette;
-use crate::widgets::{message_bar, tab_button};
+use crate::widgets::{choose_tab, message_bar};
 use crate::workspace::Message;
 
 const ROW_HEIGHT: f32 = 24.0;
@@ -166,15 +166,12 @@ impl KeyringPage {
 
     /// Draw the tabs of the page, which are in the head of its pane.
     pub fn show_tabs(&mut self, ui: &mut Ui) {
-        for (tab, icon, name) in [
+        let tabs = [
             (Tab::Devices, icons::DEVICE, texts().devices),
             (Tab::Groups, icons::GROUP_ADDRESSES, texts().group_addresses),
             (Tab::Ip, icons::IP_SECURITY, texts().ip_security),
-        ] {
-            if tab_button(ui, self.tab == tab, icon, name, None).clicked() {
-                self.tab = tab;
-            }
-        }
+        ];
+        choose_tab(ui, &mut self.tab, &tabs);
     }
 
     /// Draw the page below its tabs. `project` is where the keys are from,

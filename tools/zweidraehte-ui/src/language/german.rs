@@ -252,7 +252,6 @@ pub const TEXTS: Texts = Texts {
     send_edit_impossible: "Das Telegramm ist beschädigt, verschlüsselt oder hat etwas, wofür es kein Formular gibt",
 
     inspect: "Gerät",
-    inspect_help: "Eigenschaften und Speicher eines Geräts lesen und ändern",
     inspect_synchronize: "Ausgewähltes abgleichen",
     inspect_synchronize_help: "Fragt das Gerät nach seinen Nummern und erhöht die im Projekt gespeicherten, falls sie niedriger sind",
     inspect_behind: |reported| {
@@ -330,7 +329,6 @@ pub const TEXTS: Texts = Texts {
     inspect_synchronize_all: "Alle abgleichen",
     inspect_synchronize_all_help: "Fragt alle gesicherten Geräte des Projekts nacheinander nach ihren Sequenznummern und erhöht die im Projekt gespeicherten, falls sie niedriger sind",
     keyring_pane: "Schlüsselbund",
-    keyring_help: "Zeigt die Schlüssel und Sequenznummern, die bekannt sind",
     ip_security: "IP-Sicherheit",
     keyring_devices: ["Adresse", "Name", "Seriennummer", "Tool-Schlüssel", "FDSK", "Nächste Nummer", "Ergebnis"],
     keyring_groups: ["Adresse", "Name", "Gesichert", "Schlüssel"],

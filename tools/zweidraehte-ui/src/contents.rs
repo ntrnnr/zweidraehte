@@ -187,7 +187,7 @@ pub fn tree(session: &Session, view: View) -> Vec<Node<Item>> {
         View::GroupAddresses => range_nodes(project),
         View::Trades => trades::nodes(project),
         View::Catalog => catalog::nodes(session),
-        View::Monitor => Vec::new(),
+        View::Monitor | View::Page(_) => Vec::new(),
     };
 
     // What the buildings are in is the project, which has a name. The other
@@ -226,7 +226,7 @@ fn search_folders(session: &Session, view: View) -> Vec<Node<Item>> {
 
             vec![folder(Item::NoLine, texts().in_no_line, count).with_children(devices), outdated_folder(session)]
         }
-        View::Trades | View::Catalog | View::Monitor => Vec::new(),
+        View::Trades | View::Catalog | View::Monitor | View::Page(_) => Vec::new(),
         // The nets are in the tree already, each below its middle group, and
         // a second node for the same one would be selected along with it.
         View::GroupAddresses => {
@@ -517,8 +517,8 @@ pub fn tabs(session: &Session, view: View, item: &Item) -> Vec<Tab> {
             View::GroupAddresses => vec![net_tab(session, |_| true)],
             View::Trades => trades::tabs(session, None),
             View::Catalog => vec![catalog::product_tab(session, item)],
-            // It is drawn instead of the tree and the tabs.
-            View::Monitor => Vec::new(),
+            // These are drawn instead of the tree and the tabs.
+            View::Monitor | View::Page(_) => Vec::new(),
         },
 
         Item::Space(id) => {

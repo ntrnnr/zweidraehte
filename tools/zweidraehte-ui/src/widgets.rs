@@ -1,10 +1,12 @@
 //! Small pieces that more than one part of the window uses.
 
 use eframe::egui::style::ScrollAnimation;
+use std::sync::Arc;
+
 use eframe::egui::{
-    Align, Align2, Button, Color32, Context, CornerRadius, DragAndDrop, FontId, Frame, Id, Label, LayerId, Layout,
-    Order, Panel, Pos2, Rect, Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder, Vec2,
-    WidgetInfo, WidgetText, accesskit, pos2, vec2,
+    Align, Align2, Button, Color32, Context, CornerRadius, DragAndDrop, FontId, Frame, Galley, Id, Label, LayerId,
+    Layout, Order, Panel, Pos2, Rect, Response, RichText, Sense, StrokeKind, TextStyle, TextWrapMode, Ui, UiBuilder,
+    Vec2, WidgetInfo, WidgetText, accesskit, pos2, vec2,
 };
 
 use crate::columns::DraggedColumn;
@@ -119,14 +121,47 @@ pub fn badge(ui: &Ui, right: Pos2, number: usize) -> Rect {
 /// A tab of a pane: icon, title, and how many rows are in its table. The active
 /// one is raised out of the strip and open towards what is below it.
 pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: Option<usize>) -> Response {
-    const ICON: f32 = 22.0;
-    const PADDING: f32 = 10.0;
+    draw_tab(ui, is_active, icon, title, count, true)
+}
 
+/// Draw `tabs` in a row, and let the user choose `active` among them. Where
+/// there is no room for all of their titles, only the active one has its own.
+pub fn choose_tab<T: Copy + PartialEq>(ui: &mut Ui, active: &mut T, tabs: &[(T, Icon, &str)]) {
+    let width_of = |title: &str| TAB_PADDING + TAB_ICON + tab_title(ui, title).size().x + TAB_PADDING;
+    let gaps = ui.spacing().item_spacing.x * tabs.len().saturating_sub(1) as f32;
+    let has_room = tabs.iter().map(|(_, _, title)| width_of(title)).sum::<f32>() + gaps <= ui.available_width();
+
+    let mut chosen = *active;
+    for &(tab, icon, title) in tabs {
+        let is_active = *active == tab;
+        let button = draw_tab(ui, is_active, icon, title, None, has_room || is_active);
+
+        if button.on_hover_text(title).clicked() {
+            chosen = tab;
+        }
+    }
+    *active = chosen;
+}
+
+const TAB_ICON: f32 = 22.0;
+const TAB_PADDING: f32 = 10.0;
+
+fn tab_title(ui: &Ui, title: &str) -> Arc<Galley> {
+    WidgetText::from(title).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body)
+}
+
+fn draw_tab(
+    ui: &mut Ui,
+    is_active: bool,
+    icon: Icon,
+    title: &str,
+    count: Option<usize>,
+    shows_title: bool,
+) -> Response {
     let palette = Palette::from_ui(ui);
-    let title_text =
-        WidgetText::from(title).into_galley(ui, Some(TextWrapMode::Extend), f32::INFINITY, TextStyle::Body);
+    let title_text = tab_title(ui, if shows_title { title } else { "" });
     let badge_width = count.map_or(0.0, |count| 18.0 + count.to_string().len() as f32 * 8.0);
-    let width = PADDING + ICON + title_text.size().x + badge_width + PADDING;
+    let width = TAB_PADDING + TAB_ICON + title_text.size().x + badge_width + TAB_PADDING;
 
     let (area, response) = ui.allocate_exact_size(vec2(width, ui.available_height()), Sense::click());
     response.widget_info(|| WidgetInfo::selected(accesskit::Role::Tab, true, is_active, title));
@@ -143,14 +178,14 @@ pub fn tab_button(ui: &mut Ui, is_active: bool, icon: Icon, title: &str, count: 
     }
 
     let middle = raised.center().y;
-    let left = area.left() + PADDING;
+    let left = area.left() + TAB_PADDING;
     let icon_font = FontId::new(16.0, icon.family());
     ui.painter().text(pos2(left, middle), Align2::LEFT_CENTER, icon.glyph, icon_font, palette.tint(icon.tint));
 
     let top = middle - title_text.size().y / 2.0;
-    ui.painter().galley(pos2(left + ICON, top), title_text, palette.text);
+    ui.painter().galley(pos2(left + TAB_ICON, top), title_text, palette.text);
     if let Some(count) = count {
-        badge(ui, pos2(area.right() - PADDING, middle), count);
+        badge(ui, pos2(area.right() - TAB_PADDING, middle), count);
     }
 
     response

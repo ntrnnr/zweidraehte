@@ -5,6 +5,7 @@
 //! tree: a leaf is a pane, and everything else is a line between two halves.
 
 use eframe::egui::{Rect, pos2};
+use serde::{Deserialize, Serialize};
 
 /// Names a pane for as long as it is open. Numbers are not used again.
 pub type PaneId = usize;
@@ -12,13 +13,13 @@ pub type PaneId = usize;
 /// Where the second half of a split goes.
 ///
 /// Exhaustive by design: a window has these two directions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
     Below,
     Beside,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 enum Node {
     Pane(PaneId),
     Split { direction: Direction, share: f32, halves: Box<[Node; 2]> },
@@ -35,7 +36,7 @@ pub struct Divider {
     length: f32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layout {
     root: Node,
 }
@@ -89,6 +90,29 @@ impl Layout {
         let halves = Box::new([Node::Pane(new), others]);
 
         self.root = Node::Split { direction: Direction::Below, share, halves };
+    }
+
+    /// Give `share` of the whole room to `new`, below everything else.
+    pub fn put_below(&mut self, new: PaneId, share: f32) {
+        let others = std::mem::replace(&mut self.root, Node::Pane(new));
+        let halves = Box::new([others, Node::Pane(new)]);
+
+        self.root = Node::Split { direction: Direction::Below, share: 1.0 - share, halves };
+    }
+
+    /// Whether every share leaves room for both halves. One that was stored can
+    /// be anything.
+    pub fn is_sound(&self) -> bool {
+        fn is_sound(node: &Node) -> bool {
+            match node {
+                Node::Pane(_) => true,
+                Node::Split { share, halves, .. } => {
+                    (SMALLEST_SHARE..=1.0 - SMALLEST_SHARE).contains(share) && halves.iter().all(is_sound)
+                }
+            }
+        }
+
+        is_sound(&self.root)
     }
 
     /// Take `pane` out; what stood on the other side of its line gets the
@@ -208,6 +232,16 @@ mod tests {
         assert_eq!(panes[0].1, Rect::from_min_max(pos2(0.0, 0.0), pos2(1004.0, 400.0)));
         layout.close(3);
         assert_eq!(layout.arrange(WINDOW), three_panes().arrange(WINDOW), "nothing else has moved");
+    }
+
+    #[test]
+    fn a_pane_can_go_below_all_others() {
+        let mut layout = three_panes();
+        layout.put_below(3, 0.25);
+        assert_eq!(layout.panes(), [0, 1, 2, 3]);
+
+        let (panes, _) = layout.arrange(WINDOW);
+        assert_eq!(panes[3].1, Rect::from_min_max(pos2(0.0, 604.0), pos2(1004.0, 804.0)));
     }
 
     #[test]
