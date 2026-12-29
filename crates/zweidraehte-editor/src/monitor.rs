@@ -411,7 +411,7 @@ impl<N: Fn()> Listener<N> {
     /// Record what comes over `connection`, until told to stop.
     async fn receive(&mut self, mut connection: CaptureConnection) -> Result<(), Ended> {
         self.source.medium = connection.medium();
-        let mut clock = InterfaceClock::new(connection.time_base());
+        let mut clock = InterfaceClock::new(connection.time_base(), self.source.medium);
         self.record(Event::Connected(self.source.clone()));
         self.set_state(CaptureState::Receiving);
 

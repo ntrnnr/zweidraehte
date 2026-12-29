@@ -16,26 +16,38 @@
 
 use std::time::{Duration, SystemTime};
 
+use zweidraehte_client::connector::BusMedium;
 use zweidraehte_proto::encoding::cemi::{AdditionalInfoIter, AdditionalInfoType, CemiMessageCode};
 
 /// The counter of one connection to an interface.
 pub(super) struct InterfaceClock {
     /// Nanoseconds.
     tick: u32,
+    /// How long an octet is on the bus.
+    octet: Duration,
     /// The frame before: its count, and the time it was given.
     last: Option<(u32, SystemTime)>,
 }
 
 impl InterfaceClock {
-    /// How far the time by the counter may be behind the arrival. Two clocks
-    /// drift apart by some milliseconds a minute at worst, and a frame does not
-    /// take this long unless the connection stalled.
+    /// How far the time by the counter may be behind the arrival, beside the
+    /// time that the frame itself takes. Two clocks drift apart by some
+    /// milliseconds a minute at worst, and a frame is not on its way for this
+    /// long unless the connection stalled.
     const MAX_DELAY: Duration = Duration::from_millis(100);
 
-    /// A clock whose ticks take `tick` nanoseconds. The interface has none that
-    /// can be used if that is unknown.
-    pub fn new(tick: Option<u32>) -> Option<Self> {
-        tick.filter(|&tick| tick > 0).map(|tick| Self { tick, last: None })
+    /// A clock whose ticks take `tick` nanoseconds, of an interface to `medium`.
+    /// The interface has none that can be used if the former is unknown.
+    pub fn new(tick: Option<u32>, medium: Option<BusMedium>) -> Option<Self> {
+        let octet = match medium {
+            // 12 bits at 1200 bit/s (03/02/03 §4.1.7.1).
+            Some(BusMedium::Pl110) => Duration::from_millis(10),
+            // On TP1, 13 bits at 9600 bit/s with those between two octets
+            // (03/02/02 §2.3.1). The others are faster, so it is enough for them.
+            _ => Duration::from_nanos(13 * 1_000_000_000 / 9_600),
+        };
+
+        tick.filter(|&tick| tick > 0).map(|tick| Self { tick, octet, last: None })
     }
 
     /// The time of a cEMI message that arrived at `arrival`.
@@ -48,11 +60,25 @@ impl InterfaceClock {
         let time = self
             .last
             .and_then(|last| self.time_after(last, count, arrival))
-            .filter(|&time| arrival.duration_since(time).is_ok_and(|delay| delay <= Self::MAX_DELAY))
+            .filter(|&time| arrival.duration_since(time).is_ok_and(|delay| delay <= self.max_delay(message)))
             .unwrap_or(arrival);
         self.last = Some((count, time));
 
         time
+    }
+
+    /// How far the time of `message` may be behind its arrival.
+    ///
+    /// An interface may count at the start of a frame (03/06/03 §4.1.4.3.3), and
+    /// can pass it on only after its end. A long one is on the bus for longer
+    /// than [`Self::MAX_DELAY`] alone.
+    fn max_delay(&self, message: &[u8]) -> Duration {
+        // A cEMI message is as long as its frame, give or take an octet.
+        let frame = message.len().saturating_sub(2 + message.get(1).map_or(0, |&length| usize::from(length)));
+
+        // A length that does not fit the medium cannot come from it, but a
+        // broken message must not cause an overflow.
+        Self::MAX_DELAY + self.octet.saturating_mul(u32::try_from(frame).unwrap_or(u32::MAX))
     }
 
     /// The time at `count`, given an earlier one. `None` if this computer's
@@ -105,7 +131,12 @@ mod tests {
     const MICROSECOND: Option<u32> = Some(1000);
 
     fn acknowledgement(count: u32) -> Vec<u8> {
-        [&[0x2B, 0x09, 0x03, 0x01, 0x00, 0x06, 0x04][..], &count.to_be_bytes(), &[0xCC]].concat()
+        frame(count, &[0xCC])
+    }
+
+    /// `octets` in bus monitor mode.
+    fn frame(count: u32, octets: &[u8]) -> Vec<u8> {
+        [&[0x2B, 0x09, 0x03, 0x01, 0x00, 0x06, 0x04][..], &count.to_be_bytes(), octets].concat()
     }
 
     fn at(microseconds: u64) -> SystemTime {
@@ -114,7 +145,7 @@ mod tests {
 
     /// The times given to frames with these counts and times of arrival.
     fn times<const N: usize>(tick: Option<u32>, frames: [(u32, u64); N]) -> [SystemTime; N] {
-        let mut clock = InterfaceClock::new(tick).expect("the ticks have a length");
+        let mut clock = InterfaceClock::new(tick, Some(BusMedium::Tp1)).expect("the ticks have a length");
 
         frames.map(|(count, arrival)| clock.time_of(&acknowledgement(count), at(arrival)))
     }
@@ -145,9 +176,27 @@ mod tests {
 
     #[test]
     fn clocks_that_went_apart_are_set_again() {
-        let times = times(MICROSECOND, [(0, 0), (1_000_000, 1_100_001), (1_001_000, 1_102_000)]);
+        let times = times(MICROSECOND, [(0, 0), (1_000_000, 1_102_000), (1_001_000, 1_104_000)]);
 
-        assert_eq!(times, [at(0), at(1_100_001), at(1_101_001)]);
+        assert_eq!(times, [at(0), at(1_102_000), at(1_103_000)]);
+    }
+
+    /// The interface counts at the start of a frame, and passes it on at its end.
+    #[test]
+    fn a_frame_may_arrive_as_late_as_it_is_long() {
+        // 200 octets take 271 ms on TP1, and 23 octets 230 ms on PL110.
+        for (medium, len, duration) in [(BusMedium::Tp1, 200, 270_834), (BusMedium::Pl110, 23, 230_000)] {
+            let time_of_second = |octets: &[u8]| {
+                let mut clock = InterfaceClock::new(MICROSECOND, Some(medium)).expect("the ticks have a length");
+                clock.time_of(&acknowledgement(0), at(2_000));
+
+                clock.time_of(&frame(50_000, octets), at(50_000 + duration + 5_000))
+            };
+
+            assert_eq!(time_of_second(&vec![0x55; len]), at(52_000));
+            // A short one that is as late tells that the clocks went apart.
+            assert_eq!(time_of_second(&[0xCC]), at(50_000 + duration + 5_000));
+        }
     }
 
     #[test]
@@ -159,7 +208,7 @@ mod tests {
 
     #[test]
     fn without_a_counter_it_is_the_time_of_arrival() {
-        let mut clock = InterfaceClock::new(MICROSECOND).expect("the ticks have a length");
+        let mut clock = InterfaceClock::new(MICROSECOND, Some(BusMedium::Tp1)).expect("the ticks have a length");
 
         // The short timestamp, whose ticks have no known length; none at all;
         // a property with the same octets; one that is cut off.
@@ -174,21 +223,22 @@ mod tests {
             assert_eq!(clock.time_of(message, at(7)), at(7));
         }
 
-        assert!(InterfaceClock::new(None).is_none());
-        assert!(InterfaceClock::new(Some(0)).is_none());
+        assert!(InterfaceClock::new(None, None).is_none());
+        assert!(InterfaceClock::new(Some(0), None).is_none());
     }
 
     quickcheck! {
         /// Whatever an interface sends, a time is close to the arrival, and never
         /// after it.
         fn a_time_is_shortly_before_the_arrival(tick: u32, frames: Vec<(u32, u64)>) -> bool {
-            let Some(mut clock) = InterfaceClock::new(Some(tick)) else { return tick == 0 };
+            let Some(mut clock) = InterfaceClock::new(Some(tick), None) else { return tick == 0 };
 
             frames.into_iter().all(|(count, arrival)| {
                 let arrival = at(arrival >> 12);
-                let time = clock.time_of(&acknowledgement(count), arrival);
+                let message = acknowledgement(count);
+                let time = clock.time_of(&message, arrival);
 
-                arrival.duration_since(time).is_ok_and(|delay| delay <= InterfaceClock::MAX_DELAY)
+                arrival.duration_since(time).is_ok_and(|delay| delay <= clock.max_delay(&message))
             })
         }
     }
