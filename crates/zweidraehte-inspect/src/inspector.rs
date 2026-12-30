@@ -14,7 +14,7 @@ use zweidraehte_proto::pid;
 
 use crate::snapshot::is_refusal;
 use crate::tables::association_table;
-use crate::{AccessKey, MemoryService, Object, Property, Reading, Snapshot, Value};
+use crate::{AccessKey, AnalogReading, MemoryService, Object, Property, Reading, Snapshot, Value};
 
 /// The highest index a device is asked for, of objects and of properties. The
 /// standard services have one octet for either.
@@ -492,6 +492,24 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         self.find_property(snapshot, 0, pid::device::PROGMODE).await?;
 
         self.write_property(snapshot, 0, pid::device::PROGMODE, 1, 1, &[u8::from(is_on)]).await
+    }
+
+    /// Read `channel` of the A/D converter `count` times. The device adds up what
+    /// it measures.
+    ///
+    /// # Errors
+    ///
+    /// The device has no such channel, or the sum is too high for it. One that
+    /// has no converter does not answer.
+    pub async fn read_analog(&mut self, channel: u8, count: u8) -> AccessResult<AnalogReading> {
+        match self.device.read_adc(channel, count).await {
+            Ok(sum) => Ok(AnalogReading::new(channel, count, sum)),
+            Err(error) => {
+                let _ = self.recover(&error).await;
+
+                Err(error)
+            }
+        }
     }
 
     /// Restart the device. It does not answer, and ends the connection.

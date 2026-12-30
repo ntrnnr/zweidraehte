@@ -386,6 +386,15 @@ pub const TEXTS: Texts = Texts {
         format!("{device} loses this for good.{key} The project does not take note of it.")
     },
     key_of_device: "Device key",
+    inspect_converter: "A/D converter",
+    inspect_analog_channel: "Channel (1: bus voltage, 4: PEI type)",
+    inspect_analog_count: "Readings",
+    inspect_analog_read: "Read channel",
+    inspect_analog_is: |reading| {
+        format!("Channel {}: sum {}, mean {:.1}", reading.channel, reading.sum, reading.mean())
+    },
+    inspect_bus_voltage: |volts| format!("about {volts:.1} V"),
+    inspect_pei_type: |pei_type| format!("PEI type {pei_type}"),
     inspect_access_key_help: "What the device is asked for access with. If this is empty, the key in the project is taken. FFFFFFFF asks without a key",
     inspect_access_level: "Access level",
     inspect_access_is: |level| match level {

@@ -393,6 +393,17 @@ pub const TEXTS: Texts = Texts {
         format!("{device} verliert das endgültig.{key} Das Projekt merkt sich das nicht.")
     },
     key_of_device: "Geräteschlüssel",
+    inspect_converter: "A/D-Wandler",
+    inspect_analog_channel: "Kanal (1: Busspannung, 4: PEI-Typ)",
+    inspect_analog_count: "Messungen",
+    inspect_analog_read: "Kanal lesen",
+    inspect_analog_is: |reading| {
+        let mean = format!("{:.1}", reading.mean()).replace('.', ",");
+
+        format!("Kanal {}: Summe {}, Mittelwert {mean}", reading.channel, reading.sum)
+    },
+    inspect_bus_voltage: |volts| format!("etwa {volts:.1} V").replace('.', ","),
+    inspect_pei_type: |pei_type| format!("PEI-Typ {pei_type}"),
     inspect_access_key_help: "Womit das Gerät um Zugriff gebeten wird. Ist das Feld leer, wird der Schlüssel im Projekt genommen. FFFFFFFF fragt ohne Schlüssel",
     inspect_access_level: "Zugriffsebene",
     inspect_access_is: |level| match level {

@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::compose::{CommunicationMode, FormGroup, InputProblem};
 use zweidraehte_dissect::{ExpressionErrorKind, FindingKind, KeyName};
+use zweidraehte_inspect::AnalogReading;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 mod english;
@@ -444,6 +445,14 @@ pub struct Texts {
     /// Of which device, and whether it is a factory reset.
     pub inspect_reset_warning: fn(&str, bool) -> String,
     pub key_of_device: &'static str,
+    pub inspect_converter: &'static str,
+    pub inspect_analog_channel: &'static str,
+    pub inspect_analog_count: &'static str,
+    pub inspect_analog_read: &'static str,
+    pub inspect_analog_is: fn(&AnalogReading) -> String,
+    /// In volts.
+    pub inspect_bus_voltage: fn(f64) -> String,
+    pub inspect_pei_type: fn(u8) -> String,
     pub inspect_access_key_help: &'static str,
     pub inspect_access_level: &'static str,
     /// The level that was granted, 0 being the most.

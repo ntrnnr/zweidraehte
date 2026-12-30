@@ -820,6 +820,7 @@ fn assumed_device() -> Assumed {
     device.objects[0].push(held(pid::device::PROGMODE, UNSIGNED_CHAR, 1, &[0]));
     // Locked, and anybody has the level below that.
     device.access_keys = Some(vec![0x1122_3344, u32::MAX, u32::MAX]);
+    device.channels = vec![(1, 190), (4, 122)];
 
     let tables: [(u16, u32, &[u8]); 2] =
         [(1, 0x4080, &[0, 2, 0x08, 0x01, 0x08, 0x02]), (2, 0x40A0, &[0, 2, 1, 1, 2, 3])];

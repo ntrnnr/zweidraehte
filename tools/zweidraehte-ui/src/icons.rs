@@ -73,6 +73,7 @@ pub const READ: &str = regular::BOOK_OPEN;
 pub const WRITE: &str = regular::PENCIL_SIMPLE;
 pub const CALL: &str = regular::PLAY;
 pub const PROGRAMMING_MODE: &str = regular::LIGHTBULB;
+pub const MEASURE: &str = regular::GAUGE;
 pub const RESTART: &str = regular::POWER;
 pub const QUEUED: &str = regular::HOURGLASS;
 pub const STOP: &str = regular::STOP_CIRCLE;

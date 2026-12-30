@@ -448,6 +448,17 @@ fn memory_error(error: BusError) -> AccessError {
     error
 }
 
+/// Classify what reading the A/D converter failed with. A device that cannot do
+/// it answers with a count of zero, and does not say why (03/03/07 §3.5.2).
+fn analog_error(error: BusError, channel: u8) -> AccessError {
+    if matches!(error, BusError::DeviceError(0)) {
+        let message = format!("the device has no channel {channel}, or the sum of the readings is too high");
+        return AccessError::new(AccessErrorKind::ResourceUnavailable, message);
+    }
+
+    access_error(error)
+}
+
 /// Classify failures during connection and the initial descriptor read. An
 /// unacknowledged connect or unanswered descriptor read can indicate an absent
 /// device, as in
@@ -1008,7 +1019,7 @@ impl DeviceManagement for BusDeviceManagement<'_> {
 
     async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
         self.keep_registered().await;
-        self.connection()?.adc_read(channel, count).await.map_err(access_error)
+        self.connection()?.adc_read(channel, count).await.map_err(|error| analog_error(error, channel))
     }
 
     async fn delay(&mut self, milliseconds: u32) {
@@ -1316,6 +1327,12 @@ mod tests {
         // failing says nothing about the device.
         assert_eq!(kind(BusError::TransportClosed), AccessErrorKind::Failed);
         assert_eq!(kind(BusError::Disconnected), AccessErrorKind::Failed);
+    }
+
+    #[test]
+    fn a_channel_that_a_device_does_not_have_is_an_answer() {
+        assert_eq!(analog_error(BusError::DeviceError(0), 9).kind, AccessErrorKind::ResourceUnavailable);
+        assert_eq!(analog_error(BusError::Timeout, 9).kind, AccessErrorKind::Failed);
     }
 
     #[tokio::test]

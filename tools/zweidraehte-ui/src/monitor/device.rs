@@ -33,7 +33,9 @@ use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent};
 use zweidraehte_editor::monitor::{
     InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SearchRequest, SequenceBehind,
 };
-use zweidraehte_inspect::{AccessKey, Findings, MemoryService, Object, Property, Reading, Snapshot};
+use zweidraehte_inspect::{
+    AccessKey, AnalogMeaning, AnalogReading, Findings, MemoryService, Object, Property, Reading, Snapshot,
+};
 use zweidraehte_project::parse_access_key;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
@@ -58,6 +60,8 @@ const KEY_WIDTH: f32 = 100.0;
 /// The levels that a key can be set for. The one below them, 15, is what a
 /// device grants without one.
 const KEYED_LEVELS: std::ops::Range<u8> = 0..15;
+/// A request has six bits for the channel of an A/D converter.
+const HIGHEST_CHANNEL: u8 = 0x3F;
 /// The most that are read at once. A device gives a few hundred octets a second.
 const MOST_OCTETS: usize = 0x1_0000;
 /// How many octets of a value are in the list. The field for it has them all.
@@ -123,6 +127,7 @@ pub struct DevicePage {
     state: InspectionState,
     answer: Option<Vec<u8>>,
     restart_time: Option<Duration>,
+    analog: Option<AnalogReading>,
     synchronization: Synchronization,
     /// The synchronisation of several devices, until something else is asked.
     round: Option<Round>,
@@ -132,6 +137,8 @@ pub struct DevicePage {
     new_key: Option<NewKey>,
     /// What the last request was to set, by its level.
     sent_key: Option<(u8, AccessKey)>,
+    /// What to read of the A/D converter, while the form for it is open.
+    channel: Option<Channel>,
 
     /// What is still to be asked after that. A write to several places takes a
     /// request for each.
@@ -183,6 +190,11 @@ struct Round {
 struct Reset {
     erase_code: EraseCode,
     channel: String,
+}
+
+struct Channel {
+    number: String,
+    count: String,
 }
 
 struct NewKey {
@@ -267,6 +279,7 @@ impl DevicePage {
         if !is_in_round {
             self.answer = inspection.answer;
             self.restart_time = inspection.restart_time;
+            self.analog = inspection.analog;
         }
         if let Some(snapshot) = inspection.snapshot {
             self.known.insert(asked, snapshot);
@@ -611,6 +624,7 @@ impl DevicePage {
     fn forget_result(&mut self) {
         self.answer = None;
         self.restart_time = None;
+        self.analog = None;
     }
 
     /// Say how it goes. Returns whether to end it.
@@ -692,12 +706,22 @@ impl DevicePage {
             };
         }
 
+        let converter = Button::new(format!("{} {} …", icons::MEASURE, texts().inspect_converter));
+        if ui.add_enabled(self.device.is_some(), converter.selected(self.channel.is_some())).clicked() {
+            self.channel = match self.channel {
+                Some(_) => None,
+                // The bus voltage, evened out.
+                None => Some(Channel { number: "1".to_owned(), count: "8".to_owned() }),
+            };
+        }
+
         request
     }
 
     fn show_overview(&mut self, ui: &mut Ui, can_ask: bool, names: &Names) -> Option<InspectionRequest> {
         let reset = self.show_reset(ui, can_ask, names);
-        let request = self.show_new_key(ui, can_ask, names).or(reset);
+        let key = self.show_new_key(ui, can_ask, names);
+        let request = self.show_channel(ui, can_ask).or(key).or(reset);
 
         if let Some(time) = self.restart_time {
             ui.label((texts().inspect_restarts)(time.as_secs()));
@@ -793,6 +817,33 @@ impl DevicePage {
         self.new_key = None;
 
         Some(request)
+    }
+
+    /// The form for the A/D converter, with what was measured last. It stays, as
+    /// one reading is seldom enough.
+    fn show_channel(&mut self, ui: &mut Ui, can_ask: bool) -> Option<InspectionRequest> {
+        let mask_version = self.device.and_then(|device| self.known.get(&device)).map(|known| known.mask_version);
+        let Channel { number, count } = self.channel.as_mut()?;
+
+        let request = ui.horizontal_wrapped(|ui| {
+            text_field(ui, texts().inspect_analog_channel, "analog channel", number, "1", NUMBER_WIDTH);
+            text_field(ui, texts().inspect_analog_count, "analog count", count, "8", NUMBER_WIDTH);
+            let channel = number.trim().parse().ok().filter(|channel| *channel <= HIGHEST_CHANNEL);
+            let count = count.trim().parse().ok().filter(|count| *count > 0);
+
+            let read = Button::new(format!("{} {}", icons::MEASURE, texts().inspect_analog_read));
+            let is_read = ui.add_enabled(can_ask && channel.is_some() && count.is_some(), read).clicked();
+            if let Some((reading, mask_version)) = self.analog.zip(mask_version) {
+                ui.label(analog_text(&reading, mask_version));
+            }
+
+            let (channel, count) = channel.zip(count).filter(|_| is_read)?;
+
+            Some(InspectionRequest::ReadAnalog { channel, count })
+        });
+        ui.separator();
+
+        request.inner
     }
 
     // ================================================================================
@@ -1479,6 +1530,18 @@ fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names) -> String {
     }
 }
 
+/// The sum as the device gave it, the mean, and what that stands for.
+fn analog_text(reading: &AnalogReading, mask_version: u16) -> String {
+    let measured = (texts().inspect_analog_is)(reading);
+    let meaning = match reading.meaning(mask_version) {
+        Some(AnalogMeaning::BusVoltage(volts)) => (texts().inspect_bus_voltage)(volts),
+        Some(AnalogMeaning::PeiType(pei_type)) => (texts().inspect_pei_type)(pei_type),
+        _ => return measured,
+    };
+
+    format!("{measured} · {meaning}")
+}
+
 fn is_under_way(state: &InspectionState) -> bool {
     *state == InspectionState::UnderWay
 }
@@ -1832,5 +1895,13 @@ mod tests {
 
         assert_eq!(runs(&edits), [(0x10, vec![1, 2]), (0x13, vec![3])]);
         assert!(runs(&BTreeMap::new()).is_empty());
+    }
+
+    #[test]
+    fn a_voltage_is_told_only_where_it_is_known() {
+        let reading = AnalogReading::new(1, 8, 1523);
+
+        assert_eq!(analog_text(&reading, 0x0021), "Channel 1: sum 1523, mean 190.4 · about 28.6 V");
+        assert_eq!(analog_text(&reading, 0x0705), "Channel 1: sum 1523, mean 190.4");
     }
 }

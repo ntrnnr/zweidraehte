@@ -2694,6 +2694,30 @@ fn a_device_is_asked_for_access_and_given_another_key() {
     read_with(&mut harness, "FFFFFFFF", "0 (full access)");
 }
 
+#[test]
+fn a_channel_of_the_converter_is_read() {
+    let mut harness = device_page();
+    press_tab(&mut harness, "Overview");
+    press_button(&mut harness, &format!("{} A/D converter …", icons::MEASURE));
+    let read = format!("{} Read channel", icons::MEASURE);
+    press_button(&mut harness, &read);
+    wait_for_device(&mut harness);
+    harness.get_by_label("Channel 1: sum 1520, mean 190.0");
+
+    let channel = texts().inspect_analog_channel;
+    type_property(&mut harness, channel, "4");
+    press_button(&mut harness, &read);
+    wait_for_device(&mut harness);
+    harness.get_by_label("Channel 4: sum 976, mean 122.0 · PEI type 10");
+
+    type_property(&mut harness, channel, "64");
+    assert!(is_disabled(&harness, &read), "there is no room for that");
+    type_property(&mut harness, channel, "9");
+    press_button(&mut harness, &read);
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Failed").is_some());
+    assert!(harness.query_by_label_contains("mean").is_none(), "that was another channel");
+}
+
 /// What the project programs a device with is what it is looked into with.
 #[test]
 fn the_access_keys_of_the_project_are_listed_and_used() {
@@ -2930,6 +2954,11 @@ fn the_page_for_a_device_can_be_drawn() {
     wait_for_device(&mut harness);
     press_button(&mut harness, &format!("{} BCU keys …", icons::KEY));
     save_picture(&mut harness, "device-access-key");
+    press_button(&mut harness, &format!("{} BCU keys …", icons::KEY));
+    press_button(&mut harness, &format!("{} A/D converter …", icons::MEASURE));
+    press_button(&mut harness, &format!("{} Read channel", icons::MEASURE));
+    wait_for_device(&mut harness);
+    save_picture(&mut harness, "device-converter");
     press_tab(&mut harness, "Properties");
     fold_object(&mut harness, 0);
     save_picture(&mut harness, "device-before-a-scan");

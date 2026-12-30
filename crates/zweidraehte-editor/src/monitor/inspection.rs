@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zweidraehte_client::{BusDeviceManagement, IndividualAddress, KnxBus};
 use zweidraehte_download::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement};
-use zweidraehte_inspect::{AccessKey, Findings, Inspector, MemoryService, Reading, ScanEnd, Snapshot};
+use zweidraehte_inspect::{AccessKey, AnalogReading, Findings, Inspector, MemoryService, Reading, ScanEnd, Snapshot};
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use super::sequences::ProjectSequences;
@@ -74,6 +74,12 @@ pub enum InspectionRequest {
         address: u32,
         data: Vec<u8>,
     },
+    /// Read a channel of the A/D converter several times. The result is in
+    /// [`Inspection::analog`].
+    ReadAnalog {
+        channel: u8,
+        count: u8,
+    },
     /// Have the device ask for `key` for access at `level`, or for none with
     /// [`AccessKey::UNSET`]. The project takes no note of it.
     SetAccessKey {
@@ -109,6 +115,7 @@ impl InspectionRequest {
             | Self::FindProperty { .. }
             | Self::ReadProperties(_)
             | Self::ReadMemory { .. }
+            | Self::ReadAnalog { .. }
             | Self::Synchronize { .. } => false,
         }
     }
@@ -158,6 +165,9 @@ pub struct Inspection {
     pub answer: Option<Vec<u8>>,
     /// How long the device takes to restart, as it says itself.
     pub restart_time: Option<Duration>,
+    /// The result of [`InspectionRequest::ReadAnalog`]. It is no part of the
+    /// snapshot, as it is only true for a moment.
+    pub analog: Option<AnalogReading>,
     /// The result of [`InspectionRequest::Synchronize`].
     pub sequences: Option<SynchronizedSequences>,
     /// The request failed because of this. The user can accept it with
@@ -395,6 +405,13 @@ async fn fulfil<D: DeviceManagement>(
         }
         InspectionRequest::SetAccessKey { level, key } => {
             inspector.set_access_key(level, key).await.map(|()| ScanEnd::Complete)
+        }
+        InspectionRequest::ReadAnalog { channel, count } => {
+            inspector.read_analog(channel, count).await.map(|reading| {
+                lock(&shared.inspection).analog = Some(reading);
+
+                ScanEnd::Complete
+            })
         }
         InspectionRequest::Restart => inspector.restart().await.map(|()| ScanEnd::Complete),
         InspectionRequest::MasterReset { erase_code, channel } => {

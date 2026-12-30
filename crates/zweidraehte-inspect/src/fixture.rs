@@ -56,6 +56,9 @@ pub struct Assumed {
     pub access_keys: Option<Vec<u32>>,
     /// What the connection was granted.
     pub level: usize,
+    /// The channels of its A/D converter with what each measures. A device that
+    /// has none does not know the service.
+    pub channels: Vec<(u8, u8)>,
     /// How many more requests get an answer before it is gone for good.
     pub answers_left: Option<usize>,
     /// The request that goes unanswered once, by its number.
@@ -82,6 +85,7 @@ impl Assumed {
             knows_properties: true,
             access_keys: None,
             level: 0,
+            channels: Vec::new(),
             answers_left: None,
             loses: None,
             max_apdu: 15,
@@ -321,8 +325,13 @@ impl DeviceManagement for Assumed {
         Ok(level)
     }
 
-    async fn read_adc(&mut self, _channel: u8, _count: u8) -> AccessResult<u16> {
-        unreachable!("that is not asked for")
+    async fn read_adc(&mut self, channel: u8, count: u8) -> AccessResult<u16> {
+        self.request(!self.channels.is_empty())?;
+        let measured = self.channels.iter().find(|(known, _)| *known == channel);
+
+        measured
+            .map(|(_, value)| u16::from(*value) * u16::from(count))
+            .ok_or_else(|| refused(AccessErrorKind::ResourceUnavailable))
     }
 
     async fn delay(&mut self, _milliseconds: u32) {}

@@ -19,7 +19,10 @@ use crate::fixture::{
     Assumed, AssumedBus, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table,
 };
 use crate::search::merge_programming_mode;
-use crate::{AccessKey, Findings, InProgrammingMode, Inspector, MemoryService, Presence, Reading, ScanEnd, Snapshot};
+use crate::{
+    AccessKey, AnalogMeaning, AnalogReading, Findings, InProgrammingMode, Inspector, MemoryService, Presence, Reading,
+    ScanEnd, Snapshot,
+};
 
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
@@ -711,4 +714,41 @@ fn an_access_key_is_set_from_the_level_that_was_granted() {
 #[test]
 fn a_key_does_not_get_into_a_log() {
     assert!(!format!("{KEY:?}").contains("1234"));
+}
+
+// ================================================================================
+// A/D converter
+// ================================================================================
+
+#[test]
+fn a_channel_is_read_and_one_that_is_missing_is_refused() {
+    let mut device = Assumed::new(0x0012, Vec::new());
+    device.channels = vec![(1, 190)];
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        assert!(inspector.read_analog(2, 8).await.is_err());
+
+        let reading = inspector.read_analog(1, 8).await.expect("the device has it");
+        assert_eq!(reading, AnalogReading::new(1, 8, 1520));
+    });
+    assert_eq!(device.connections, 1, "a refusal does not end the connection");
+}
+
+#[test]
+fn a_measured_value_has_a_unit_where_one_is_laid_down() {
+    let voltage = AnalogReading::new(1, 8, 1520);
+    for mask_version in [0x0010, 0x0012, 0x0021, 0x1012] {
+        let Some(AnalogMeaning::BusVoltage(volts)) = voltage.meaning(mask_version) else {
+            panic!("{mask_version:04X}")
+        };
+        assert!((volts - 28.5).abs() < 0.001, "{volts}");
+    }
+    assert_eq!(voltage.meaning(0x07B0), None);
+
+    let pei = |sum| AnalogReading::new(4, 2, sum).meaning(0x07B0);
+    assert_eq!(pei(0), Some(AnalogMeaning::PeiType(0)));
+    assert_eq!(pei(244), Some(AnalogMeaning::PeiType(10)));
+    assert_eq!(pei(1022), None, "this converter has more than 8 bits");
+    assert_eq!(AnalogReading::new(2, 1, 100).meaning(0x0012), None);
 }

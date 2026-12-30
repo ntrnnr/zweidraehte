@@ -33,6 +33,7 @@
 //! ```
 
 mod access_key;
+mod analog;
 #[cfg(any(test, feature = "test-fixtures"))]
 pub mod fixture;
 mod inspector;
@@ -45,6 +46,7 @@ mod tables;
 mod tests;
 
 pub use access_key::AccessKey;
+pub use analog::{AnalogMeaning, AnalogReading};
 pub use inspector::{Inspector, ScanEnd};
 pub use memory::MemoryService;
 pub use search::{BusSearch, Findings, InProgrammingMode, Presence};
