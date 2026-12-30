@@ -2,8 +2,6 @@
 //!
 //! Keys are hidden until the user asks for them, as somebody may look over the
 //! shoulder. They can be copied without that.
-//!
-//! TODO: The access keys of a project, which are no keys of Data Secure.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
@@ -16,7 +14,8 @@ use zweidraehte_client::IndividualAddress;
 use zweidraehte_dissect::{KeyKind, KnownKey};
 use zweidraehte_editor::keyring::write_secrets;
 use zweidraehte_editor::monitor::{
-    InspectedDevice, IpCredentialKind, ListedDevice, SequenceBehind, StoredSequences, SynchronizedSequences,
+    InspectedDevice, IpCredentialKind, ListedAccessKey, ListedDevice, SequenceBehind, StoredSequences,
+    SynchronizedSequences,
 };
 use zweidraehte_editor::{Session, error_message};
 
@@ -64,6 +63,7 @@ enum Tab {
     Devices,
     Groups,
     Ip,
+    Access,
 }
 
 /// The sequence numbers in the files of the project.
@@ -199,6 +199,7 @@ impl KeyringPage {
             (Tab::Devices, icons::DEVICE, texts().devices),
             (Tab::Groups, icons::GROUP_ADDRESSES, texts().group_addresses),
             (Tab::Ip, icons::IP_SECURITY, texts().ip_security),
+            (Tab::Access, icons::ACCESS_KEYS, texts().access_keys),
         ];
         choose_tab(ui, &mut self.tab, &tabs);
     }
@@ -260,6 +261,7 @@ impl KeyringPage {
             }
             Tab::Groups => (groups(protection), &texts().keyring_groups[..], &[ADDRESS_WIDTH, NAME_WIDTH, 80.0][..]),
             Tab::Ip => (credentials(protection), &texts().keyring_ip[..], &[ADDRESS_WIDTH, NAME_WIDTH, 260.0][..]),
+            Tab::Access => (access_keys(protection), &texts().keyring_access[..], &[ADDRESS_WIDTH, NAME_WIDTH][..]),
         };
         if rows.is_empty() {
             ui.centered_and_justified(|ui| ui.weak(texts().keyring_empty));
@@ -377,6 +379,7 @@ impl KeyringPage {
             Tab::Devices => protection.keys.devices().into_iter().next().is_some(),
             Tab::Groups => protection.keys.groups().next().is_some(),
             Tab::Ip => !protection.keys.ip_credentials().is_empty(),
+            Tab::Access => !protection.keys.access_keys().is_empty(),
         }
     }
 
@@ -385,6 +388,7 @@ impl KeyringPage {
             Tab::Devices => texts().devices,
             Tab::Groups => texts().group_addresses,
             Tab::Ip => texts().ip_security,
+            Tab::Access => texts().access_keys,
         };
         let dialog = AsyncFileDialog::new()
             .set_title(texts().keyring_as_csv)
@@ -459,6 +463,12 @@ impl KeyringPage {
                         credential.text.as_str().unwrap_or_default().to_owned(),
                     ]
                 }));
+            }
+            Tab::Access => {
+                records.push(owned(&texts().keyring_access));
+
+                let keys = protection.keys.access_keys().iter();
+                records.extend(keys.map(|known| access_cells(protection, known).into()));
             }
         }
 
@@ -599,7 +609,11 @@ impl KeyringPage {
                         let name = (texts().synchronize_with)(&(texts().send_key)(&key));
                         let button = Button::new(format!("{} {name}", icons::RELOAD));
                         if ui.add_enabled(can_ask, button).clicked() {
-                            action = Some(RowAction::SynchronizeWith(InspectedDevice { address, credential }));
+                            action = Some(RowAction::SynchronizeWith(InspectedDevice {
+                                address,
+                                credential,
+                                access_key: None,
+                            }));
                         }
                     }
                 });
@@ -658,7 +672,8 @@ fn likeliest(protection: Protection<'_>, devices: impl IntoIterator<Item = Indiv
     let devices = devices.into_iter().filter_map(|address| {
         let (_, credential) = protection.keys.credentials(address).into_iter().next()?;
 
-        Some(InspectedDevice { address, credential })
+        // The numbers are given to anybody, whatever the access level.
+        Some(InspectedDevice { address, credential, access_key: None })
     });
 
     devices.collect()
@@ -748,4 +763,28 @@ fn credentials(protection: Protection<'_>) -> Vec<Row> {
     };
 
     protection.keys.ip_credentials().iter().map(row).collect()
+}
+
+/// Device, name and key.
+fn access_cells(protection: Protection<'_>, known: &ListedAccessKey) -> [String; 3] {
+    let name = match known.device {
+        Some(device) => protection.names.device_name(device).unwrap_or_default().to_string(),
+        None => texts().all_other_devices.to_owned(),
+    };
+
+    [known.device.map(|device| device.to_string()).unwrap_or_default(), name, format!("{:08X}", known.key.get())]
+}
+
+fn access_keys(protection: Protection<'_>) -> Vec<Row> {
+    let row = |known: &ListedAccessKey| {
+        let [device, name, key] = access_cells(protection, known);
+
+        Row {
+            cells: vec![Cell::plain(device), Cell::plain(name), Cell { text: key.clone(), look: Look::Secret }],
+            secrets: vec![(texts().access_key.to_owned(), key)],
+            ..Row::default()
+        }
+    };
+
+    protection.keys.access_keys().iter().map(row).collect()
 }

@@ -802,7 +802,7 @@ fn a_telegram_does_not_outlive_its_connection() {
 // ================================================================================
 
 fn inspected() -> InspectedDevice {
-    InspectedDevice { address: IndividualAddress::new(1, 1, 5), credential: Credential::Plain }
+    InspectedDevice { address: IndividualAddress::new(1, 1, 5), credential: Credential::Plain, access_key: None }
 }
 
 #[test]

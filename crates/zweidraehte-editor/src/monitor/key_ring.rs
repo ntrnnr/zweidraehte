@@ -9,6 +9,7 @@ use zweidraehte_client::{GroupAddress, IndividualAddress};
 use zweidraehte_dissect::{KeyKind, KeyName, KeyOwner, Keys, KnownKey};
 use zweidraehte_download::access::Credential;
 use zweidraehte_ets_files::keyring::Keyring;
+use zweidraehte_inspect::AccessKey;
 use zweidraehte_project::{
     KeyId, KeyKind as StoredKind, KeyMaterialSource, KeyRecord, KeyScope, KeyStoreError, NetSecurityPolicy,
     ProjectStore, parse_serial,
@@ -31,6 +32,17 @@ pub struct KeyRing {
     groups: BTreeMap<GroupAddress, GroupKeys>,
     devices: Vec<DeviceKeys>,
     ip: Vec<IpCredential>,
+    access: Vec<ListedAccessKey>,
+}
+
+/// The key that a device grants an access level for. It secures no telegram,
+/// so no keyring file has any.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ListedAccessKey {
+    /// `None` for all devices of the project that have none of their own.
+    pub device: Option<IndividualAddress>,
+    pub key: AccessKey,
 }
 
 /// What KNX IP Secure takes to get into a device, or to take part in routing.
@@ -145,8 +157,29 @@ impl ProjectEditor {
 
         let mut ring = KeyRing::of_project(self, &keys)?;
         ring.ip = self.ip_credentials()?;
+        ring.access = self.access_keys(&keys)?;
 
         Ok(ring)
+    }
+
+    /// That of the project first. Those of devices without an address are left
+    /// out, as nobody can ask one of them.
+    fn access_keys(&self, stored: &dyn KeyMaterialSource) -> StoredResult<Vec<ListedAccessKey>> {
+        let devices = self.project().devices.values();
+        let devices =
+            devices.filter_map(|device| Some((Some(device.address?), KeyScope::Device(device.id.to_string()))));
+
+        let mut keys = Vec::new();
+        for (device, scope) in std::iter::once((None, KeyScope::Project)).chain(devices) {
+            let Some(record) = stored.read(&KeyId { scope, kind: StoredKind::AccessKey }, None)? else { continue };
+            let octets = record.value.as_slice();
+            let octets = <[u8; 4]>::try_from(octets)
+                .map_err(|_| KeyStoreError::InvalidLength { expected: 4, actual: octets.len() })?;
+
+            keys.push(ListedAccessKey { device, key: AccessKey::new(u32::from_be_bytes(octets)) });
+        }
+
+        Ok(keys)
     }
 
     fn ip_credentials(&self) -> Result<Vec<IpCredential>> {
@@ -299,6 +332,11 @@ impl KeyRing {
             self.add_device(device);
         }
 
+        for key in others.access {
+            if !self.access.iter().any(|known| known.device == key.device) {
+                self.access.push(key);
+            }
+        }
         self.ip.extend(others.ip);
         // The same from two files, or from one of a project that is open.
         let mut seen: Vec<IpCredential> = Vec::new();
@@ -326,7 +364,7 @@ impl KeyRing {
             groups.map(|(address, group)| (address, GroupKeys { is_secured: None, keys: replaced(group.keys) }));
         let devices = before.devices.into_iter().map(|device| DeviceKeys { keys: replaced(device.keys), ..device });
 
-        self.with(Self { groups: groups.collect(), devices: devices.collect(), ip: Vec::new() })
+        self.with(Self { groups: groups.collect(), devices: devices.collect(), ip: Vec::new(), access: Vec::new() })
     }
 
     pub fn is_empty(&self) -> bool {
@@ -377,6 +415,18 @@ impl KeyRing {
         });
 
         groups.filter(|group| group.is_secured || !group.keys.is_empty())
+    }
+
+    pub fn access_keys(&self) -> &[ListedAccessKey] {
+        &self.access
+    }
+
+    /// The key that the project programs the device at `address` with: its own,
+    /// else that of the project.
+    pub fn access_key(&self, address: IndividualAddress) -> Option<ListedAccessKey> {
+        let of = |device| self.access.iter().find(|key| key.device == device).copied();
+
+        of(Some(address)).or_else(|| of(None))
     }
 
     pub fn ip_credentials(&self) -> &[IpCredential] {
@@ -706,5 +756,21 @@ mod tests {
         assert_eq!(names(after.of_device(BUTTON)), ["Tool key of 1.1.10 (replaced)"]);
         assert_eq!(names(after.of_group(LIGHTS)), ["Group key of 1/0/1"]);
         assert_eq!(before.clone().after(before.clone()), before, "nothing changes without a reason");
+    }
+    #[test]
+    fn a_device_without_an_access_key_takes_that_of_the_project() {
+        let (_directory, mut editor) = bench();
+        assert_eq!(ring(&editor).access_key(BUTTON), None);
+
+        editor.replace_key(&EditableKey::AccessKey(None), "11223344").expect("it is a key");
+        let of_project = ListedAccessKey { device: None, key: AccessKey::new(0x1122_3344) };
+        assert_eq!(ring(&editor).access_key(BUTTON), Some(of_project));
+
+        editor.replace_key(&EditableKey::AccessKey(Some(id("button"))), "55667788").expect("it is a key");
+        let own = ListedAccessKey { device: Some(BUTTON), key: AccessKey::new(0x5566_7788) };
+        let both = ring(&editor);
+        assert_eq!(both.access_keys(), [of_project, own]);
+        assert_eq!(both.access_key(BUTTON), Some(own));
+        assert!(!format!("{both:?}").contains(&0x5566_7788.to_string()), "a log has no keys");
     }
 }

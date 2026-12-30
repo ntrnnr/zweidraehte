@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use zweidraehte_client::{BusDeviceManagement, IndividualAddress, KnxBus};
 use zweidraehte_download::access::{AccessError, AccessErrorKind, AccessResult, Credential, DeviceManagement};
-use zweidraehte_inspect::{Findings, Inspector, MemoryService, ScanEnd, Snapshot};
+use zweidraehte_inspect::{AccessKey, Findings, Inspector, MemoryService, Reading, ScanEnd, Snapshot};
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 
 use super::sequences::ProjectSequences;
@@ -74,6 +74,12 @@ pub enum InspectionRequest {
         address: u32,
         data: Vec<u8>,
     },
+    /// Have the device ask for `key` for access at `level`, or for none with
+    /// [`AccessKey::UNSET`]. The project takes no note of it.
+    SetAccessKey {
+        level: u8,
+        key: AccessKey,
+    },
     /// Bring the stored sequence numbers to those of the device, by what a
     /// secured connection starts with (S-A_Sync, 03/03/07 §5.3.2). The result is
     /// in [`Inspection::sequences`]. Stored numbers are only ever raised, as
@@ -92,7 +98,7 @@ impl InspectionRequest {
     /// does is not known, so it counts as well.
     pub fn changes_device(&self) -> bool {
         match self {
-            Self::WriteProperty { .. } | Self::WriteMemory { .. } => true,
+            Self::WriteProperty { .. } | Self::WriteMemory { .. } | Self::SetAccessKey { .. } => true,
             Self::CallFunction { is_read, .. } => !is_read,
             Self::MasterReset { erase_code, .. } => *erase_code != EraseCode::Confirmed,
             Self::Overview
@@ -134,6 +140,8 @@ pub struct InspectedDevice {
     /// A secured connection takes sequence numbers from the project, see
     /// [`Capture::set_project`](super::Capture::set_project).
     pub credential: Credential,
+    /// What to ask for an access level with, if the device has any.
+    pub access_key: Option<AccessKey>,
 }
 
 /// What became of the last request to a device or [search](super::Capture::search),
@@ -321,7 +329,7 @@ pub(super) async fn perform<D: DeviceManagement>(
 
 async fn fulfil<D: DeviceManagement>(
     device: &mut D,
-    Job { device: InspectedDevice { credential, .. }, request }: Job,
+    Job { device: InspectedDevice { credential, access_key, .. }, request }: Job,
     shared: &Shared,
     sequences: &ProjectSequences,
     progress: &mpsc::UnboundedSender<()>,
@@ -352,6 +360,22 @@ async fn fulfil<D: DeviceManagement>(
     let known = lock(&shared.inspection).snapshot.take().filter(|known| known.mask_version == mask_version);
     let mut snapshot = known.unwrap_or_else(|| Snapshot::new(mask_version));
 
+    // One that did not answer to a key has no levels, most likely. The overview
+    // is there to find out.
+    let is_worth_it = matches!(snapshot.access_level, Reading::NotRead | Reading::Read(_))
+        || matches!(request, InspectionRequest::Overview | InspectionRequest::SetAccessKey { .. });
+    match access_key {
+        Some(key) if is_worth_it => {
+            if let Err(error) = inspector.authorize(&mut snapshot, key).await {
+                lock(&shared.inspection).snapshot = Some(snapshot);
+                return Err(error);
+            }
+        }
+        // It is about the key of a connection before this one.
+        None if snapshot.access_level.value().is_some() => snapshot.access_level = Reading::NotRead,
+        _ => {}
+    }
+
     let mut shown = Instant::now();
     let follow = |snapshot: &Snapshot| {
         shared.follow(&mut shown, progress, |inspection| inspection.snapshot = Some(snapshot.clone()))
@@ -368,6 +392,9 @@ async fn fulfil<D: DeviceManagement>(
         InspectionRequest::Overview => inspector.read_overview(&mut snapshot, follow).await,
         InspectionRequest::SetProgrammingMode(is_on) => {
             inspector.set_programming_mode(&mut snapshot, is_on).await.map(|()| ScanEnd::Complete)
+        }
+        InspectionRequest::SetAccessKey { level, key } => {
+            inspector.set_access_key(level, key).await.map(|()| ScanEnd::Complete)
         }
         InspectionRequest::Restart => inspector.restart().await.map(|()| ScanEnd::Complete),
         InspectionRequest::MasterReset { erase_code, channel } => {

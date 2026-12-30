@@ -171,6 +171,7 @@ pub const ON: Icon = Icon::outline(regular::CHECK, Tint::Slate);
 pub const LINK: Icon = Icon::outline(regular::ARROWS_LEFT_RIGHT, Tint::Blue);
 pub const CERTIFICATE: Icon = Icon::filled(fill::CERTIFICATE, Tint::Amber);
 pub const KEYRING: Icon = Icon::outline(regular::KEY, Tint::Amber);
+pub const ACCESS_KEYS: Icon = Icon::outline(regular::LOCK_KEY, Tint::Slate);
 pub const IP_SECURITY: Icon = Icon::outline(regular::PLUGS, Tint::Violet);
 pub const SECURED: Icon = Icon::filled(fill::SHIELD_CHECK, Tint::Slate);
 

@@ -399,6 +399,11 @@ pub struct Texts {
     pub keyring_groups: [&'static str; 4],
     /// Device, name, what it is, and the credential.
     pub keyring_ip: [&'static str; 4],
+    /// Device, name and key.
+    pub keyring_access: [&'static str; 3],
+    pub access_keys: &'static str,
+    /// Has the key of the project, which those without one of their own take.
+    pub all_other_devices: &'static str,
     /// Stands before the first and the other keys of a row.
     pub key_replaced: &'static str,
     pub key_missing: &'static str,
@@ -438,6 +443,19 @@ pub struct Texts {
     pub inspect_channel: &'static str,
     /// Of which device, and whether it is a factory reset.
     pub inspect_reset_warning: fn(&str, bool) -> String,
+    pub key_of_device: &'static str,
+    pub inspect_access_key_help: &'static str,
+    pub inspect_access_level: &'static str,
+    /// The level that was granted, 0 being the most.
+    pub inspect_access_is: fn(u8) -> String,
+    pub inspect_no_access_levels: &'static str,
+    pub inspect_key_level: &'static str,
+    pub inspect_new_key: &'static str,
+    pub inspect_set_key: &'static str,
+    pub inspect_remove_key: &'static str,
+    pub inspect_remove_key_help: &'static str,
+    /// Of which device.
+    pub inspect_new_key_warning: fn(&str) -> String,
     /// How many seconds the device takes to restart.
     pub inspect_restarts: fn(u64) -> String,
     pub inspect_find_tables: &'static str,

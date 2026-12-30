@@ -19,7 +19,7 @@ use crate::fixture::{
     Assumed, AssumedBus, FUNCTION, GENERIC_16, Held, UNSIGNED_INT, device_object, families, held, object, table,
 };
 use crate::search::merge_programming_mode;
-use crate::{Findings, InProgrammingMode, Inspector, MemoryService, Presence, Reading, ScanEnd, Snapshot};
+use crate::{AccessKey, Findings, InProgrammingMode, Inspector, MemoryService, Presence, Reading, ScanEnd, Snapshot};
 
 fn block_on<F: Future>(future: F) -> F::Output {
     let mut context = Context::from_waker(Waker::noop());
@@ -631,4 +631,84 @@ fn each_device_in_programming_mode_is_listed_once() {
     let expected =
         [device(on_line(7), None), device(factory, None), device(factory, Some(new)), device(factory, Some(newer))];
     assert_eq!(found, expected);
+}
+
+// ================================================================================
+// Access levels
+// ================================================================================
+
+const KEY: AccessKey = AccessKey::new(0x1234_5678);
+
+/// What a device with these keys grants for [`KEY`].
+fn granted(access_keys: Option<Vec<u32>>) -> Reading<u8> {
+    let mut device = Assumed::new(0x0701, vec![device_object()]);
+    device.access_keys = access_keys;
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        inspector.authorize(&mut snapshot, KEY).await.expect("the device stays");
+        inspector.find_property(&mut snapshot, 0, 11).await.expect("it answers to the next request");
+    });
+    if let Reading::Read(level) = snapshot.access_level {
+        assert_eq!(device.level, usize::from(level), "the connection was left with something else");
+    }
+
+    snapshot.access_level
+}
+
+#[test]
+fn a_connection_has_the_better_of_its_key_and_none() {
+    let (unset, key) = (AccessKey::UNSET.get(), KEY.get());
+
+    assert_eq!(granted(Some(vec![key, unset, unset])), Reading::Read(0));
+    assert_eq!(granted(Some(vec![unset, unset, unset])), Reading::Read(0), "it was never locked");
+    assert_eq!(granted(Some(vec![5, key, unset])), Reading::Read(1));
+    assert_eq!(granted(Some(vec![5, 6, 7])), Reading::Read(3), "nobody knows the key");
+}
+
+#[test]
+fn a_device_without_access_levels_goes_on_without_a_key() {
+    let level = granted(None);
+
+    assert!(matches!(level, Reading::Failed(_)), "{level:?}");
+}
+
+/// The device forgets it with the connection.
+#[test]
+fn a_reconnection_is_authorized_again() {
+    let mut device = Assumed::new(0x0701, vec![device_object()]);
+    device.access_keys = Some(vec![KEY.get(), 7, 8]);
+    // Two are for the key and for what it found, the third one is lost.
+    device.loses = Some(1);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        inspector.authorize(&mut snapshot, KEY).await.expect("the device stays");
+        inspector.find_property(&mut snapshot, 0, 11).await.expect("it comes back");
+    });
+
+    assert_eq!((device.connections, device.level), (2, 0));
+}
+
+#[test]
+fn an_access_key_is_set_from_the_level_that_was_granted() {
+    let mut device = Assumed::new(0x0701, vec![device_object()]);
+    device.access_keys = Some(vec![5, KEY.get(), u32::MAX]);
+    let mut snapshot = Snapshot::new(device.descriptor);
+
+    block_on(async {
+        let mut inspector = Inspector::open(&mut device, Credential::Plain).await.expect("the device is there");
+        inspector.authorize(&mut snapshot, KEY).await.expect("the device stays");
+        assert!(inspector.set_access_key(0, AccessKey::UNSET).await.is_err(), "that is above it");
+        inspector.set_access_key(1, AccessKey::UNSET).await.expect("that is its own");
+    });
+
+    assert_eq!(device.access_keys, Some(vec![5, u32::MAX, u32::MAX]));
+}
+
+#[test]
+fn a_key_does_not_get_into_a_log() {
+    assert!(!format!("{KEY:?}").contains("1234"));
 }

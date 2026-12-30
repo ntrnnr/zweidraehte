@@ -329,6 +329,9 @@ pub const TEXTS: Texts = Texts {
     keyring_devices: ["Address", "Name", "Serial number", "Tool key", "FDSK", "Next number", "Result"],
     keyring_groups: ["Address", "Name", "Secured", "Key"],
     keyring_ip: ["Device", "Name", "For", "Password or key"],
+    keyring_access: ["Device", "Name", "Key"],
+    access_keys: "BCU keys",
+    all_other_devices: "All other devices",
     key_replaced: "replaced",
     key_missing: "none",
     keyring_empty: "No keys of this kind are known. They come from a project or from a keyring file.",
@@ -381,6 +384,24 @@ pub const TEXTS: Texts = Texts {
         let key = if is_factory_reset { " The key it was delivered with is valid again." } else { "" };
 
         format!("{device} loses this for good.{key} The project does not take note of it.")
+    },
+    key_of_device: "Device key",
+    inspect_access_key_help: "What the device is asked for access with. If this is empty, the key in the project is taken. FFFFFFFF asks without a key",
+    inspect_access_level: "Access level",
+    inspect_access_is: |level| match level {
+        0 => "0 (full access)".to_owned(),
+        level => level.to_string(),
+    },
+    inspect_no_access_levels: "unknown, the device does not answer to a key",
+    inspect_key_level: "Level (0: full access)",
+    inspect_new_key: "New BCU key",
+    inspect_set_key: "Set",
+    inspect_remove_key: "Remove",
+    inspect_remove_key_help: "Anybody has this level afterwards",
+    inspect_new_key_warning: |device| {
+        format!(
+            "Whoever does not have the key can no longer program {device}. The project does not take note of it, so it has to be entered there as well."
+        )
     },
     inspect_restarts: |seconds| format!("The device needs up to {seconds} s to restart"),
     inspect_find_tables: "Find tables",

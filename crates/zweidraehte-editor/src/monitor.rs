@@ -70,7 +70,9 @@ pub use files::{CaptureFileError, CaptureFormat};
 pub use inspection::{
     InspectedDevice, Inspection, InspectionRequest, InspectionState, SequenceBehind, SynchronizedSequences,
 };
-pub use key_ring::{IpCredential, IpCredentialKind, KeyRing, ListedDevice, ListedGroup, StoredSequences};
+pub use key_ring::{
+    IpCredential, IpCredentialKind, KeyRing, ListedAccessKey, ListedDevice, ListedGroup, StoredSequences,
+};
 pub use masks::Masks;
 pub use openings::Openings;
 pub use own::OwnTraffic;
@@ -816,6 +818,8 @@ fn assumed_device() -> Assumed {
     let mut device = families().into_iter().find(is_system_b).expect("the family is among them");
     device.memory = (0x4000..0x4100).map(|address| (address, address as u8)).collect();
     device.objects[0].push(held(pid::device::PROGMODE, UNSIGNED_CHAR, 1, &[0]));
+    // Locked, and anybody has the level below that.
+    device.access_keys = Some(vec![0x1122_3344, u32::MAX, u32::MAX]);
 
     let tables: [(u16, u32, &[u8]); 2] =
         [(1, 0x4080, &[0, 2, 0x08, 0x01, 0x08, 0x02]), (2, 0x40A0, &[0, 2, 1, 1, 2, 3])];

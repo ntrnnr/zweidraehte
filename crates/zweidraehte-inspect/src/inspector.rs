@@ -14,7 +14,7 @@ use zweidraehte_proto::pid;
 
 use crate::snapshot::is_refusal;
 use crate::tables::association_table;
-use crate::{MemoryService, Object, Property, Reading, Snapshot, Value};
+use crate::{AccessKey, MemoryService, Object, Property, Reading, Snapshot, Value};
 
 /// The highest index a device is asked for, of objects and of properties. The
 /// standard services have one octet for either.
@@ -75,6 +75,8 @@ pub enum ScanEnd {
 pub struct Inspector<'d, D> {
     device: &'d mut D,
     credential: Credential,
+    /// Each connection has to be authorized anew.
+    access_key: Option<AccessKey>,
     facts: ConnectionFacts,
     /// The longest APDU that the interface and the device say they take.
     offered: u16,
@@ -87,7 +89,7 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
     pub async fn open(device: &'d mut D, credential: Credential) -> AccessResult<Self> {
         let (facts, offered) = connect(device, &credential, false).await?;
 
-        Ok(Self { device, credential, facts, offered, is_long: false })
+        Ok(Self { device, credential, access_key: None, facts, offered, is_long: false })
     }
 
     /// What the device said when it was connected to.
@@ -106,6 +108,74 @@ impl<'d, D: DeviceManagement> Inspector<'d, D> {
         // It fails if the connection is gone, which is why we are here.
         let _ = self.device.disconnect().await;
         (self.facts, self.offered) = connect(self.device, &self.credential, self.is_long).await?;
+        if let Some(key) = self.access_key {
+            self.device.authorize(key.get()).await?;
+        }
+
+        Ok(())
+    }
+
+    /// Ask for the access level that `key` is good for, now and after each
+    /// reconnection. What was granted is in the snapshot.
+    ///
+    /// A device that does not know the key grants less than it does to anybody
+    /// without one, if it was never locked. So the connection stays with the
+    /// better of the two.
+    ///
+    /// A device without access levels is no error, but costs a wait and another
+    /// connection. The snapshot says so.
+    ///
+    /// TODO: A load also tries the octets in reverse, for devices that were
+    /// locked so.
+    ///
+    /// # Errors
+    ///
+    /// The device is lost.
+    pub async fn authorize(&mut self, snapshot: &mut Snapshot, key: AccessKey) -> AccessResult<()> {
+        self.access_key = None;
+
+        match self.best_grant(key).await {
+            Ok((level, key)) => {
+                self.access_key = Some(key);
+                snapshot.access_level = Reading::Read(level);
+            }
+            Err(error) => {
+                self.recover(&error).await?;
+                snapshot.access_level = Reading::from(&error);
+            }
+        }
+
+        Ok(())
+    }
+
+    async fn best_grant(&mut self, key: AccessKey) -> AccessResult<(u8, AccessKey)> {
+        let level = self.device.authorize(key.get()).await?;
+        if level == 0 || key == AccessKey::UNSET {
+            return Ok((level, key));
+        }
+
+        let without = self.device.authorize(AccessKey::UNSET.get()).await?;
+        if without <= level {
+            return Ok((without, AccessKey::UNSET));
+        }
+
+        // The last one that was asked for counts.
+        Ok((self.device.authorize(key.get()).await?, key))
+    }
+
+    /// Have the device ask for `key` for access at `level`, or for none with
+    /// [`AccessKey::UNSET`]. It takes that only from a connection with the same
+    /// level or a better one.
+    ///
+    /// # Errors
+    ///
+    /// The device did not take it.
+    pub async fn set_access_key(&mut self, level: u8, key: AccessKey) -> AccessResult<()> {
+        let confirmed = self.device.write_key(level, key.get()).await?;
+        if confirmed != level {
+            let message = format!("the device confirmed the key for level {confirmed} instead of {level}");
+            return Err(AccessError::new(AccessErrorKind::Failed, message));
+        }
 
         Ok(())
     }

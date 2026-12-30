@@ -51,6 +51,11 @@ pub struct Assumed {
     is_open: bool,
     /// Whether it leaves a property service unanswered and ends the connection.
     pub knows_properties: bool,
+    /// The key of each access level, the best one first. `None` for a device
+    /// that knows none.
+    pub access_keys: Option<Vec<u32>>,
+    /// What the connection was granted.
+    pub level: usize,
     /// How many more requests get an answer before it is gone for good.
     pub answers_left: Option<usize>,
     /// The request that goes unanswered once, by its number.
@@ -75,6 +80,8 @@ impl Assumed {
             stuck_bits: 0,
             is_open: false,
             knows_properties: true,
+            access_keys: None,
+            level: 0,
             answers_left: None,
             loses: None,
             max_apdu: 15,
@@ -133,6 +140,9 @@ impl DeviceManagement for Assumed {
             return Err(AccessError::new(AccessErrorKind::DeviceNotFound, "nothing answers"));
         }
         self.is_open = true;
+        // Until it is asked, everybody has what the unset key is good for.
+        let keys = self.access_keys.as_deref().unwrap_or_default();
+        self.level = keys.iter().position(|known| *known == u32::MAX).unwrap_or(keys.len());
 
         Ok(ConnectionFacts { descriptor: self.descriptor, max_apdu: self.max_apdu })
     }
@@ -287,16 +297,28 @@ impl DeviceManagement for Assumed {
         Ok(5)
     }
 
-    async fn authorize(&mut self, _key: u32) -> AccessResult<u8> {
-        unreachable!("nobody gave a key")
+    async fn authorize(&mut self, key: u32) -> AccessResult<u8> {
+        self.request(self.access_keys.is_some())?;
+        let keys = self.access_keys.as_deref().unwrap_or_default();
+        self.level = keys.iter().position(|known| *known == key).unwrap_or(keys.len());
+
+        Ok(self.level as u8)
     }
 
     async fn write_tool_key(&mut self, _key: [u8; 16]) -> AccessResult<()> {
         unreachable!("nobody gave a key")
     }
 
-    async fn write_key(&mut self, _level: u8, _key: u32) -> AccessResult<u8> {
-        unreachable!("nobody gave a key")
+    async fn write_key(&mut self, level: u8, key: u32) -> AccessResult<u8> {
+        self.request(self.access_keys.is_some())?;
+        let keys = self.access_keys.as_deref_mut().unwrap_or_default();
+
+        match keys.get_mut(usize::from(level)) {
+            Some(known) if usize::from(level) >= self.level => *known = key,
+            _ => return Err(refused(AccessErrorKind::WriteProtected)),
+        }
+
+        Ok(level)
     }
 
     async fn read_adc(&mut self, _channel: u8, _count: u8) -> AccessResult<u16> {

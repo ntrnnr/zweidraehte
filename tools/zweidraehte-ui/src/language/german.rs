@@ -334,6 +334,9 @@ pub const TEXTS: Texts = Texts {
     keyring_devices: ["Adresse", "Name", "Seriennummer", "Tool-Schlüssel", "FDSK", "Nächste Nummer", "Ergebnis"],
     keyring_groups: ["Adresse", "Name", "Gesichert", "Schlüssel"],
     keyring_ip: ["Gerät", "Name", "Für", "Passwort oder Schlüssel"],
+    keyring_access: ["Gerät", "Name", "Schlüssel"],
+    access_keys: "BCU-Schlüssel",
+    all_other_devices: "Alle anderen Geräte",
     key_replaced: "ersetzt",
     key_missing: "keiner",
     keyring_empty: "Solche Schlüssel sind nicht bekannt. Sie kommen aus einem Projekt oder aus einer Schlüsselbund-Datei.",
@@ -388,6 +391,24 @@ pub const TEXTS: Texts = Texts {
         let key = if is_factory_reset { " Der Schlüssel der Auslieferung gilt wieder." } else { "" };
 
         format!("{device} verliert das endgültig.{key} Das Projekt merkt sich das nicht.")
+    },
+    key_of_device: "Geräteschlüssel",
+    inspect_access_key_help: "Womit das Gerät um Zugriff gebeten wird. Ist das Feld leer, wird der Schlüssel im Projekt genommen. FFFFFFFF fragt ohne Schlüssel",
+    inspect_access_level: "Zugriffsebene",
+    inspect_access_is: |level| match level {
+        0 => "0 (voller Zugriff)".to_owned(),
+        level => level.to_string(),
+    },
+    inspect_no_access_levels: "unbekannt, das Gerät antwortet nicht auf einen Schlüssel",
+    inspect_key_level: "Ebene (0: voller Zugriff)",
+    inspect_new_key: "Neuer BCU-Schlüssel",
+    inspect_set_key: "Setzen",
+    inspect_remove_key: "Entfernen",
+    inspect_remove_key_help: "Danach hat jeder diese Ebene",
+    inspect_new_key_warning: |device| {
+        format!(
+            "Wer den Schlüssel nicht hat, kann {device} nicht mehr programmieren. Das Projekt merkt sich das nicht, er muss dort also auch eingegeben werden."
+        )
     },
     inspect_restarts: |seconds| format!("Das Gerät braucht bis zu {seconds} s für den Neustart"),
     inspect_find_tables: "Tabellen suchen",

@@ -2636,6 +2636,94 @@ fn a_master_reset_names_what_is_lost_before_it_is_sent() {
     assert!(harness.query_by_label_contains("for good").is_none(), "it asks again the next time");
 }
 
+fn type_access_key(harness: &mut Harness<'_, App>, key: &str) {
+    harness.get_by_role_and_label(Role::PasswordInput, texts().access_key).focus();
+    harness.run_steps(3);
+    harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    harness.key_press(Key::Backspace);
+    harness.event(egui::Event::Text(key.into()));
+    harness.run_steps(3);
+}
+
+/// The stand-in is locked with `11223344`, and grants level 1 to anybody.
+#[test]
+fn a_device_is_asked_for_access_and_given_another_key() {
+    let mut harness = device_page();
+    press_tab(&mut harness, "Overview");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    assert!(harness.query_by_label("Access level").is_none(), "there was no key to ask with");
+
+    type_access_key(&mut harness, "1122");
+    assert!(is_disabled(&harness, "Read"), "that is no key");
+    let read_with = |harness: &mut Harness<'_, App>, key: &str, level: &str| {
+        type_access_key(harness, key);
+        press_button(harness, "Read");
+        wait_for_device(harness);
+        harness.get_by_label("Access level");
+        harness.get_by_label(level);
+    };
+    read_with(&mut harness, "99999999", "1");
+
+    let open_form = |harness: &mut Harness<'_, App>| press_button(harness, &format!("{} BCU keys …", icons::KEY));
+    let set = format!("{} Set", icons::KEY);
+    open_form(&mut harness);
+    harness.get_by_label_contains("can no longer program");
+    assert!(is_disabled(&harness, &set));
+    enter(&mut harness, "New BCU key", "55667788");
+    press_button(&mut harness, &set);
+    wait_until(&mut harness, |harness| harness.query_by_label_contains("Failed").is_some());
+
+    read_with(&mut harness, "11223344", "0 (full access)");
+    open_form(&mut harness);
+    enter(&mut harness, "New BCU key", "55667788");
+    press_button(&mut harness, &set);
+    wait_for_device(&mut harness);
+    assert!(harness.query_by_label_contains("can no longer program").is_none(), "it asks again the next time");
+
+    // The new key is in the field by now.
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    harness.get_by_label("0 (full access)");
+    read_with(&mut harness, "11223344", "1");
+
+    read_with(&mut harness, "55667788", "0 (full access)");
+    open_form(&mut harness);
+    press_button(&mut harness, &format!("{} Remove", icons::DELETE));
+    wait_for_device(&mut harness);
+    read_with(&mut harness, "FFFFFFFF", "0 (full access)");
+}
+
+/// What the project programs a device with is what it is looked into with.
+#[test]
+fn the_access_keys_of_the_project_are_listed_and_used() {
+    let (project, mut harness) = monitor_with_two_keys();
+    let device = "actuator".parse().expect("literal is an identifier");
+    let editor = harness.state_mut().editor_mut();
+    editor.replace_key(&EditableKey::AccessKey(None), "99999999").expect("the key can be stored");
+    editor.replace_key(&EditableKey::AccessKey(Some(device)), "11223344").expect("the key can be stored");
+    harness.run_steps(5);
+
+    press_tab(&mut harness, texts().access_keys);
+    assert_eq!(device_rows(&harness, Role::Row, "All other devices ••••••••••••"), 1);
+    assert_eq!(device_rows(&harness, Role::Row, "1.1.100 Actuator ••••••••••••"), 1);
+    let file = project.path.with_file_name("keys.csv");
+    harness.state_mut().monitor_mut().save_keys(&file);
+    let written = fs::read_to_string(&file).expect("it was written");
+    assert_eq!(written, "Device,Name,Key\n,All other devices,99999999\n1.1.100,Actuator,11223344\n");
+
+    open_page(&mut harness, Page::Device);
+    press_tab(&mut harness, "Overview");
+    for (address, level) in [("1.1.100", "0 (full access)"), ("1.1.9", "1")] {
+        harness.get_by_role_and_label(Role::TextInput, "Device address").focus();
+        harness.run_steps(3);
+        type_value(&mut harness, address);
+        press_button(&mut harness, "Read");
+        wait_for_device(&mut harness);
+        harness.get_by_label(level);
+    }
+}
+
 /// A window on the house, whose products say where devices have their tables,
 /// with the interface `line` chosen for it.
 fn house_with_masks<'a>() -> (Project, Harness<'a, App>) {
@@ -2836,6 +2924,12 @@ fn the_page_for_a_device_can_be_drawn() {
     harness.get_all_by_label("Parameters").last().expect("the list is open").click();
     harness.run_steps(3);
     save_picture(&mut harness, "device-overview");
+    press_button(&mut harness, "Master reset …");
+    type_access_key(&mut harness, "11223344");
+    press_button(&mut harness, "Read");
+    wait_for_device(&mut harness);
+    press_button(&mut harness, &format!("{} BCU keys …", icons::KEY));
+    save_picture(&mut harness, "device-access-key");
     press_tab(&mut harness, "Properties");
     fold_object(&mut harness, 0);
     save_picture(&mut harness, "device-before-a-scan");
@@ -2869,6 +2963,12 @@ fn the_page_for_a_device_can_be_drawn() {
     save_picture(&mut harness, "keyring");
     open_export_menu(&mut harness);
     save_picture(&mut harness, "keyring-export");
+    harness.key_press(Key::Escape);
+    let editor = harness.state_mut().editor_mut();
+    editor.replace_key(&EditableKey::AccessKey(None), "99999999").expect("the key can be stored");
+    harness.run_steps(5);
+    press_tab(&mut harness, texts().access_keys);
+    save_picture(&mut harness, "keyring-access-keys");
 }
 
 fn save_picture(harness: &mut Harness<'_, App>, name: &str) {

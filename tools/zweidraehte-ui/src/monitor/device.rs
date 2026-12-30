@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! / Search \/ Overview \/ Properties \/ Memory \
-//! | address | security                       |
+//! | address | security | access key          |
 //! | Scan  Read  Write                        |
 //! +------------------------------------------+
 //! | how the device is doing, or its objects  |
@@ -33,7 +33,8 @@ use zweidraehte_download::build::{PlacedRow, PlacedTable, RowContent};
 use zweidraehte_editor::monitor::{
     InspectedDevice, Inspection, InspectionRequest, InspectionState, Masks, SearchRequest, SequenceBehind,
 };
-use zweidraehte_inspect::{Findings, MemoryService, Object, Property, Reading, Snapshot};
+use zweidraehte_inspect::{AccessKey, Findings, MemoryService, Object, Property, Reading, Snapshot};
+use zweidraehte_project::parse_access_key;
 use zweidraehte_proto::dpt::InterfaceObjectType;
 use zweidraehte_proto::messages::apdu::restart::EraseCode;
 use zweidraehte_proto::pid;
@@ -52,6 +53,11 @@ use crate::theme::{Palette, strong};
 use crate::widgets::choose_tab;
 
 const ADDRESS_WIDTH: f32 = 80.0;
+/// Room for the hint, and for 8 digits.
+const KEY_WIDTH: f32 = 100.0;
+/// The levels that a key can be set for. The one below them, 15, is what a
+/// device grants without one.
+const KEYED_LEVELS: std::ops::Range<u8> = 0..15;
 /// The most that are read at once. A device gives a few hundred octets a second.
 const MOST_OCTETS: usize = 0x1_0000;
 /// How many octets of a value are in the list. The field for it has them all.
@@ -98,6 +104,8 @@ pub struct DevicePage {
     device: Option<IndividualAddress>,
     /// 0 is for none, the others are the keys that there are.
     security: usize,
+    /// What the user typed in place of the access key of the project.
+    access_key: String,
     tab: Tab,
 
     search: SearchPanel,
@@ -120,6 +128,10 @@ pub struct DevicePage {
     round: Option<Round>,
     /// The master reset that is being filled in.
     reset: Option<Reset>,
+    /// The access key that is being filled in.
+    new_key: Option<NewKey>,
+    /// What the last request was to set, by its level.
+    sent_key: Option<(u8, AccessKey)>,
 
     /// What is still to be asked after that. A write to several places takes a
     /// request for each.
@@ -171,6 +183,11 @@ struct Round {
 struct Reset {
     erase_code: EraseCode,
     channel: String,
+}
+
+struct NewKey {
+    level: String,
+    key: String,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -253,6 +270,19 @@ impl DevicePage {
         }
         if let Some(snapshot) = inspection.snapshot {
             self.known.insert(asked, snapshot);
+        }
+
+        // From now on it takes the new key to get as far as with the old one. It
+        // does no harm if the level is not that of the connection.
+        if self.state == InspectionState::Done
+            && self.device == Some(asked)
+            && let Some((level, key)) = self.sent_key.take()
+            && key != AccessKey::UNSET
+        {
+            let granted = self.known.get(&asked).and_then(|known| known.access_level.value());
+            if granted.is_none_or(|granted| *granted == level) {
+                self.access_key = format!("{:08X}", key.get());
+            }
         }
 
         // What the device has by now is no change any more.
@@ -359,6 +389,10 @@ impl DevicePage {
         self.is_synchronizing = matches!(request, InspectionRequest::Synchronize { .. });
         self.state = InspectionState::UnderWay;
         self.is_written = matches!(request, InspectionRequest::WriteProperty { .. });
+        self.sent_key = match request {
+            InspectionRequest::SetAccessKey { level, key } => Some((level, key)),
+            _ => None,
+        };
         // One can go on typing in the octets once the answer is there.
         self.takes_focus |=
             matches!(request, InspectionRequest::ReadMemory { .. } | InspectionRequest::WriteMemory { .. });
@@ -368,7 +402,7 @@ impl DevicePage {
     }
 
     fn is_asking(&self) -> bool {
-        self.state == InspectionState::UnderWay
+        is_under_way(&self.state)
     }
 
     /// Draw the tabs of the page, which are in the head of its pane.
@@ -398,8 +432,9 @@ impl DevicePage {
             self.show_device(ui, protection)
         });
         let credentials = credentials.inner;
+        let access_key = self.access_key(protection);
         let is_free = is_connected && !self.is_asking() && self.queue.is_empty();
-        let can_ask = is_free && self.device.is_some();
+        let can_ask = is_free && self.device.is_some() && access_key.is_some();
         // Both rows are one bar.
         ui.add_space(-ui.spacing().item_spacing.y);
 
@@ -473,7 +508,7 @@ impl DevicePage {
         let first = requests.pop_front()?;
         let credential = self.security.checked_sub(1).and_then(|key| credentials.into_iter().nth(key));
         let credential = credential.map(|(_, credential)| credential).unwrap_or_default();
-        let device = InspectedDevice { address, credential };
+        let device = InspectedDevice { address, credential, access_key: access_key.flatten() };
         self.queue = requests.into_iter().map(|request| (device.clone(), request)).collect();
 
         Some(self.ask(device, first))
@@ -501,6 +536,8 @@ impl DevicePage {
                 self.edits.clear();
                 self.expanded.clear();
                 self.reset = None;
+                self.access_key.clear();
+                self.new_key = None;
                 self.find_tables();
                 if self.asked != device {
                     self.state = InspectionState::Idle;
@@ -530,6 +567,7 @@ impl DevicePage {
                 });
                 combo.response.labelled_by(label);
             }
+            self.show_access_key(ui, protection);
         });
 
         if self.security > 0 && !protection.has_numbers() {
@@ -538,6 +576,36 @@ impl DevicePage {
         }
 
         credentials
+    }
+
+    /// What to ask the device for access with, if there is anything. `None` if
+    /// what was typed is no key.
+    fn access_key(&self, protection: Protection<'_>) -> Option<Option<AccessKey>> {
+        match self.access_key.trim() {
+            "" => Some(self.device.and_then(|device| protection.keys.access_key(device)).map(|known| known.key)),
+            typed => parse_access_key(typed).ok().map(|key| Some(AccessKey::new(key))),
+        }
+    }
+
+    /// The field for it. A device that was never locked needs none.
+    fn show_access_key(&mut self, ui: &mut Ui, protection: Protection<'_>) {
+        let known = self.device.and_then(|device| protection.keys.access_key(device));
+        let hint = match known {
+            Some(known) if known.device.is_some() => texts().key_of_device,
+            Some(_) => texts().key_of_project,
+            None => texts().key_missing,
+        };
+        let colour = self.access_key(protection).is_none().then(|| Palette::from_ui(ui).error);
+
+        let label = ui.label(texts().access_key).id;
+        let field = TextEdit::singleline(&mut self.access_key)
+            .id_salt("access key")
+            .password(true)
+            .hint_text(hint)
+            .text_color_opt(colour)
+            .desired_width(KEY_WIDTH);
+        let field = ui.add_enabled(!is_under_way(&self.state), field).labelled_by(label);
+        field.on_hover_text(texts().inspect_access_key_help);
     }
 
     fn forget_result(&mut self) {
@@ -616,11 +684,20 @@ impl DevicePage {
             };
         }
 
+        let keys = Button::new(format!("{} {} …", icons::KEY, texts().access_keys)).selected(self.new_key.is_some());
+        if ui.add_enabled(self.device.is_some(), keys).clicked() {
+            self.new_key = match self.new_key {
+                Some(_) => None,
+                None => Some(NewKey { level: "0".to_owned(), key: String::new() }),
+            };
+        }
+
         request
     }
 
     fn show_overview(&mut self, ui: &mut Ui, can_ask: bool, names: &Names) -> Option<InspectionRequest> {
-        let request = self.show_reset(ui, can_ask, names);
+        let reset = self.show_reset(ui, can_ask, names);
+        let request = self.show_new_key(ui, can_ask, names).or(reset);
 
         if let Some(time) = self.restart_time {
             ui.label((texts().inspect_restarts)(time.as_secs()));
@@ -681,6 +758,41 @@ impl DevicePage {
         self.reset = None;
 
         Some(InspectionRequest::MasterReset { erase_code, channel })
+    }
+
+    /// The form for an access key. As with a reset, the button is the
+    /// confirmation.
+    fn show_new_key(&mut self, ui: &mut Ui, can_ask: bool, names: &Names) -> Option<InspectionRequest> {
+        let device = self.device?;
+        let NewKey { level, key } = self.new_key.as_mut()?;
+        let palette = Palette::from_ui(ui);
+
+        let request = ui.horizontal_wrapped(|ui| {
+            text_field(ui, texts().inspect_key_level, "key level", level, "0", NUMBER_WIDTH);
+            let level = level.trim().parse().ok().filter(|level| KEYED_LEVELS.contains(level));
+
+            // It is shown, as a typing error locks everybody out.
+            text_field(ui, texts().inspect_new_key, "new access key", key, texts().access_key_rule, 2.0 * KEY_WIDTH);
+            let key = parse_access_key(key).ok().map(AccessKey::new);
+
+            let set = Button::new(format!("{} {}", icons::KEY, texts().inspect_set_key));
+            let is_set = ui.add_enabled(can_ask && level.is_some() && key.is_some(), set).clicked();
+            let remove = Button::new(format!("{} {}", icons::DELETE, texts().inspect_remove_key));
+            let remove = ui.add_enabled(can_ask && level.is_some(), remove);
+            let is_removed = remove.on_hover_text(texts().inspect_remove_key_help).clicked();
+
+            let key = if is_removed { Some(AccessKey::UNSET) } else { key.filter(|_| is_set) };
+
+            Some(InspectionRequest::SetAccessKey { level: level?, key: key? })
+        });
+        let warning = (texts().inspect_new_key_warning)(&names.individual(device));
+        ui.add(Label::new(RichText::new(warning).color(palette.warning)).wrap());
+        ui.separator();
+
+        let request = request.inner?;
+        self.new_key = None;
+
+        Some(request)
     }
 
     // ================================================================================
@@ -1367,6 +1479,10 @@ fn row_text(tables: &[PlacedTable], row: &PlacedRow, names: &Names) -> String {
     }
 }
 
+fn is_under_way(state: &InspectionState) -> bool {
+    *state == InspectionState::UnderWay
+}
+
 /// What an overview read, in words. What the device did not give is left out.
 fn overview(known: &Snapshot) -> Vec<(String, String)> {
     let about = |object: u16, id: u16| {
@@ -1384,6 +1500,13 @@ fn overview(known: &Snapshot) -> Vec<(String, String)> {
     {
         lines.push((texts().inspect_device.to_owned(), IndividualAddress([subnet, device]).to_string()));
     }
+    let access = match &known.access_level {
+        Reading::Read(level) => Some((texts().inspect_access_is)(*level)),
+        Reading::Refused(_) | Reading::Failed(_) => Some(texts().inspect_no_access_levels.to_owned()),
+        // There was no key to ask with.
+        _ => None,
+    };
+    lines.extend(access.map(|access| (texts().inspect_access_level.to_owned(), access)));
     for (id, name) in ABOUT_DEVICE.into_iter().zip(texts().inspect_about) {
         let Some((octets, text)) = about(0, id) else { continue };
         let text = match (id, octets) {

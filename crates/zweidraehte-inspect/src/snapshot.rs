@@ -19,6 +19,9 @@ use crate::MemoryService;
 pub struct Snapshot {
     /// Device descriptor type 0, the mask version.
     pub mask_version: u16,
+    /// What the last connection was granted for its key, 0 being the most. Not
+    /// read if it had none. A device without access levels does not answer.
+    pub access_level: Reading<u8>,
     /// The interface objects by their index, as far as they were found.
     pub objects: Vec<Object>,
     /// Whether [`objects`](Self::objects) are all that there are.
@@ -99,6 +102,7 @@ impl Snapshot {
     pub fn new(mask_version: u16) -> Self {
         Self {
             mask_version,
+            access_level: Reading::NotRead,
             objects: Vec::new(),
             has_all_objects: false,
             by_number: Vec::new(),
